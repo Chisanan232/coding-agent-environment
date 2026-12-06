@@ -344,14 +344,58 @@ class LatchPolicy(unittest.TestCase):
         _, st = ma.decide("heavy", metrics(level=1, io=2.0, compressor=0.26, load=2.0), st, now)     # swap I/O above the 1 MiB/s bound
         self.assertEqual(st["p2_hist"], [])
 
-    def test_p2_never_releases_at_or_above_the_enter_threshold(self):
+    def test_p2_never_releases_at_or_above_the_stock_ceiling(self):
         _, st = ma.decide("heavy", metrics(level=4), None, 0.0)
         now = 100.0
         for _ in range(ma.P2_SAMPLES + 3):
-            v, st = ma.decide("heavy", self.calm(0.36), st, now)
+            v, st = ma.decide("heavy", self.calm(ma.STOCK_CEILING + 0.01), st, now)
             now += 61
         self.assertTrue(st["latched"])
         self.assertFalse(v["admit"])
+
+    def release_at(self, compressor):
+        """Latch on a pressure spike, then ten calm spaced checks at a flat compressor; returns (verdict, state, next time)."""
+        _, st = ma.decide("heavy", metrics(level=4), None, 0.0)
+        now = 100.0
+        for _ in range(ma.P2_SAMPLES):
+            v, st = ma.decide("heavy", self.calm(compressor), st, now)
+            now += 61
+        return v, st, now
+
+    def test_p3_a_flat_compressor_between_enter_and_the_ceiling_releases_and_then_admits(self):
+        v, st, now = self.release_at(0.38)
+        self.assertTrue(v["admit"], v)
+        self.assertFalse(st["latched"])
+        v, st = ma.decide("heavy", self.calm(0.39), st, now)       # next check: still waived while every calm condition holds
+        self.assertTrue(v["admit"], v)
+
+    def test_p3_a_fresh_gate_does_not_waive_the_compressor_without_a_release(self):
+        v, st = ma.decide("heavy", self.calm(0.38), None, 1.0)
+        self.assertFalse(v["admit"])
+        self.assertTrue(st["latched"])
+
+    def test_p3_after_a_release_pressure_or_swap_io_or_the_ceiling_refuse_and_relatch(self):
+        for bad in (metrics(level=2, io=0.0, compressor=0.38, load=2.0), metrics(level=1, io=3.0, compressor=0.38, load=2.0),
+                    self.calm(ma.STOCK_CEILING + 0.02)):
+            _, st, now = self.release_at(0.38)
+            v, st = ma.decide("heavy", bad, st, now)
+            self.assertFalse(v["admit"], bad)
+            self.assertTrue(st["latched"])
+            self.assertFalse(st["stock_ok"])
+
+    def test_p3_the_release_ends_when_the_compressor_falls_under_enter(self):
+        _, st, now = self.release_at(0.38)
+        v, st = ma.decide("heavy", self.calm(0.30), st, now)
+        self.assertTrue(v["admit"], v)
+        self.assertFalse(st["stock_ok"])
+        v, _ = ma.decide("heavy", self.calm(0.38), st, now + 61)    # a new rise needs a new calm run
+        self.assertFalse(v["admit"])
+
+    def test_p3_off_restores_the_enter_threshold_exactly(self):
+        with unittest.mock.patch.object(ma, "STOCK_RELEASE", False):
+            v, st, _ = self.release_at(0.38)
+            self.assertFalse(v["admit"])
+            self.assertTrue(st["latched"])
 
     def test_p2_does_not_run_while_a_lane_is_busy(self):
         _, st = ma.decide("heavy", metrics(level=4), None, 0.0)
@@ -585,7 +629,7 @@ class P2Sidecar(unittest.TestCase):
         _, st = ma.decide("heavy", metrics(level=4), None, 0.0)
         _, st = self.step(st, 100.0)
         self.assertEqual(sorted(json.loads(pathlib.Path(self.state).read_text())), ["last_ok", "latched", "levels", "ok_streak"])
-        self.assertEqual(sorted(json.loads(ma.p2_path(self.state).read_text())), ["p2_first", "p2_hist", "p2_last"])
+        self.assertEqual(sorted(json.loads(ma.p2_path(self.state).read_text())), ["p2_first", "p2_hist", "p2_last", "stock_ok"])
 
     def test_an_old_checkout_rewriting_the_latch_file_does_not_erase_the_run(self):
         _, st = ma.decide("heavy", metrics(level=4), None, 0.0)

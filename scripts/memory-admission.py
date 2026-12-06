@@ -50,6 +50,13 @@ EXIT_SAMPLES = 3          # consecutive good checks needed to leave a heavy refu
 LATCH_ONLY_ON_MEMORY_REASONS = False   # P1 ships off: it reverses a pinned cap-one behaviour (hysteresis after a tree ends); enable on its own decision
 CONSERVATIVE_RECOVERY = True
 P2_SAMPLES, P2_SPACING, P2_SWAP_IO, P2_RISE, P2_STALE = 10, 60, 1.0, 0.005, 5
+# SPE-177 P3 (HORO-2679). A compressor between ENTER (35%) and STOCK_CEILING is a stock of compressed pages held by long-lived
+# processes (a leaking daemon, idle language servers), not thrashing: at pressure level 1 with near-zero swap I/O, load within EXIT and a
+# compressor that stayed flat over the P2 run it is released by the same ten calm checks as P2, and then admits below the ceiling while
+# every one of those calm conditions keeps holding. The measured stressed host was level 2, 3-6 MiB/s swap I/O and compressor 56%, which
+# stays above the ceiling. STOCK_RELEASE=False restores the pre-P3 behaviour exactly. ENTER and EXIT values are unchanged.
+STOCK_RELEASE = True
+STOCK_CEILING = 0.45
 MIN_SPACING = 30          # seconds between checks that count toward EXIT_SAMPLES
 SWAP_FULL_FRACTION = 0.90
 SWAP_LOW_FREE = 4 * GIB
@@ -460,8 +467,15 @@ def concurrent_lane_reasons(m):
     return r
 
 
-def refusal_reasons(weight, m):
-    """Reasons memory alone would refuse `weight` work right now (ENTER thresholds)."""
+def stock_waived(m, stock_ok):
+    """P3: a compressor in [ENTER, STOCK_CEILING) is waived only after a P2 release (stock_ok) and only while the host stays calm."""
+    cr, io, lpc = m.get("compressor_ratio"), m.get("swap_io_mib_s"), m.get("load_per_core")
+    return bool(STOCK_RELEASE and stock_ok and cr is not None and cr < STOCK_CEILING and m.get("pressure_level") == PRESSURE_NORMAL
+                and io is not None and io <= P2_SWAP_IO and lpc is not None and lpc <= EXIT["load_per_core"])
+
+
+def refusal_reasons(weight, m, stock_ok=False):
+    """Reasons memory alone would refuse `weight` work right now (ENTER thresholds; P3 may waive the compressor one after a release)."""
     r, unknown = [], []
     lvl = m.get("pressure_level")
     if lvl is None or lvl not in VALID_LEVELS:
@@ -480,7 +494,7 @@ def refusal_reasons(weight, m):
     lim = ENTER["compressor_ratio_" + weight]
     if cr is None:
         unknown.append("compressor size unreadable")
-    elif cr >= lim:
+    elif cr >= lim and not (weight == "heavy" and stock_waived(m, stock_ok)):
         r.append(f"compressor holds {cr:.0%} of RAM >= {lim:.0%}")
     if weight == "heavy":
         lpc = m.get("load_per_core")
@@ -542,8 +556,9 @@ def is_lane_reason(text):
 
 
 def conservative_ok(m):
-    """P2 reading: calm by every ENTER measure, pressure normal, swap I/O near zero, load within EXIT; the compressor may sit above EXIT."""
-    reasons, unknown = refusal_reasons("heavy", m)
+    """P2 reading: calm by every ENTER measure, pressure normal, swap I/O near zero, load within EXIT; the compressor may sit above EXIT
+    (and, with P3, up to STOCK_CEILING: the candidate release is judged as if already released)."""
+    reasons, unknown = refusal_reasons("heavy", m, stock_ok=True)
     cr, io, lpc = m.get("compressor_ratio"), m.get("swap_io_mib_s"), m.get("load_per_core")
     return (not reasons and not unknown and m.get("pressure_level") == PRESSURE_NORMAL and io is not None and io <= P2_SWAP_IO
             and cr is not None and lpc is not None and lpc <= EXIT["load_per_core"])
@@ -584,7 +599,10 @@ def decide(weight, m, state, now):
     lo = st["last_ok"]
     if not isinstance(lo, (int, float)) or isinstance(lo, bool) or not _clock_value(lo) or lo > now:
         st["last_ok"], st["ok_streak"] = 0.0, 0   # clock stepped back or tampered: restart the recovery count
-    reasons, unknown = refusal_reasons(weight, m)
+    if st.get("stock_ok") is not True or (m.get("compressor_ratio") or 0) < ENTER["compressor_ratio_heavy"]:
+        st["stock_ok"] = False   # P3 release is per episode: a compressor back under ENTER or an edited value ends it
+    # A latched gate judges the compressor as if released (only the calm P2 run can then clear it); an unlatched one needs the recorded release.
+    reasons, unknown = refusal_reasons(weight, m, stock_ok=st["stock_ok"] or st["latched"])
     warnings = []
     lvl = m.get("pressure_level")
     levels = (st.get("levels") or [])[-4:] + ([lvl] if lvl in VALID_LEVELS else [])
@@ -607,7 +625,7 @@ def decide(weight, m, state, now):
         reasons = reasons + [f"{u}: heavy work fails closed" for u in unknown]
     lane = [r for r in reasons if LATCH_ONLY_ON_MEMORY_REASONS and is_lane_reason(r)]
     if [r for r in reasons if r not in lane]:
-        st.update(latched=True, ok_streak=0, p2_hist=[], p2_last=0.0, p2_first=0.0)
+        st.update(latched=True, ok_streak=0, p2_hist=[], p2_last=0.0, p2_first=0.0, stock_ok=False)
     elif st["latched"]:
         _p2_clean(st, now)
         if exit_ok(m):
@@ -627,7 +645,7 @@ def decide(weight, m, state, now):
                     st["p2_last"] = now
                 dwell = st["p2_last"] - st["p2_first"]    # real elapsed calm, from recorded times, not from the stored list
                 if len(st["p2_hist"]) >= P2_SAMPLES and dwell >= (P2_SAMPLES - 1) * P2_SPACING and max(st["p2_hist"]) - min(st["p2_hist"]) <= P2_RISE:
-                    st.update(latched=False, ok_streak=0, p2_hist=[], p2_last=0.0, p2_first=0.0)
+                    st.update(latched=False, ok_streak=0, p2_hist=[], p2_last=0.0, p2_first=0.0, stock_ok=STOCK_RELEASE)
             else:
                 st["p2_hist"] = []
         if st["latched"]:
@@ -909,7 +927,7 @@ def state_lock(path, wait=LOCK_WAIT, sleep=time.sleep):
         os.close(fd)
 
 
-P2_KEYS = ("p2_hist", "p2_last", "p2_first")
+P2_KEYS = ("p2_hist", "p2_last", "p2_first", "stock_ok")
 
 
 def p2_path(path):

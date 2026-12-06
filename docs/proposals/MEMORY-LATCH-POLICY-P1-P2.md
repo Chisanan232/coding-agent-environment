@@ -106,3 +106,24 @@ python3 scripts/memory-admission.py status        # read-only: confirms the new 
 
 Record what P1 would have done beside the live decision for at least three days before enabling it. Revert P1 if pressure level 2 or
 higher, or swap I/O above 16 MiB/s, appears within 30 minutes of a release the shadow would have made.
+
+## P3: bounded compressor-stock ceiling (HORO-2679, founder-approved 2026-12-06)
+
+Evidence: on 2026-12-06 the heavy gate refused every job for hours at pressure level 1, swap I/O 0 and load per core about 1 while the
+compressor held 36% of 128 GiB. 32 GiB of that was one leaking system daemon (`fseventsd`, up 16 days) and about 10 GiB was idle language
+servers. P2 could not help because its release required the compressor to be under ENTER (35%) and ENTER refused first. The measured stressed
+host (this document, above) was pressure level 2, 3-6 MiB/s swap I/O and compressor 56%.
+
+| Constant | Value | Meaning |
+|---|---|---|
+| `STOCK_RELEASE` | `True` | `False` restores the pre-P3 behaviour exactly (rollback is one constant) |
+| `STOCK_CEILING` | `0.45` | the compressor share at or above which nothing is waived (11 points under the stressed measurement) |
+
+Rule: a latched gate judges a compressor in [35%, 45%) as if released. The latch still clears only through the unchanged P2 run (ten calm
+checks, 60 s apart, pressure level 1, swap I/O at most 1 MiB/s, load per core at most 2.0, compressor flat within 0.5 points). A clean release records
+`stock_ok` in the P2 sidecar; while it holds, the compressor reason is waived only if every one of those calm conditions still holds and
+the share stays under the ceiling. A pressure rise, swap I/O above 1 MiB/s, load above 2.0, the ceiling, or the compressor falling back under
+35% ends the release; the next breach latches again. A fresh gate never waives anything without a recorded release. ENTER, EXIT, the
+swap/load/lane rules, the disk gate and the 100 GiB floor are unchanged. `stock_ok` is never written to the four-key latch file.
+
+Tests: `LatchPolicy.test_p3_*` and `test_p2_never_releases_at_or_above_the_stock_ceiling` in `tests/test-memory-admission.py`.
