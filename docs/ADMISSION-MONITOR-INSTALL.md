@@ -60,7 +60,7 @@ ls -l ~/.cache/coding-agent-environment/admission-monitor/
 
 Expected: `last exit code = 0`, `status.json` less than 2 minutes old, `granted_is_execution: false`.
 
-4. After at least a day of observe-only receipts with no false alert, switch on recovery: print the plist again without `--observe-only`, replace the file, and reload (`launchctl bootout` then `bootstrap`, as below).
+4. After at least a day of observe-only receipts with no false alert, switch on recovery: print the plist again with `--advance-only` (queue advance only; see "Advance-only mode" below) or, for the full guarded recoveries, without `--observe-only`, replace the file, and reload (`launchctl bootout` then `bootstrap`, as below).
 
 ## What `--act` does now (SPE-176 wiring, ADR 0019)
 
@@ -123,3 +123,49 @@ Removing the agent changes no admission behaviour: the queue, the gates, the lim
 
 Nothing needs the agent to keep working. Run `admission-monitor.py tick` by hand (observe-only) or `tick --act`; `heavy-run` and `la-cargo`
 are unchanged.
+
+## Advance-only mode (founder approval 2026-12-07, HORO-2679 comments 31935/31936)
+
+`tick --advance-only` is the narrow form of `--act`: the only action is `queue advance` (plus the memory-gate sample below). It never cancels a GRANTED
+entry and never sends a signal; `recovery_pass` is not called. Disk floor, memory pressure and unreadable state still never trigger it, and the same
+two confirmations at least 30 s apart are required first. The `recovery.disabled` kill switch stops it as well (the action shows as `kill-switch`).
+
+Two bounds apply, chosen by cause. Every advanceable cause other than the two memory-latch ones keeps one advance per 120 s and five per 30 min. When
+**every** advanceable cause is `memory-hysteresis` or `memory-hysteresis-static-compressor` the bound is one per 65 s and 30 per 30 min: the SPE-177
+P2 recovery needs 10 samples at least 60 s apart, and the general bound would allow only five per half hour, so a latched gate would sit for over an
+hour (measured 2026-12-07: about 100 minutes when only waiter retries sampled it). A tick is about 72 s apart, so every tick can take one sample.
+
+Each such advance is followed by one memory-gate evaluation (`memory-admission.py check --weight heavy --memory-only`, exactly what a claiming waiter
+runs). `queue advance` makes that call only while a grant is still pending, so a head that is already GRANTED and refused at claim time was never
+sampled by it. No threshold changes; the gate's own decision stands. The action list shows `{"memory-sample": <exit code>}`.
+
+### Owner-run installation (replaces the observe-only agent; about one minute)
+
+```bash
+cd ~/Bryant-Developments/coding-agent-environment-main-view && git status -sb      # must be at the merge that contains --advance-only
+python3 scripts/admission-monitor.py plist --checkout "$PWD" --advance-only > /tmp/admission-monitor.plist
+plutil -lint /tmp/admission-monitor.plist
+grep -c -- '--advance-only' /tmp/admission-monitor.plist     # expect 1
+grep -c -- '--act' /tmp/admission-monitor.plist              # expect 0
+launchctl bootout gui/$(id -u)/com.coding-agent-environment.admission-monitor
+install -m 0644 /tmp/admission-monitor.plist ~/Library/LaunchAgents/com.coding-agent-environment.admission-monitor.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.coding-agent-environment.admission-monitor.plist
+```
+
+### Verify
+
+```bash
+launchctl print gui/$(id -u)/com.coding-agent-environment.admission-monitor | grep -E 'state|last exit|arguments' -A4 | grep -E 'advance-only|last exit'
+python3 ~/Bryant-Developments/coding-agent-environment-main-view/scripts/admission-monitor.py status --json | grep -E '"at"|"actions"'
+tail -n 5 ~/.cache/coding-agent-environment/admission-monitor/receipts.jsonl
+```
+
+Expected: `--advance-only` in the arguments, last exit 0, a fresh `at`. While the queue is idle the actions list is empty. During a memory-latch stall the receipts
+show `{"advance": "ran"}` then `{"memory-sample": 0}` about every 70 s, the P2 count in `~/.cache/coding-agent-environment/memory-admission/state.json.p2`
+(`p2_hist`, a sidecar of `state.json`) rises by one per tick, and the head is claimed within about 12 ticks of the gate admitting.
+
+### Kill switch and rollback
+
+- Stop all monitor actions at once, no launchctl needed: `touch ~/.cache/coding-agent-environment/admission-monitor/recovery.disabled` (remove the file to resume).
+- Roll back to observe-only: rerun the install steps with `plist --checkout "$PWD" --observe-only`.
+- Remove entirely: `launchctl bootout gui/$(id -u)/com.coding-agent-environment.admission-monitor && rm ~/Library/LaunchAgents/com.coding-agent-environment.admission-monitor.plist`.

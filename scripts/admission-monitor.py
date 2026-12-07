@@ -80,6 +80,12 @@ GAP_FACTOR = 3                # a gap over this many intervals, or sleep, is an 
 ADVANCE_MIN_GAP_S = 120
 ADVANCE_MAX_PER_WINDOW = 5
 ADVANCE_WINDOW_S = 1800
+# Memory-latch recovery (SPE-177 P2) needs 10 samples at least 60 s apart, and every advance is one sample. The general bound (one per 120 s, five per
+# 30 min) would allow 5 samples per half hour, so a recovering latch would take over an hour: the delay the monitor exists to remove. A tick is ~72 s
+# apart, so 65 s lets every tick sample; 30 per 30 min is the ceiling a 60-70 s cadence can reach. Only these causes get the faster bound.
+MEMORY_ADVANCE_CAUSES = frozenset({'memory-hysteresis', 'memory-hysteresis-static-compressor'})
+ADVANCE_MEMORY_MIN_GAP_S = 65
+ADVANCE_MEMORY_MAX_PER_WINDOW = 30
 ALERT_COOLDOWN_S = 6 * 3600
 STATIC_WINDOW_S = 600         # compressor must have been flat this long to be called static
 STATIC_SPAN = 0.01            # ...within one percentage point of RAM
@@ -675,12 +681,17 @@ def alert_due(state, key, now_wall):
     return now_wall - sent['sent_at'] >= ALERT_COOLDOWN_S
 
 
-def advance_allowed(state, now_wall):
-    """At most one advance per ADVANCE_MIN_GAP_S and ADVANCE_MAX_PER_WINDOW per rolling window, whatever the blocker's signature."""
-    log = [t for t in state.get('advances') or [] if now_wall - t < ADVANCE_WINDOW_S]
-    if log and now_wall - max(log) < ADVANCE_MIN_GAP_S:
+def advance_allowed(state, now_wall, causes=()):
+    """At most one advance per ADVANCE_MIN_GAP_S and ADVANCE_MAX_PER_WINDOW per rolling window, whatever the blocker's signature. When every
+    advanceable cause is a memory-latch recovery the faster ADVANCE_MEMORY_* bound applies (see the constants)."""
+    memory = bool(causes) and set(causes) <= MEMORY_ADVANCE_CAUSES
+    gap, cap = (ADVANCE_MEMORY_MIN_GAP_S, ADVANCE_MEMORY_MAX_PER_WINDOW) if memory else (ADVANCE_MIN_GAP_S, ADVANCE_MAX_PER_WINDOW)
+    # Separate logs: a long memory-latch recovery (up to 30 samples) must not use up the general five, or a stale-claim advance that follows would
+    # report recovery-exhausted for up to 30 minutes.
+    log = [t for t in state.get('memory_advances' if memory else 'advances') or [] if now_wall - t < ADVANCE_WINDOW_S]
+    if log and now_wall - max(log) < gap:
         return False, 'min-gap'
-    if len(log) >= ADVANCE_MAX_PER_WINDOW:
+    if len(log) >= cap:
         return False, 'recovery-exhausted'
     return True, 'ok'
 
@@ -790,7 +801,7 @@ def sanitize_state(state):
     recoveries = state.get('recoveries')
     recoveries = {k: c for k, c in ((k, clean_recovery(v)) for k, v in recoveries.items() if isinstance(k, str) and len(k) <= 64) if c} if isinstance(recoveries, dict) else {}
     return dict(schema=1, gaps=gaps, incidents=bound_incidents(incidents), recovery_log=log, dead_claims=dead, candidates=candidates, recoveries=recoveries, last_tick=last, blocker=blocker, alerts=alerts, cpu=cpu, states=states, window=window,
-                advances=nums(state.get('advances'), 64), progress_at=progress if finite(progress) else None,
+                advances=nums(state.get('advances'), 64), memory_advances=nums(state.get('memory_advances'), 64), progress_at=progress if finite(progress) else None,
                 last_alert=state.get('last_alert') if isinstance(state.get('last_alert'), dict) and finite(state['last_alert'].get('clear_next', 0))
                 and type(state['last_alert'].get('clear_tries', 0)) is int else None,
                 gap_streak=state.get('gap_streak') if type(state.get('gap_streak')) is int and 0 <= state['gap_streak'] < 10 ** 6 else 0,
@@ -803,7 +814,7 @@ class Env:
     """Everything a tick touches outside its own state, so tests substitute it."""
 
     def __init__(self, da, state_path, memory_state_path, limits, clock=None, mono=None, boot=None, table=None, memory=None,
-                 free=None, advance=None, notify=None, clear=None, reservations=None, stamps=None, events=None, emit_incident=None, emit_recovered=None,
+                 free=None, advance=None, sample_memory=None, notify=None, clear=None, reservations=None, stamps=None, events=None, emit_incident=None, emit_recovered=None,
                  owner_sessions=None, owner_process=None, owner_launcher=None, recovery_env=None):
         self.da, self.state_path, self.memory_state_path, self.limits = da, Path(state_path), Path(memory_state_path), limits
         self.clock = clock or (lambda: datetime.now(timezone.utc))
@@ -813,6 +824,7 @@ class Env:
         self.memory = memory or (lambda: memory_view(self.memory_state_path))
         self.free = free or (lambda: shutil.disk_usage('/System/Volumes/Data').free)
         self.advance = advance or self._advance
+        self.sample_memory = sample_memory or self._sample_memory
         self.reservations = reservations or self._reservations
         self.stamps = stamps or self._stamps
         self.events = events or self._events
@@ -908,6 +920,17 @@ class Env:
                 if isinstance(rec, dict) and rec.get('id') in want and isinstance(rec.get('event'), str):
                     found.setdefault(rec['id'], set()).add(rec['event'])
         return found
+
+    def _sample_memory(self):
+        """One memory-gate evaluation, the same `check --memory-only` call a claiming waiter makes. It is what counts a recovering latch's P2 samples,
+        and `queue advance` makes it only while a grant is still pending: a head that is already GRANTED but refused at claim time is never sampled
+        by advance, so waiters (one claim try per ~10 min) were the only clock. The gate's own thresholds decide; nothing here changes them."""
+        try:
+            done = subprocess.run([sys.executable, str(HERE / 'memory-admission.py'), 'check', '--weight', 'heavy', '--memory-only'],
+                                  capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {'exit': None, 'out': type(exc).__name__}
+        return {'exit': done.returncode, 'out': (done.stdout or '')[:160]}
 
     def _advance(self):
         """Run one `queue advance`. A slow one is left to finish on its own (never signalled); the next tick's spacing covers it."""
@@ -1052,7 +1075,7 @@ def default_limits(da, ma):
     return {'floor': da.HEAVY_FLOOR, 'enter': ma.ENTER, 'exit': ma.EXIT, 'exit_samples': ma.EXIT_SAMPLES}
 
 
-def tick(env, act=False, if_due=False):
+def tick(env, act=False, if_due=False, advance_only=False):
     """One idempotent pass. Returns the result dict (also persisted as status.json). Never raises on bad input: a failed observation
     is itself reported as `state-unreadable`."""
     directory = monitor_dir(env.state_path)
@@ -1067,7 +1090,7 @@ def tick(env, act=False, if_due=False):
         return {'ran': False, 'why': 'another monitor holds the lock'}
     try:
         try:
-            return _tick_locked(env, directory, act, if_due)
+            return _tick_locked(env, directory, act, if_due, advance_only)
         except Exception as exc:   # a tick must leave a status behind, not a traceback launchd sends to /dev/null
             result = {'ran': True, 'at': iso(env.clock()), 'primary': 'state-unreadable', 'causes': {'state-unreadable': '%s: %s' % (
                 type(exc).__name__, str(exc)[:160])}, 'waiting': None, 'stalled': False, 'confirmed': False, 'actions': [],
@@ -1079,7 +1102,7 @@ def tick(env, act=False, if_due=False):
         os.close(lock_fd)
 
 
-def _tick_locked(env, directory, act, if_due):
+def _tick_locked(env, directory, act, if_due, advance_only=False):
     now = env.clock()
     wall, mono, boot = now.timestamp(), env.mono(), env.boot()
     path = directory / 'state.json'
@@ -1178,6 +1201,7 @@ def _tick_locked(env, directory, act, if_due):
               'owner_action': OWNER_ACTION.get(verdict['primary']), 'granted_is_execution': False, 'actions': [],
               'notes': verdict['notes'], 'notices': verdict['notices'] + wait_notices(entries, now, state['gaps'])}
     state['advances'] = [t for t in state['advances'] if wall - t < ADVANCE_WINDOW_S]
+    state['memory_advances'] = [t for t in state.get('memory_advances') or [] if wall - t < ADVANCE_WINDOW_S]
     incident_only = alerting['primary'] in INCIDENT_PRIMARY
     result['abandoned_claims'] = abandoned_report(env, entries, abandoned, state['dead_claims'], now, state['gaps'])
     result['notices'] = result['notices'] + ['%s claim abandoned: supervising process gone, never witnessed running; holds %d GiB, %d entries wait behind it (not released: report only)' % (
@@ -1185,17 +1209,27 @@ def _tick_locked(env, directory, act, if_due):
     wants_advance = waiting > 0 and not gap and confirmed and any(c in ADVANCE_CAUSES for c in alerting['causes']) and not (      # an abandoned claim is never advanced: the scheduler keeps it on purpose
         {'disk-floor', 'memory-pressure', 'state-unreadable'} & set(alerting['causes']))
     if wants_advance:
-        ok, why = advance_allowed(state, wall)
-        if not act:
+        advance_causes = [c for c in alerting['causes'] if c in ADVANCE_CAUSES]
+        memory_only = set(advance_causes) <= MEMORY_ADVANCE_CAUSES
+        ok, why = advance_allowed(state, wall, advance_causes)
+        if not (act or advance_only):
             result['actions'].append({'advance': 'would-run' if ok else why})
+        elif ok and kill_switch_on(directory):
+            result['actions'].append({'advance': 'kill-switch'})
         elif ok:
-            state['advances'].append(wall)      # recorded first: a crash or timeout after this point still counts against the bound
+            state['memory_advances' if memory_only else 'advances'].append(wall)      # recorded first: a crash or timeout after this point still counts against the bound
             persist(directory, state, cpu_now, states_now, window, blocker, progress_at, wall, mono, boot)
             try:
                 outcome = env.advance()
             except Exception as exc:
                 outcome = {'exit': None, 'out': '%s' % type(exc).__name__}
             result['actions'].append({'advance': 'ran', 'exit': outcome.get('exit')})
+            if memory_only:      # a recovering latch needs its own sample (see _sample_memory)
+                try:
+                    sampled = env.sample_memory()
+                except Exception as exc:
+                    sampled = {'exit': None, 'out': type(exc).__name__}
+                result['actions'].append({'memory-sample': sampled.get('exit')})
         else:
             result['actions'].append({'advance': why})
             if why == 'recovery-exhausted':
@@ -1218,7 +1252,7 @@ def _tick_locked(env, directory, act, if_due):
         state['last_alert'] = {'at': iso(now), 'cause': alerting['primary'], 'signature': sig, 'delivered': delivered, 'attempts': attempts}
         result['alert'] = dict(alert, delivered=delivered)
     handoff_incidents(env, state, verdict, entries, now, wall, result, gap and not fresh_start, claims=claims, directory=directory)
-    if act:
+    if act and not advance_only:      # advance-only never cancels an entry or signals a process
         recovery_pass(env, state, entries, now, wall, gap, directory, result,
                       lambda: persist(directory, state, cpu_now, states_now, window, blocker, progress_at, wall, mono, boot))
     result['registry_pruned'] = prune_wrappers(env, directory)
@@ -1832,9 +1866,9 @@ def inventory(root):
     return found
 
 
-def plist(script, act=True):
+def plist(script, act=True, advance_only=False):
     """The launchd agent as text. `script` must be the canonical checkout's copy: a path inside a feature worktree would vanish with it."""
-    flags = '<string>tick</string>' + ('<string>--act</string>' if act else '') + '<string>--if-due</string>'
+    flags = '<string>tick</string>' + ('<string>--advance-only</string>' if advance_only else '<string>--act</string>' if act else '') + '<string>--if-due</string>'
     return '''<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -1858,6 +1892,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest='cmd', required=True)
     t = sub.add_parser('tick')
     t.add_argument('--act', action='store_true', help='run the bounded recoveries: queue advance, abandoned-grant cancel, obsolete-wrapper SIGTERM (default: observe only)')
+    t.add_argument('--advance-only', action='store_true', help='run only `queue advance` (never cancel an entry or signal a process); the recovery.disabled kill switch stops it')
     t.add_argument('--if-due', action='store_true')
     t.add_argument('--json', action='store_true')
     s = sub.add_parser('status')
@@ -1870,6 +1905,7 @@ def main(argv=None):
     pl = sub.add_parser('plist')
     pl.add_argument('--checkout', required=True, help='the canonical checkout directory (its scripts/admission-monitor.py is the program)')
     pl.add_argument('--observe-only', action='store_true', help='omit --act: the agent only observes and reports')
+    pl.add_argument('--advance-only', action='store_true', help='write `tick --advance-only`: queue advance only, no cancel and no SIGTERM')
     args = parser.parse_args(argv)
     da, ma = load('disk-admission'), load('memory-admission')
     state_path = da.default_state_path()
@@ -1878,7 +1914,7 @@ def main(argv=None):
         if not script.is_file():
             print('no scripts/admission-monitor.py under %s' % args.checkout, file=sys.stderr)
             return 2
-        print(plist(script, act=not args.observe_only), end='')
+        print(plist(script, act=not args.observe_only, advance_only=args.advance_only and not args.observe_only), end='')
         return 0
     if args.cmd == 'callers':
         rows = inventory(Path.home() / 'Bryant-Developments')
@@ -1901,7 +1937,7 @@ def main(argv=None):
                 print('%-22s %-24s %-8s %-8s %-9s %s' % (row['ref'], row['kind'], row['id'] or '-', row['clock'] or '-', row['state'] or '-', row['action']))
             print('%s: %d closable, %d sent' % ('dry run' if out['dry_run'] else 'applied', sum(1 for r in out['rows'] if r['action'] == 'closable'), out['applied']))
         return 1 if out['failed'] else 0      # a send that failed is visible to the caller, not only in the rows
-    result = tick(env, act=args.act, if_due=args.if_due)
+    result = tick(env, act=args.act, if_due=args.if_due, advance_only=args.advance_only)
     print(json.dumps(result, indent=1, sort_keys=True) if args.json else '%s primary=%s waiting=%s stalled=%s actions=%s' % (
         result.get('at', '-'), result.get('primary', result.get('why')), result.get('waiting'), result.get('stalled'), result.get('actions')))
     return 0

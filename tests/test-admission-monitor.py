@@ -63,6 +63,7 @@ class MonitorBase(unittest.TestCase):
         self.boot = 111
         self.table = {}
         self.advances = []
+        self.samples = []
         self.alerts = []
         self.cleared = []
         self.old_env = os.environ.pop('ADMISSION_MONITOR_DIR', None)
@@ -99,7 +100,7 @@ class MonitorBase(unittest.TestCase):
         limits = mon.default_limits(da, ma)
         return mon.Env(self.shim, self.state_path, self.memory_state, limits, clock=self.clock, mono=lambda: self.clock.mono,
                        boot=lambda: self.boot, table=lambda: self.table, memory=lambda: dict(self.mem), free=lambda: self.free,
-                       advance=lambda: self.advances.append(self.clock.now) or {'exit': 0}, notify=lambda a: self.alerts.append(a) or True,
+                       advance=lambda: self.advances.append(self.clock.now) or {'exit': 0}, sample_memory=lambda: self.samples.append(self.clock.now) or {'exit': 0}, notify=lambda a: self.alerts.append(a) or True,
                        clear=lambda: self.cleared.append(self.clock.now) or True,
                        emit_incident=self.emit, emit_recovered=self.emit_recovered,
                        owner_process=lambda pid, token: self.process_answers.get(pid))      # never the real process table: unknown unless a test says otherwise
@@ -299,6 +300,10 @@ class Recovery(MonitorBase):
         self.assertEqual(len(self.advances), before)    # 120 s minimum between advances
 
     def test_failed_recoveries_are_bounded_per_rolling_window_and_reported_as_exhausted(self):
+        # This fixture's cause is a memory-latch recovery, which has its own faster bound (AdvanceOnly); switch that off to pin the general one.
+        real = mon.MEMORY_ADVANCE_CAUSES
+        mon.MEMORY_ADVANCE_CAUSES = frozenset()
+        self.addCleanup(setattr, mon, 'MEMORY_ADVANCE_CAUSES', real)
         exhausted = False
         for _ in range(60):
             out = self.tick(act=True, seconds=60)
@@ -318,6 +323,115 @@ class Recovery(MonitorBase):
         for _ in range(8):
             self.tick(act=True)
         self.assertEqual(self.advances, [])
+
+
+class AdvanceOnly(MonitorBase):
+    """Founder approval 2026-12-07 (HORO-2679): the monitor may run `queue advance` alone. It never cancels an entry or signals a process, a
+    `recovery.disabled` file stops it, and a recovering memory latch is sampled at a cadence that lets P2 finish."""
+
+    def setUp(self):
+        super().setUp()
+        self.enqueue('HORO-3001')
+        self.enqueue('HORO-3002')
+
+    def test_advance_only_advances_but_never_runs_the_guarded_recoveries(self):
+        calls = []
+        real = mon.recovery_pass
+        mon.recovery_pass = lambda *a, **k: calls.append(1)
+        self.addCleanup(setattr, mon, 'recovery_pass', real)
+        for _ in range(6):
+            self.tick(advance_only=True, seconds=30)
+        self.assertGreaterEqual(len(self.advances), 1)
+        self.assertEqual(calls, [])
+
+    def test_each_memory_recovery_advance_also_samples_the_memory_gate(self):
+        """advance probes the gate only while a grant is pending; a GRANTED head refused at claim time needs this sample to finish P2."""
+        for _ in range(6):
+            self.tick(advance_only=True, seconds=70)
+        self.assertGreaterEqual(len(self.advances), 2)
+        self.assertEqual(len(self.samples), len(self.advances))
+
+    def test_no_memory_sample_for_a_cause_that_is_not_a_memory_recovery(self):
+        real = mon.MEMORY_ADVANCE_CAUSES
+        mon.MEMORY_ADVANCE_CAUSES = frozenset()
+        self.addCleanup(setattr, mon, 'MEMORY_ADVANCE_CAUSES', real)
+        for _ in range(6):
+            self.tick(advance_only=True, seconds=70)
+        self.assertGreaterEqual(len(self.advances), 1)
+        self.assertEqual(self.samples, [])
+
+    def test_the_kill_switch_also_stops_the_memory_sample(self):
+        directory = mon.monitor_dir(self.state_path)
+        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        (directory / mon.RECOVERY_KILL_SWITCH).write_text('')
+        for _ in range(6):
+            self.tick(advance_only=True, seconds=70)
+        self.assertEqual(self.samples, [])
+
+    def test_act_still_runs_the_guarded_recoveries(self):
+        calls = []
+        real = mon.recovery_pass
+        mon.recovery_pass = lambda *a, **k: calls.append(1)
+        self.addCleanup(setattr, mon, 'recovery_pass', real)
+        self.tick(act=True)
+        self.assertEqual(calls, [1])
+
+    def test_the_kill_switch_stops_advance_only_too(self):
+        directory = mon.monitor_dir(self.state_path)
+        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+        (directory / mon.RECOVERY_KILL_SWITCH).write_text('')
+        seen = []
+        for _ in range(6):
+            seen += self.tick(advance_only=True, seconds=30)['actions']
+        self.assertEqual(self.advances, [])
+        self.assertIn({'advance': 'kill-switch'}, seen)
+
+    def test_observe_only_is_unchanged_without_the_flag(self):
+        for _ in range(6):
+            self.tick(seconds=30)
+        self.assertEqual(self.advances, [])
+
+    def test_a_memory_latch_recovery_is_sampled_fast_enough_to_finish_p2(self):
+        """P2 needs 10 samples >= 60 s apart. The general bound (120 s, 5 per 30 min) cannot reach that inside half an hour."""
+        memory = {'memory-hysteresis-static-compressor': 'x'}
+        state, now, taken = {'advances': []}, 1_000_000.0, 0
+        for i in range(24):   # 24 ticks of 72 s stay inside one 30 min window
+            ok, _why = mon.advance_allowed(state, now + i * 72, memory)
+            if ok:
+                state['advances'].append(now + i * 72)
+                taken += 1
+        self.assertGreaterEqual(taken, 10)
+        self.assertLessEqual(taken, mon.ADVANCE_MEMORY_MAX_PER_WINDOW)
+        general, state, taken = {'frozen-queue': 'x'}, {'advances': []}, 0
+        for i in range(24):   # 24 ticks of 72 s stay inside one 30 min window
+            ok, _why = mon.advance_allowed(state, now + i * 72, general)
+            if ok:
+                state['advances'].append(now + i * 72)
+                taken += 1
+        self.assertLessEqual(taken, mon.ADVANCE_MAX_PER_WINDOW)
+
+    def test_the_memory_bound_applies_only_when_every_cause_is_a_memory_recovery(self):
+        state = {'advances': [1_000_000.0]}
+        self.assertEqual(mon.advance_allowed(state, 1_000_070.0, {'memory-hysteresis': 'x'}), (True, 'ok'))
+        self.assertEqual(mon.advance_allowed(state, 1_000_070.0, {'memory-hysteresis': 'x', 'frozen-queue': 'y'}), (False, 'min-gap'))
+        self.assertEqual(mon.advance_allowed(state, 1_000_070.0), (False, 'min-gap'))
+
+    def test_a_long_memory_recovery_does_not_use_up_the_general_bound(self):
+        state, now = {'advances': [], 'memory_advances': [1_000_000.0 + i * 72 for i in range(24)]}, 1_000_000.0 + 24 * 72
+        self.assertEqual(mon.advance_allowed(state, now, {'stale-claim': 'x'}), (True, 'ok'))
+        self.assertEqual(mon.advance_allowed(state, now, {'memory-hysteresis': 'x'}), (True, 'ok'))
+
+    def test_memory_advances_are_recorded_in_their_own_log(self):
+        for _ in range(4):
+            self.tick(advance_only=True, seconds=70)
+        state = json.loads((mon.monitor_dir(self.state_path) / 'state.json').read_text())
+        self.assertGreaterEqual(len(state['memory_advances']), 1)
+        self.assertEqual(state['advances'], [])
+
+    def test_the_plist_writes_advance_only_and_never_act(self):
+        text = mon.plist(Path('/x/scripts/admission-monitor.py'), act=True, advance_only=True)
+        self.assertIn('<string>--advance-only</string>', text)
+        self.assertNotIn('--act', text)
 
 
 class Persistence(MonitorBase):
