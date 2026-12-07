@@ -686,7 +686,9 @@ def advance_allowed(state, now_wall, causes=()):
     advanceable cause is a memory-latch recovery the faster ADVANCE_MEMORY_* bound applies (see the constants)."""
     memory = bool(causes) and set(causes) <= MEMORY_ADVANCE_CAUSES
     gap, cap = (ADVANCE_MEMORY_MIN_GAP_S, ADVANCE_MEMORY_MAX_PER_WINDOW) if memory else (ADVANCE_MIN_GAP_S, ADVANCE_MAX_PER_WINDOW)
-    log = [t for t in state.get('advances') or [] if now_wall - t < ADVANCE_WINDOW_S]
+    # Separate logs: a long memory-latch recovery (up to 30 samples) must not use up the general five, or a stale-claim advance that follows would
+    # report recovery-exhausted for up to 30 minutes.
+    log = [t for t in state.get('memory_advances' if memory else 'advances') or [] if now_wall - t < ADVANCE_WINDOW_S]
     if log and now_wall - max(log) < gap:
         return False, 'min-gap'
     if len(log) >= cap:
@@ -799,7 +801,7 @@ def sanitize_state(state):
     recoveries = state.get('recoveries')
     recoveries = {k: c for k, c in ((k, clean_recovery(v)) for k, v in recoveries.items() if isinstance(k, str) and len(k) <= 64) if c} if isinstance(recoveries, dict) else {}
     return dict(schema=1, gaps=gaps, incidents=bound_incidents(incidents), recovery_log=log, dead_claims=dead, candidates=candidates, recoveries=recoveries, last_tick=last, blocker=blocker, alerts=alerts, cpu=cpu, states=states, window=window,
-                advances=nums(state.get('advances'), 64), progress_at=progress if finite(progress) else None,
+                advances=nums(state.get('advances'), 64), memory_advances=nums(state.get('memory_advances'), 64), progress_at=progress if finite(progress) else None,
                 last_alert=state.get('last_alert') if isinstance(state.get('last_alert'), dict) and finite(state['last_alert'].get('clear_next', 0))
                 and type(state['last_alert'].get('clear_tries', 0)) is int else None,
                 gap_streak=state.get('gap_streak') if type(state.get('gap_streak')) is int and 0 <= state['gap_streak'] < 10 ** 6 else 0,
@@ -1199,6 +1201,7 @@ def _tick_locked(env, directory, act, if_due, advance_only=False):
               'owner_action': OWNER_ACTION.get(verdict['primary']), 'granted_is_execution': False, 'actions': [],
               'notes': verdict['notes'], 'notices': verdict['notices'] + wait_notices(entries, now, state['gaps'])}
     state['advances'] = [t for t in state['advances'] if wall - t < ADVANCE_WINDOW_S]
+    state['memory_advances'] = [t for t in state.get('memory_advances') or [] if wall - t < ADVANCE_WINDOW_S]
     incident_only = alerting['primary'] in INCIDENT_PRIMARY
     result['abandoned_claims'] = abandoned_report(env, entries, abandoned, state['dead_claims'], now, state['gaps'])
     result['notices'] = result['notices'] + ['%s claim abandoned: supervising process gone, never witnessed running; holds %d GiB, %d entries wait behind it (not released: report only)' % (
@@ -1206,20 +1209,22 @@ def _tick_locked(env, directory, act, if_due, advance_only=False):
     wants_advance = waiting > 0 and not gap and confirmed and any(c in ADVANCE_CAUSES for c in alerting['causes']) and not (      # an abandoned claim is never advanced: the scheduler keeps it on purpose
         {'disk-floor', 'memory-pressure', 'state-unreadable'} & set(alerting['causes']))
     if wants_advance:
-        ok, why = advance_allowed(state, wall, [c for c in alerting['causes'] if c in ADVANCE_CAUSES])
+        advance_causes = [c for c in alerting['causes'] if c in ADVANCE_CAUSES]
+        memory_only = set(advance_causes) <= MEMORY_ADVANCE_CAUSES
+        ok, why = advance_allowed(state, wall, advance_causes)
         if not (act or advance_only):
             result['actions'].append({'advance': 'would-run' if ok else why})
         elif ok and kill_switch_on(directory):
             result['actions'].append({'advance': 'kill-switch'})
         elif ok:
-            state['advances'].append(wall)      # recorded first: a crash or timeout after this point still counts against the bound
+            state['memory_advances' if memory_only else 'advances'].append(wall)      # recorded first: a crash or timeout after this point still counts against the bound
             persist(directory, state, cpu_now, states_now, window, blocker, progress_at, wall, mono, boot)
             try:
                 outcome = env.advance()
             except Exception as exc:
                 outcome = {'exit': None, 'out': '%s' % type(exc).__name__}
             result['actions'].append({'advance': 'ran', 'exit': outcome.get('exit')})
-            if set(c for c in alerting['causes'] if c in ADVANCE_CAUSES) <= MEMORY_ADVANCE_CAUSES:      # a recovering latch needs its own sample (see _sample_memory)
+            if memory_only:      # a recovering latch needs its own sample (see _sample_memory)
                 try:
                     sampled = env.sample_memory()
                 except Exception as exc:
