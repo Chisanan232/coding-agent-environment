@@ -2863,7 +2863,7 @@ def format_trial_report(report):
 
 
 def queue_release(state_path, qid, now=None, session_id=None, token_fn=process_token, table_fn=None, confirm_ended=False,
-                  free_fn=read_free_bytes):
+                  free_fn=measure_free_bytes):
     """_queue_release, then the run-end measurement outside the lock (an owner release is not seen by queue_advance's release pass)."""
     out = _queue_release(state_path, qid, now, session_id, token_fn, table_fn, confirm_ended)
     if out.get('ok'):
