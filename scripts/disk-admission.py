@@ -3551,8 +3551,9 @@ def _excl_only_blockers(budget, in_use, lanes, floor_ok, free, reserved, entry, 
 
 def _floor_only_blockers(budget, in_use, lanes, floor_ok, free, entry):
     """[] when `entry` (the oldest waiting head) is refused by the disk floor alone and could not start even with nothing reserved, else
-    None. Pure. The head must have a free lane and a budget that is ok, band GREEN, within the cap, with no exclusion clash and the byte floor as its only
-    resource reason; and free - entry bytes must already be below HEAVY_FLOOR. Its wait then ends only when free space grows from
+    None. Pure. The head must have a free lane and a host budget with no exclusion clash; beside a running job (in_use > 0) that budget must also be ok,
+    band GREEN, within the cap, with the byte floor as its only resource reason (on lane 1 the budget enforces nothing, so its band and
+    memory reasons are ignored); and free - entry bytes must already be below HEAVY_FLOOR. Its wait then ends only when free space grows from
     outside the queue, so a small later job's declared bytes cannot delay it: the head would be refused with or without that job. As
     soon as the head would fit on an empty queue (free - bytes >= HEAVY_FLOOR) this returns None and the pass drains instead, so
     backfill can never keep a head from a disk that has become large enough (SPE-188). An empty list means no job's release is awaited."""

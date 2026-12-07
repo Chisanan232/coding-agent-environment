@@ -176,6 +176,7 @@ class FloorOnlyHead(tb.Base):
         self.assertEqual(da._floor_only_blockers(amber, 0, 3, False, 135 * GIB, head), [])
         self.assertIsNone(da._floor_only_blockers(amber, 1, 3, False, 135 * GIB, head))   # lane 2+ enforces the budget
         self.assertIsNone(da._floor_only_blockers(dict(amber, excl_clash=[{'kind': 'reservation'}]), 0, 3, False, 135 * GIB, head))
+        self.assertIsNone(da._floor_only_blockers(None, 0, 3, False, 135 * GIB, head))   # no host sample: fail closed
         self.assertIsNone(da._floor_only_blockers(amber, 0, 3, True, 135 * GIB, head))   # the floor itself passes: nothing to backfill
 
     def stream(self, declared, persist, cap=1, rounds=60, free0=135):
