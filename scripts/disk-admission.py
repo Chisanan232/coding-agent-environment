@@ -1364,7 +1364,13 @@ def _end_measurement(state_path, record, free_bytes, now):
                 if all(ln.get(k) == v for k, v in key.items()) and ln.get('event') != 'end']
         line = dict(key, v=MEASUREMENT_VERSION, ts=iso_utc(now), event='end', duration_s=None, free_delta_bytes=None,
                     free_bytes=free_bytes)
+        if record.get('queue_id'):
+            line['queue_id'] = record['queue_id']
+        if isinstance(record.get('class'), str):
+            line['class'] = record['class']
         if mine:
+            # The host-wide free-space change is only that run's footprint when nothing else ran or was cleaned meanwhile.
+            line['solo'] = all(type(ln.get('concurrent')) is int and ln['concurrent'] <= 1 for ln in mine)
             started = _parse_time(mine[0]['ts'])
             line['duration_s'] = max(0, int((now - started).total_seconds()))
             first = mine[0].get('free_bytes')
@@ -1943,7 +1949,26 @@ def queue_advance(state_path, free_fn=measure_free_bytes, now=None, token_fn=pro
         for key in ('expired', 'released', 'cancelled'):
             out[key] = first[key] + out[key]
     _measure(state_path, 'advance', seen.get('free'), now)
+    _end_released_runs(state_path, out.get('released') or (), seen.get('free'), now)
     return out
+
+
+def _end_released_runs(state_path, released_ids, free_bytes, now):
+    """Write the run-end measurement line for each queue entry this advance recorded as RELEASED. The legacy release() is the only
+    other writer, and queued runs never pass through it, so before this the log held no end line at all. Observational: never raises."""
+    global MEASUREMENT_FAILURES
+    try:
+        wanted = set(released_ids)
+        if not wanted:
+            return
+        for entry in _queue_entries(state_path)[0]:
+            holder = entry.get('holder')
+            if entry['id'] in wanted and isinstance(holder, dict) and isinstance(entry.get('label'), str):
+                _end_measurement(state_path, {'label': entry['label'], 'pid': holder.get('pid'),
+                                              'start_token': holder.get('start_token'), 'queue_id': entry['id'],
+                                              'class': entry.get('class')}, free_bytes, now)
+    except Exception:
+        MEASUREMENT_FAILURES += 1
 
 
 def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, host=None, memory=None, waiter_token_fn=None):
