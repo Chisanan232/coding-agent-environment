@@ -589,6 +589,16 @@ class ReleaseEvidence(QueueBase):
         again = [x for x in (self.path.parent / 'measurements.jsonl').read_text().splitlines() if '"end"' in x]
         self.assertEqual(len(again), 1)
 
+    def test_a_run_already_ended_by_the_legacy_release_gets_no_second_end_line(self):
+        a, job = self.claimed()
+        self.advance()
+        da.release('nda-horo-2070', self.path, lambda: 390 * GIB)       # legacy path ends the run and deletes the reservation
+        job.kill()
+        job.wait()
+        self.advance(now=self.now + timedelta(seconds=120))             # the queue's release pass now sees the exit too
+        log = (self.path.parent / 'measurements.jsonl').read_text().splitlines()
+        self.assertEqual(len([x for x in log if '"end"' in x]), 1)
+
     def test_past_ttl_but_alive_holder_is_not_released(self):
         a, job = self.claimed()
         self.enqueue('HORO-2071')
@@ -1112,6 +1122,14 @@ class DetachedWorkload(QueueBase):
         wrapper.wait()
         self.assertEqual(self.advance()['granted'], [])
         return a, b, c, child
+
+    def test_owner_release_writes_one_run_end_measurement(self):
+        a, b, c, child = self.zombie_unresolved()
+        self.assertTrue(da.queue_release(self.path, a, now=self.now, confirm_ended=True, free_fn=lambda: 390 * GIB)['ok'])
+        self.advance()
+        log = (self.path.parent / 'measurements.jsonl').read_text().splitlines()
+        ends = [json.loads(x) for x in log if '"end"' in x]
+        self.assertEqual([(x['queue_id'], x['free_bytes']) for x in ends], [(a, 390 * GIB)])
 
     def test_owner_release_frees_an_unresolved_claim_and_fifo_resumes(self):
         a, b, c, child = self.zombie_unresolved()
