@@ -60,7 +60,7 @@ ls -l ~/.cache/coding-agent-environment/admission-monitor/
 
 Expected: `last exit code = 0`, `status.json` less than 2 minutes old, `granted_is_execution: false`.
 
-4. After at least a day of observe-only receipts with no false alert, switch on recovery: print the plist again without `--observe-only`, replace the file, and reload (`launchctl bootout` then `bootstrap`, as below).
+4. After at least a day of observe-only receipts with no false alert, switch on recovery: print the plist again with `--advance-only` (queue advance only; see "Advance-only mode" below) or, for the full guarded recoveries, without `--observe-only`, replace the file, and reload (`launchctl bootout` then `bootstrap`, as below).
 
 ## What `--act` does now (SPE-176 wiring, ADR 0019)
 
@@ -162,7 +162,7 @@ tail -n 5 ~/.cache/coding-agent-environment/admission-monitor/receipts.jsonl
 
 Expected: `--advance-only` in the arguments, last exit 0, a fresh `at`. While the queue is idle the actions list is empty. During a memory-latch stall the receipts
 show `{"advance": "ran"}` then `{"memory-sample": 0}` about every 70 s, the P2 count in `~/.cache/coding-agent-environment/memory-admission/state.json.p2`
-(`p2_hist`) rises by one per tick, and the head is claimed within about 12 ticks of the gate admitting.
+(`p2_hist`, a sidecar of `state.json`) rises by one per tick, and the head is claimed within about 12 ticks of the gate admitting.
 
 ### Kill switch and rollback
 
