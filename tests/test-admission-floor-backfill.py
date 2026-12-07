@@ -157,6 +157,27 @@ class FloorOnlyHead(tb.Base):
         self.assertEqual(da._floor_only_blockers(budget, 0, 3, False, 135 * GIB, head), [])
         self.assertIsNone(da._floor_only_blockers(budget, 3, 3, False, 135 * GIB, head))
 
+    def test_a_shadow_only_amber_band_on_lane_one_does_not_hide_the_floor_only_head(self):
+        """2026-12-07: q001646 (40 GiB) at the head with 135 GiB free; the shadow budget read AMBER with a projected-memory reason, which
+        lane 1 never enforces (_budget_refusal admits in_use 0 on the disk rules alone). The floor-only gate still demanded band GREEN and
+        exactly one byte-floor reason, so no later entry that fit was ever evaluated and no backfill-decision was written for 6 h."""
+        self.shape()
+        self.band = 'AMBER'
+        with backfill():
+            out = self.advance(free=135 * GIB)
+        self.assertEqual(out['backfilled'], [self.small_a])
+        self.assertEqual(self.state(self.head), 'QUEUED')
+
+    def test_the_floor_only_gate_ignores_unenforced_lane_one_budget_reasons_but_not_a_clash(self):
+        self.shape()
+        head = next(e for e in da._queue_entries(self.path)[0] if e['id'] == self.head)
+        amber = {'status': 'ok', 'band': 'AMBER', 'cap_reason': None, 'excl_clash': False,
+                 'resource_reasons': ['byte floor: 95 GiB left', 'memory: projected 96.7 GiB > 76.8 GiB (RAM x (1 - 40%))']}
+        self.assertEqual(da._floor_only_blockers(amber, 0, 3, False, 135 * GIB, head), [])
+        self.assertIsNone(da._floor_only_blockers(amber, 1, 3, False, 135 * GIB, head))   # lane 2+ enforces the budget
+        self.assertIsNone(da._floor_only_blockers(dict(amber, excl_clash=[{'kind': 'reservation'}]), 0, 3, False, 135 * GIB, head))
+        self.assertIsNone(da._floor_only_blockers(amber, 0, 3, True, 135 * GIB, head))   # the floor itself passes: nothing to backfill
+
     def stream(self, declared, persist, cap=1, rounds=60, free0=135):
         """Each round one new job of `declared` GiB is offered; a granted one runs, then finishes and keeps `persist` GiB (a cargo target).
         Returns the lowest free - reserved seen when a grant was made, the final free space and the number of grants."""
