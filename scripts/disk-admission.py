@@ -3551,18 +3551,27 @@ def _excl_only_blockers(budget, in_use, lanes, floor_ok, free, reserved, entry, 
 
 def _floor_only_blockers(budget, in_use, lanes, floor_ok, free, entry):
     """[] when `entry` (the oldest waiting head) is refused by the disk floor alone and could not start even with nothing reserved, else
-    None. Pure. The head must have a free lane and a budget that is ok, band GREEN, within the cap, with no exclusion clash and the byte floor as its only
-    resource reason; and free - entry bytes must already be below HEAVY_FLOOR. Its wait then ends only when free space grows from
+    None. Pure. The head must have a free lane and a host budget with no exclusion clash; beside a running job (in_use > 0) that budget must also be ok,
+    band GREEN, within the cap, with the byte floor as its only resource reason (on lane 1 the budget enforces nothing, so its band and
+    memory reasons are ignored); and free - entry bytes must already be below HEAVY_FLOOR. Its wait then ends only when free space grows from
     outside the queue, so a small later job's declared bytes cannot delay it: the head would be refused with or without that job. As
     soon as the head would fit on an empty queue (free - bytes >= HEAVY_FLOOR) this returns None and the pass drains instead, so
     backfill can never keep a head from a disk that has become large enough (SPE-188). An empty list means no job's release is awaited."""
     if floor_ok or in_use >= lanes or free - entry['bytes'] >= HEAVY_FLOOR:
         return None
-    if not budget or budget.get('status') != 'ok' or budget.get('band') != 'GREEN' or budget.get('cap_reason'):
-        return None
-    reasons = list(budget.get('resource_reasons') or [])
-    if budget.get('excl_clash') or len(reasons) != 1 or not reasons[0].startswith('byte floor:'):
-        return None   # exactly the disk-floor reason: memory, CPU or an exclusion key are other refusals
+    if in_use == 0:
+        # Lane 1 is admitted by the disk rules alone (_budget_refusal): its shadow budget enforces nothing, so a band other than GREEN or
+        # a projected-memory reason cannot be why the head waits. Requiring them to be clean hid a floor-only head for 6 h on 2026-12-07
+        # (AMBER, 'memory: projected ...'): no later entry was evaluated and no backfill-decision was written. An exclusion clash is
+        # still another refusal. Lane 2+ keeps the strict check below.
+        if not budget or budget.get('excl_clash'):
+            return None   # no host sample at all: the candidate check below needs one, so fail closed as before
+    else:
+        if not budget or budget.get('status') != 'ok' or budget.get('band') != 'GREEN' or budget.get('cap_reason'):
+            return None
+        reasons = list(budget.get('resource_reasons') or [])
+        if budget.get('excl_clash') or len(reasons) != 1 or not reasons[0].startswith('byte floor:'):
+            return None   # exactly the disk-floor reason: memory, CPU or an exclusion key are other refusals
     if _lane_refusal(dict(budget, resource_reasons=[], would_admit=True), in_use, free, 0, 0, entry):
         return None
     return []
