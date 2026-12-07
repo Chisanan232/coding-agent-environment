@@ -416,6 +416,18 @@ class AdvanceOnly(MonitorBase):
         self.assertEqual(mon.advance_allowed(state, 1_000_070.0, {'memory-hysteresis': 'x', 'frozen-queue': 'y'}), (False, 'min-gap'))
         self.assertEqual(mon.advance_allowed(state, 1_000_070.0), (False, 'min-gap'))
 
+    def test_a_long_memory_recovery_does_not_use_up_the_general_bound(self):
+        state, now = {'advances': [], 'memory_advances': [1_000_000.0 + i * 72 for i in range(24)]}, 1_000_000.0 + 24 * 72
+        self.assertEqual(mon.advance_allowed(state, now, {'stale-claim': 'x'}), (True, 'ok'))
+        self.assertEqual(mon.advance_allowed(state, now, {'memory-hysteresis': 'x'}), (True, 'ok'))
+
+    def test_memory_advances_are_recorded_in_their_own_log(self):
+        for _ in range(4):
+            self.tick(advance_only=True, seconds=70)
+        state = json.loads((mon.monitor_dir(self.state_path) / 'state.json').read_text())
+        self.assertGreaterEqual(len(state['memory_advances']), 1)
+        self.assertEqual(state['advances'], [])
+
     def test_the_plist_writes_advance_only_and_never_act(self):
         text = mon.plist(Path('/x/scripts/admission-monitor.py'), act=True, advance_only=True)
         self.assertIn('<string>--advance-only</string>', text)
