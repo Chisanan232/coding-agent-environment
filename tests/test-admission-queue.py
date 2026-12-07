@@ -574,6 +574,21 @@ class ReleaseEvidence(QueueBase):
         self.assertEqual((self.entries()[a]['state'], release['evidence'], release['holder_alive']), ('RELEASED', 'holder-exited', False))
         self.assertTrue((self.path.parent / 'queue/granted' / b).exists())
 
+    def test_queue_release_writes_a_run_end_measurement_with_the_solo_flag(self):
+        a, job = self.claimed()
+        self.advance()                    # samples the live holder: the run's first line
+        job.kill()
+        job.wait()
+        self.advance(now=self.now + timedelta(seconds=120))
+        lines = [json.loads(x) for x in (self.path.parent / 'measurements.jsonl').read_text().splitlines()]
+        ends = [x for x in lines if x.get('event') == 'end']
+        self.assertEqual(len(ends), 1, lines)
+        self.assertEqual((ends[0]['queue_id'], ends[0]['label'], ends[0]['solo']), (a, 'nda-horo-2070', True))
+        self.assertIn('free_delta_bytes', ends[0])
+        self.advance(now=self.now + timedelta(seconds=240))     # already RELEASED: no second end line
+        again = [x for x in (self.path.parent / 'measurements.jsonl').read_text().splitlines() if '"end"' in x]
+        self.assertEqual(len(again), 1)
+
     def test_past_ttl_but_alive_holder_is_not_released(self):
         a, job = self.claimed()
         self.enqueue('HORO-2071')
