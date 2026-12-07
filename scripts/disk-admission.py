@@ -1360,8 +1360,10 @@ def _end_measurement(state_path, record, free_bytes, now):
     global MEASUREMENT_FAILURES
     try:
         key = _run_key(record)
-        mine = [ln for ln in _read_measurement_lines(state_path)[0]
-                if all(ln.get(k) == v for k, v in key.items()) and ln.get('event') != 'end']
+        everything = [ln for ln in _read_measurement_lines(state_path)[0] if all(ln.get(k) == v for k, v in key.items())]
+        if any(ln.get('event') == 'end' for ln in everything):
+            return  # one end line per run: the legacy release() and the queue's release pass can both see the same run
+        mine = [ln for ln in everything if ln.get('event') != 'end']
         line = dict(key, v=MEASUREMENT_VERSION, ts=iso_utc(now), event='end', duration_s=None, free_delta_bytes=None,
                     free_bytes=free_bytes)
         if record.get('queue_id'):
@@ -2860,7 +2862,16 @@ def format_trial_report(report):
     return '\n'.join(rows + ['verdict: %s' % report['verdict'], 'note: ' + report['note']])
 
 
-def queue_release(state_path, qid, now=None, session_id=None, token_fn=process_token, table_fn=None, confirm_ended=False):
+def queue_release(state_path, qid, now=None, session_id=None, token_fn=process_token, table_fn=None, confirm_ended=False,
+                  free_fn=read_free_bytes):
+    """_queue_release, then the run-end measurement outside the lock (an owner release is not seen by queue_advance's release pass)."""
+    out = _queue_release(state_path, qid, now, session_id, token_fn, table_fn, confirm_ended)
+    if out.get('ok'):
+        _end_released_runs(state_path, [qid], _free_or_none(free_fn), now or datetime.now(timezone.utc))
+    return out
+
+
+def _queue_release(state_path, qid, now=None, session_id=None, token_fn=process_token, table_fn=None, confirm_ended=False):
     """Owner's explicit release of a CLAIMED entry whose holder is unresolved (or already exited). Never signals a process.
 
     The only way out for a job that cannot be proved finished (an invisible detached workload, a job that ended before any
