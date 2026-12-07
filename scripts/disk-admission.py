@@ -3563,8 +3563,8 @@ def _floor_only_blockers(budget, in_use, lanes, floor_ok, free, entry):
         # a projected-memory reason cannot be why the head waits. Requiring them to be clean hid a floor-only head for 6 h on 2026-12-07
         # (AMBER, 'memory: projected ...'): no later entry was evaluated and no backfill-decision was written. An exclusion clash is
         # still another refusal. Lane 2+ keeps the strict check below.
-        if budget and budget.get('excl_clash'):
-            return None
+        if not budget or budget.get('excl_clash'):
+            return None   # no host sample at all: the candidate check below needs one, so fail closed as before
     else:
         if not budget or budget.get('status') != 'ok' or budget.get('band') != 'GREEN' or budget.get('cap_reason'):
             return None
