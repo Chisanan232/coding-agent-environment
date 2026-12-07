@@ -3558,11 +3558,19 @@ def _floor_only_blockers(budget, in_use, lanes, floor_ok, free, entry):
     backfill can never keep a head from a disk that has become large enough (SPE-188). An empty list means no job's release is awaited."""
     if floor_ok or in_use >= lanes or free - entry['bytes'] >= HEAVY_FLOOR:
         return None
-    if not budget or budget.get('status') != 'ok' or budget.get('band') != 'GREEN' or budget.get('cap_reason'):
-        return None
-    reasons = list(budget.get('resource_reasons') or [])
-    if budget.get('excl_clash') or len(reasons) != 1 or not reasons[0].startswith('byte floor:'):
-        return None   # exactly the disk-floor reason: memory, CPU or an exclusion key are other refusals
+    if in_use == 0:
+        # Lane 1 is admitted by the disk rules alone (_budget_refusal): its shadow budget enforces nothing, so a band other than GREEN or
+        # a projected-memory reason cannot be why the head waits. Requiring them to be clean hid a floor-only head for 6 h on 2026-12-07
+        # (AMBER, 'memory: projected ...'): no later entry was evaluated and no backfill-decision was written. An exclusion clash is
+        # still another refusal. Lane 2+ keeps the strict check below.
+        if budget and budget.get('excl_clash'):
+            return None
+    else:
+        if not budget or budget.get('status') != 'ok' or budget.get('band') != 'GREEN' or budget.get('cap_reason'):
+            return None
+        reasons = list(budget.get('resource_reasons') or [])
+        if budget.get('excl_clash') or len(reasons) != 1 or not reasons[0].startswith('byte floor:'):
+            return None   # exactly the disk-floor reason: memory, CPU or an exclusion key are other refusals
     if _lane_refusal(dict(budget, resource_reasons=[], would_admit=True), in_use, free, 0, 0, entry):
         return None
     return []
