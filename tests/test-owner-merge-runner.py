@@ -1428,8 +1428,13 @@ class ArgvFixedness(Base):
         self.assertIn("shell=False", src)
         self.assertNotIn("shell=True", src)
         self.assertNotIn("os.system", src)
-        for forbidden in ("--admin", "--squash", "--rebase", "--auto", "--delete-branch"):
+        for forbidden in ("--admin", "--rebase", "--auto", "--delete-branch"):
             self.assertNotIn(f'"{forbidden}"', src)
+        # SPE-213: --squash exists in exactly two places, the method flag table and the squash argv builder that check_argv re-validates.
+        places = [ln.strip() for ln in src.splitlines() if '"--squash"' in ln]
+        self.assertEqual(len(places), 2, places)
+        self.assertTrue(any(ln.startswith("MERGE_METHOD_FLAGS") for ln in places), places)
+        self.assertTrue(any('"--squash", "--subject"' in ln for ln in places), places)
 
     def test_real_subprocess_path_with_fake_executable_in_tmp(self):
         bin_path = self.tmp_real / "fake-gh"

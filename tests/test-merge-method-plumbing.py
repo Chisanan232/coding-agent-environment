@@ -31,12 +31,14 @@ class MergeMethodPlumbing(unittest.TestCase):
         out = gate.host_denied(REPO, 7, HEAD, "denied")
         self.assertEqual(out["blocked_operation"], gate.merge_command({"pr": 7, "repo": REPO, "head": HEAD}))
 
-    def test_gate_and_runner_agree_on_the_flag_table(self):
-        self.assertEqual(gate.MERGE_METHOD_FLAGS, runner.MERGE_METHOD_FLAGS)
+    def test_gate_and_runner_agree_on_every_method_the_gate_can_print(self):
+        # The runner knows squash (it builds the argv itself); the gate prints a squash command only once its wiring lands.
+        for method, flag in gate.MERGE_METHOD_FLAGS.items():
+            self.assertEqual(runner.MERGE_METHOD_FLAGS[method], flag)
 
     def test_an_unknown_method_is_refused_not_guessed(self):
         for method in ("squash", "rebase", "", "--squash"):
-            with self.assertRaises(KeyError):
+            with self.assertRaises(KeyError):  # even squash: its argv carries a subject and body and has its own builder
                 runner.merge_argv(REPO, "7", HEAD, method)
             with self.assertRaises(KeyError):
                 gate.merge_command({"pr": 7, "repo": REPO, "head": HEAD, "merge_method": method})
