@@ -1439,7 +1439,7 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
     return "PASS", [], facts
 
 
-def verify(run, repo, pr, head):
+def verify_merge_commit(run, repo, pr, head):
     if not REPO_RE.fullmatch(repo) or not re.fullmatch(r"[0-9a-f]{40}", head):
         return {"verdict": "ERROR", "reasons": ["BAD_REPO_OR_HEAD"]}
     p = _json(run, "pr", "view", str(pr), "--repo", repo, "--json", "state,mergeCommit,baseRefName")
@@ -1457,6 +1457,112 @@ def verify(run, repo, pr, head):
 
 
 MERGE_METHOD_FLAGS = {"merge": "--merge"}  # same single source of truth as the runner's merge_argv
+
+
+
+# --- Squash-merge verification (SPE-213) -------------------------------------------------------------------------------------
+# After a squash the reviewed head is no longer a parent of the result, so the merge-commit test cannot apply. A squash is
+# accepted only when (1) the squash commit has exactly one parent and is on the base, (2) its message records the Jira key, PR number,
+# reviewed head and base, and (3) its tree is exactly the tree that reviewed head produces on that parent. Tree equality is
+# exact (modes, deletions, renames, binaries); patch-id is not used because it ignores line positions and breaks when the base moved.
+JIRA_KEY_RE = re.compile(r"[A-Z][A-Z0-9]{1,9}-[1-9][0-9]{0,6}")
+TRAILER_RE = re.compile(r"^(Jira|PR|Reviewed-Head|Base): (.+)$", re.M)
+
+
+def check_squash_message(message, pr, head, base):
+    """Reasons the squash commit message does not record this PR, head and base (empty list = ok), and the Jira key found."""
+    subject = message.split("\n", 1)[0]
+    trailers = {}
+    for k, v in TRAILER_RE.findall(message):
+        trailers.setdefault(k, []).append(v.strip())
+    reasons, key = [], None
+    for name in ("Jira", "PR", "Reviewed-Head", "Base"):
+        if len(trailers.get(name, [])) != 1:
+            reasons.append(f"SQUASH_TRAILER_{name.upper().replace('-', '_')}: need exactly one '{name}:' trailer")
+    if reasons:
+        return reasons, None
+    key = trailers["Jira"][0]
+    if not JIRA_KEY_RE.fullmatch(key):
+        reasons.append("SQUASH_TRAILER_JIRA: not a Jira key")
+    elif f"[{key}]" not in subject:
+        reasons.append("SQUASH_SUBJECT_JIRA: the subject does not carry the same [KEY] as the Jira trailer")
+    if trailers["PR"][0] != f"#{pr}":
+        reasons.append("SQUASH_TRAILER_PR: PR trailer differs from the PR")
+    if trailers["Reviewed-Head"][0] != head:
+        reasons.append("SQUASH_TRAILER_HEAD: Reviewed-Head trailer differs from the reviewed head")
+    if trailers["Base"][0] != base:
+        reasons.append("SQUASH_TRAILER_BASE: Base trailer differs from the PR base")
+    return reasons, key
+
+
+def trial_merge_tree(git, clone, parent, head):
+    """Tree git itself produces by merging `head` onto `parent` (no working tree, no refs). None when the merge is not clean."""
+    rc, out = git(["-C", clone, "merge-tree", "--write-tree", parent, head])
+    first = out.strip().splitlines()[0] if out.strip() else ""
+    return first if rc == 0 and SHA_RE.fullmatch(first) else None
+
+
+def _local_git(args):
+    p = subprocess.run(["git", *args], capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+    return p.returncode, p.stdout
+
+
+def verify_squash(run, repo, pr, head, clone=None, git=_local_git):
+    if not REPO_RE.fullmatch(repo) or not SHA_RE.fullmatch(head):
+        return {"verdict": "ERROR", "reasons": ["BAD_REPO_OR_HEAD"]}
+    p = _json(run, "pr", "view", str(pr), "--repo", repo, "--json", "state,mergeCommit,baseRefName,headRefOid")
+    out = {"repo": repo, "pr": pr, "method": "squash", "reviewed_head": head}
+    if p["state"] != "MERGED" or not p.get("mergeCommit"):
+        return {**out, "verdict": "NOT_MERGED", "state": p["state"]}
+    squash, base = p["mergeCommit"]["oid"], p["baseRefName"]
+    out.update(base=base, squash_commit=squash)
+    reasons = []
+    if p.get("headRefOid") != head:
+        reasons.append("HEAD_DIFFERS: the PR's final head is not the reviewed head")
+    c = _json(run, "api", f"repos/{repo}/commits/{squash}", "--jq",
+              "{parents:[.parents[].sha],tree:.commit.tree.sha,message:.commit.message}")
+    parents = c["parents"]
+    if len(parents) != 1:
+        reasons.append(f"SQUASH_PARENTS: expected one parent, found {len(parents)}")
+    on_base = run("api", f"repos/{repo}/compare/{squash}...{base}", "--jq", ".status").strip()
+    if on_base not in ("identical", "ahead"):
+        reasons.append("SQUASH_NOT_ON_BASE")
+    msg_reasons, key = check_squash_message(c["message"], pr, head, base)
+    reasons += msg_reasons
+    out["jira"] = key
+    if len(parents) == 1:
+        parent = parents[0]
+        out["base_parent"] = parent
+        rel = run("api", f"repos/{repo}/compare/{parent}...{head}", "--jq", ".status").strip()
+        if rel in ("ahead", "identical"):  # parent is an ancestor of the reviewed head: no merge engine needed
+            head_tree = run("api", f"repos/{repo}/commits/{head}", "--jq", ".commit.tree.sha").strip()
+            out["content_check"] = "tier-a"
+            if head_tree != c["tree"]:
+                reasons.append("CONTENT_DIFFERS: squash tree differs from the reviewed head's tree")
+        elif clone is None:
+            out["content_check"] = "unproven"
+            out["verdict"] = "CONTENT_UNPROVEN"
+            out["reasons"] = reasons + ["base moved after review: pass --clone PATH to prove content with a trial merge"]
+            return out
+        else:
+            out["content_check"] = "tier-b"
+            rc1, _ = git(["-C", clone, "fetch", "--quiet", "origin", base, f"refs/pull/{pr}/head"])
+            trial = trial_merge_tree(git, clone, parent, head) if rc1 == 0 else None
+            if trial is None:
+                reasons.append("TRIAL_MERGE_FAILED: the reviewed head does not merge cleanly onto the squash parent")
+            elif trial != c["tree"]:
+                reasons.append("CONTENT_DIFFERS: squash tree differs from a trial merge of the reviewed head")
+    out["reasons"] = reasons
+    out["verdict"] = "MISMATCH" if reasons else "VERIFIED"
+    return out
+
+
+def verify(run, repo, pr, head, method="merge", clone=None):
+    if method == "squash":
+        return verify_squash(run, repo, pr, head, clone)
+    if method != "merge":
+        return {"verdict": "ERROR", "reasons": ["BAD_METHOD"]}
+    return verify_merge_commit(run, repo, pr, head)
 
 
 def merge_command(facts):
@@ -1518,6 +1624,17 @@ def select_executor(settings, facts, home, installed, repos):
 # (outcome, resolver, dimension) per reason code; resolver says who clears it.
 DENY, ASK = "DENY", "ASK"
 REASON_TABLE = {
+    # Post-merge squash verification (SPE-213): a mismatch is an incident to investigate, never a waivable gate.
+    "CONTENT_DIFFERS": (DENY, "none", "ENGINEERING_GATE"),
+    "HEAD_DIFFERS": (DENY, "none", "ENGINEERING_GATE"),
+    "SQUASH_NOT_ON_BASE": (DENY, "none", "ENGINEERING_GATE"),
+    "SQUASH_PARENTS": (DENY, "none", "ENGINEERING_GATE"),
+    "SQUASH_SUBJECT_JIRA": (DENY, "none", "ENGINEERING_GATE"),
+    "SQUASH_TRAILER_BASE": (DENY, "none", "ENGINEERING_GATE"),
+    "SQUASH_TRAILER_HEAD": (DENY, "none", "ENGINEERING_GATE"),
+    "SQUASH_TRAILER_JIRA": (DENY, "none", "ENGINEERING_GATE"),
+    "SQUASH_TRAILER_PR": (DENY, "none", "ENGINEERING_GATE"),
+    "TRIAL_MERGE_FAILED": (DENY, "none", "ENGINEERING_GATE"),
     "UNAUTHORIZED_REPO": (DENY, "none", "GITHUB_MERGE_ELIGIBILITY"), "NOT_CANONICAL_REPO": (DENY, "none", "GITHUB_MERGE_ELIGIBILITY"),
     "FORK_REPO": (DENY, "none", "GITHUB_MERGE_ELIGIBILITY"), "CROSS_REPOSITORY_HEAD": (DENY, "none", "GITHUB_MERGE_ELIGIBILITY"),
     "NOT_OPEN": (DENY, "none", "GITHUB_MERGE_ELIGIBILITY"), "BLOCKED_BY_REPOSITORY_RULES": (DENY, "none", "GITHUB_MERGE_ELIGIBILITY"),
@@ -1807,6 +1924,8 @@ def main(argv=None, run=None):
     LOCAL_HELP = f"owner trust file for the local-first CI basis (JSON, schema 1; only read with --ci-exception); default {LOCAL_FIRST_DEFAULT} when it exists"
     sub.choices["check"].add_argument("--local-first-config", help=LOCAL_HELP)
     sub.choices["verify"].add_argument("--head", required=True)
+    sub.choices["verify"].add_argument("--method", choices=("merge", "squash"), default="merge")
+    sub.choices["verify"].add_argument("--clone", help="local clone used only to prove content by a trial merge when the base moved after review (squash)")
     q = sub.add_parser("queue")
     q.add_argument("--repo", required=True)
     q.add_argument("--prs", required=True, help="comma-separated PR numbers, in the order to consider")
@@ -1902,7 +2021,7 @@ def main(argv=None, run=None):
             if out["decision"]["outcome"] == DENY and verdict == "PASS":
                 return 1
             return {"PASS": 0, "REFUSE": 1, "WAIT": 2}[verdict]
-        out = verify(run, a.repo, a.pr, a.head)
+        out = verify(run, a.repo, a.pr, a.head, a.method, a.clone)
         print(json.dumps(out, indent=1))
         return 0 if out["verdict"] == "VERIFIED" else 1
     except Exception as e:  # any failure is an ERROR (exit 3), never read as a REFUSE or a WAIT
