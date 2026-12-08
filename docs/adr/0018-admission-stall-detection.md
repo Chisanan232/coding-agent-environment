@@ -41,8 +41,8 @@ Add `scripts/admission-monitor.py`: a stdlib-only, deterministic, single-shot `t
   `memory-hysteresis`, `stale-claim` (holder exited, claim unreleased), `frozen-queue` (waiting work, nothing blocks it, nothing is being granted),
   `unclaimed-handoff` (a grant with no `waiter` unclaimed for 15 minutes, 75% of its 20 minute window; see below),
   `failed-continuation` (a grant with a waiter unclaimed for 45 minutes, 75% of its 60 minute window, or unclaimed grants whose reservation breaks the floor), `outdated-caller`
-  (a grant without the runner stamp of the current protocol), `stalled-running` (a claimed workload whose CPU time has not changed for
-  15 minutes: reported, never touched) and `unobservable` (memory metrics unreadable). A grant that lapsed unclaimed is a note in the
+  (a grant without the runner stamp of the current protocol), `stalled-running` (a claimed workload whose tree CPU time has not moved by at least 5 CPU-seconds against its anchored reading for
+  15 minutes: reported, never touched; millisecond polling drift does not restart the clock, SPE-176 after the 9 h q001708 hang) and `unobservable` (memory metrics unreadable). A grant that lapsed unclaimed is a note in the
   status, not a trigger. Only `stale-claim`, `frozen-queue`, `failed-continuation` and the two hysteresis causes can start an advance.
 - **Backfilled grants (ADR 0017 revision 9).** With bounded backfill on, a GRANTED or CLAIMED entry can have a higher seq than the QUEUED
   head it overtook. That is not a stall or an ordering fault: the monitor still takes the oldest waiting entry as the head, a backfilled

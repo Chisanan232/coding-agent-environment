@@ -73,6 +73,7 @@ FIRST_NOTICES_PER_TICK = 3    # incident notices handed to session-notify for th
 GAP_LEDGER_MAX = 32           # observation gaps remembered for discounting wait and run ages
 OUTBOX_NAME = 'owner-outbox.jsonl'
 CPU_STALL_S = 900             # a claimed, alive workload with no CPU growth this long is reported, never touched
+CPU_PROGRESS_MIN_S = 5.0      # CPU seconds of change against the anchored reading that count as work; a hung tree still polls (q001708: ~2 ms/s for 9 h) and must not restart the clock
 CONFIRM_SPACING_S = 30        # confirmations are counted at least this far apart
 CLEAR_AFTER_TICKS = 3         # clean ticks in a row before the alert channel is told the blockage ended
 CONFIRM_TICKS = 2             # consecutive ticks a cause must hold before it is acted on or alerted
@@ -1262,7 +1263,7 @@ def _tick_locked(env, directory, act, if_due, advance_only=False):
         status = env.da.holder_status(holder['pid'], holder['start_token'], holder.get('workload'), None, None)
         cpu = tree_cpu(table, holder['pid']) if table else 0.0
         before = cpu_prev.get(entry['id'])
-        if before is None or cpu != before['cpu']:      # any change counts: reaped children make a tree's total fall as well as rise
+        if before is None or abs(cpu - before['cpu']) >= CPU_PROGRESS_MIN_S:      # a reaped child makes the total fall as well as rise; drift under the minimum accumulates against the anchor instead of resetting it
             cpu_now[entry['id']] = {'cpu': cpu, 'at': wall}
             progress = progress or (before is not None)
         else:

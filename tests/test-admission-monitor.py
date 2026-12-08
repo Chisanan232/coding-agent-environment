@@ -274,6 +274,37 @@ class Progress(MonitorBase):
         self.assertIn('report only', out['causes']['stalled-running'])
         self.assertEqual(self.advances, [])
 
+    def test_a_hung_tree_that_still_polls_is_stalled_not_progressing(self):
+        """q001708: cargo-nextest idled for 9 h while its CPU counter crept by milliseconds; every creep used to restart the stall clock."""
+        self.mem['latched'] = False
+        self.enqueue('HORO-3003')
+        self.enqueue('HORO-3004')
+        entries = da._queue_entries(self.state_path)[0]
+        entries[0].update(state='CLAIMED', holder={'pid': 4242, 'start_token': 't'})
+        da._write_queue_entry(self.state_path, entries[0])
+        cpu = 10.0
+        self.table = {4242: (1, cpu)}
+        self.tick()
+        for _ in range(20):
+            cpu += 0.2                                                      # well under CPU_PROGRESS_MIN_S per tick, and over a minute in total
+            self.table = {4242: (1, cpu)}
+            out = self.tick()
+        self.assertEqual(out['primary'], 'stalled-running')
+
+    def test_drift_that_adds_up_to_real_work_counts_as_progress(self):
+        self.mem['latched'] = False
+        self.enqueue('HORO-3005')
+        self.enqueue('HORO-3006')
+        entries = da._queue_entries(self.state_path)[0]
+        entries[0].update(state='CLAIMED', holder={'pid': 4242, 'start_token': 't'})
+        da._write_queue_entry(self.state_path, entries[0])
+        self.table = {4242: (1, 10.0)}
+        self.tick()
+        for i in range(30):
+            self.table = {4242: (1, 10.0 + 2.5 * (i + 1))}                  # 2.5 s per tick: the anchor is passed every second tick
+            out = self.tick()
+        self.assertNotEqual(out['primary'], 'stalled-running')
+
 
 class Recovery(MonitorBase):
     def setUp(self):
