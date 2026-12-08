@@ -12,6 +12,20 @@ ROOT = Path(__file__).resolve().parents[1]
 ADAPTER = ROOT / "bin/coding-agent-resource"
 
 
+# Python source for a child that stays alive until the fake core has logged register_child and then a little longer. The adapter sends
+# release only if the child is still alive when it has the register_child reply (an already-exited child keeps the hold on purpose),
+# so a child that can exit first makes a release assertion race the adapter on a loaded host (SPE-214).
+LIVE_UNTIL_REGISTERED = (
+    "import os, time\n"
+    "log = os.environ['PROTOCOL_LOG']\n"
+    "for _ in range(200):\n"
+    "    try:\n"
+    "        if 'register_child' in open(log).read(): break\n"
+    "    except OSError: pass\n"
+    "    time.sleep(.05)\n"
+    "time.sleep(.5)\n")
+
+
 class ResourceAdapterTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -58,6 +72,10 @@ for line in sys.stdin:
  elif op == "renew" and mode == "crash_after_renew": os._exit(0)
  elif op == "register_child":
   child_pgid = request.get("pgid")
+  wait_file = os.environ.get("CORE_REGISTER_WAIT_FILE")
+  for _ in range(400 if wait_file else 0):
+   if os.path.exists(wait_file): break
+   time.sleep(0.05)
   time.sleep(float(os.environ.get("CORE_DELAY_REGISTER", "0")))
   reply = {"status":os.environ.get("CORE_STATUS_"+op.upper(), "ok")}
  elif op == "release" and child_pgid and mode == "check_group":
@@ -106,8 +124,7 @@ for line in sys.stdin:
 
     def test_hold_precedes_child_and_release_follows_exit_with_exact_native_argv(self):
         child = self.root / "child.py"
-        child.write_text('''import json, os, sys, time
-time.sleep(.2)
+        child.write_text(LIVE_UNTIL_REGISTERED + '''import json, os, sys, time
 open(os.environ["MARKER"], "w").write(json.dumps([sys.argv[1:], os.environ.get("GLOMERIS_RESOURCE_DIR")]))
 ''')
         env = dict(self.env, MARKER=str(self.marker))
@@ -160,7 +177,7 @@ open(os.environ["MARKER"], "w").write(json.dumps([sys.argv[1:], os.environ.get("
         child = self.root / "instant-child"
         child.write_text('#!/bin/sh\ntouch "$MARKER"\n')
         child.chmod(0o755)
-        env = dict(self.env, CORE_DELAY_REGISTER="0.6", MARKER=str(self.marker))
+        env = dict(self.env, CORE_REGISTER_WAIT_FILE=str(self.marker), CORE_DELAY_REGISTER="0.3", MARKER=str(self.marker))
         self.prelaunch_core(env)
         result = subprocess.run([sys.executable, str(ADAPTER), "--host", "claude", "--", str(child)],
                                 env=env, text=True, capture_output=True, timeout=15)
@@ -274,13 +291,13 @@ open(os.environ["MARKER"], "w").write(json.dumps([sys.argv[1:], os.environ.get("
 
     def test_unrecognized_release_status_preserves_claim_and_reports(self):
         env = dict(self.env, CORE_STATUS_RELEASE="future_status")
-        result = self.run_adapter(sys.executable, "-c", "pass", env=env)
+        result = self.run_adapter(sys.executable, "-c", LIVE_UNTIL_REGISTERED, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("release unconfirmed", result.stderr)
 
     def test_registration_carries_process_group_and_release_defers_to_core(self):
         leader = self.root / "leader.py"
-        leader.write_text('''import subprocess,sys
+        leader.write_text(LIVE_UNTIL_REGISTERED + '''import subprocess,sys
 subprocess.Popen([sys.executable,"-c","import time; time.sleep(.4)"])
 ''')
         env = dict(self.env, CORE_MODE="check_group")
@@ -299,7 +316,7 @@ subprocess.Popen([sys.executable,"-c","import time; time.sleep(.4)"])
         output.write_bytes(b"fixture object")
         sealed = self.root / "sealed"
         env = dict(self.env, PRODUCER_OUTPUT=str(output), SEALED_MARKER=str(sealed))
-        result = self.run_adapter(sys.executable, "-c", "pass", env=env)
+        result = self.run_adapter(sys.executable, "-c", LIVE_UNTIL_REGISTERED, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.requests()[-1]["op"], "release")
         self.assertTrue(output.exists())
@@ -307,8 +324,8 @@ subprocess.Popen([sys.executable,"-c","import time; time.sleep(.4)"])
 
     def test_short_child_exit_before_registration_ack_preserves_claim(self):
         child = self.root / "short-child.py"
-        child.write_text("pass\n")
-        env = dict(self.env, CORE_DELAY_REGISTER=".2")
+        child.write_text('import os\nopen(os.environ["MARKER"], "w").close()\n')
+        env = dict(self.env, CORE_REGISTER_WAIT_FILE=str(self.marker), CORE_DELAY_REGISTER=".3", MARKER=str(self.marker))
         result = self.run_adapter(sys.executable, str(child), env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("exited before registration was confirmed", result.stderr)
