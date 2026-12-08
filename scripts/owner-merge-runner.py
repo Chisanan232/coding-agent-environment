@@ -26,6 +26,7 @@ error (audited, fail closed; if a merge had been attempted the record says it ma
 import argparse
 import calendar
 import hashlib
+import unicodedata
 import urllib.parse
 import hmac
 import json
@@ -123,7 +124,35 @@ SQUASH_BRANCH_RE = re.compile(r"[A-Za-z0-9._-]+/(" + JIRA_KEY_RE.pattern + r")/[
 SQUASH_TITLE_RE = re.compile(r"\[(" + JIRA_KEY_RE.pattern + r")\] ([^\x00-\x7f]{1,12}) \(([a-z0-9._-]{1,40})\): (\S(?:.{0,97}\S)?)")
 HISTORY_HEAD_PREFIXES = ("fwdport/", "lineint/", "promote/")  # release-line.py heads: a squash would drop their provenance trailers
 BOT_HEAD_RE = re.compile(r"(dependabot|renovate)/")
-UNSAFE_TITLE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f`$\\\"'\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]")
+UNSAFE_TITLE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f`$\\\"'\u061c\u200b\u200c\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff]")  # U+200D is allowed only inside the gitmoji, see parse_squash_title
+
+
+def _gitmoji_ok(g):
+    """A gitmoji is symbols (emoji, regional indicators, skin tones) with optional variation selectors and joiners between two
+    symbols. Letters, marks on their own, whitespace, format and private-use characters are not a gitmoji."""
+    if not 1 <= len(g) <= 12 or g[0] in "\u200d" or g[-1] == "\u200d" or "\u200d\u200d" in g:
+        return False
+    for i, ch in enumerate(g):
+        cat = unicodedata.category(ch)
+        if ch == "\u200d":
+            if unicodedata.category(g[i - 1]) not in ("So", "Sk", "Mn") or i + 1 >= len(g) or unicodedata.category(g[i + 1]) not in ("So", "Sk"):
+                return False
+        elif ch in "\ufe0e\ufe0f":
+            if i == 0 or unicodedata.category(g[i - 1]) not in ("So", "Sk"):
+                return False
+        elif cat not in ("So", "Sk"):
+            return False
+    return True
+
+
+def parse_squash_title(title):
+    """(key, gitmoji, scope, summary) of a safe '[KEY] <gitmoji> (<scope>): <summary>' title, else None."""
+    if UNSAFE_TITLE_RE.search(title) or len(title) > 120:
+        return None
+    t = SQUASH_TITLE_RE.fullmatch(title)
+    if not t or not _gitmoji_ok(t.group(2)) or "\u200d" in t.group(4):
+        return None
+    return t.group(1), t.group(2), t.group(3), t.group(4)
 
 
 def merge_plan(cfg, head_ref, title, default_branch, version_branches=(), history_prefixes=HISTORY_HEAD_PREFIXES):
@@ -141,11 +170,11 @@ def merge_plan(cfg, head_ref, title, default_branch, version_branches=(), histor
     reasons = []
     if UNSAFE_TITLE_RE.search(title) or len(title) > 120:
         return "refuse", None, ["SQUASH_TITLE_UNSAFE: the PR title has control characters, quotes, backticks, $ or is too long"]
-    b, t = SQUASH_BRANCH_RE.fullmatch(head_ref), SQUASH_TITLE_RE.fullmatch(title)
+    b, t = SQUASH_BRANCH_RE.fullmatch(head_ref), parse_squash_title(title)
     if not b or not t:
         return "refuse", None, ["SQUASH_KEY_MISSING: branch must be <phase>/<KEY>/<type>/<summary> and title '[KEY] <gitmoji> (<scope>): <summary>'"]
     key = b.group(1)
-    if t.group(1) != key:
+    if t[0] != key:
         reasons.append("SQUASH_KEY_MISMATCH: the branch and the title name different Jira keys")
     if key.split("-")[0] not in (cfg.get("jira_projects") or []):
         reasons.append("SQUASH_KEY_MISMATCH: the Jira project is not one this repo allows")
@@ -154,10 +183,10 @@ def merge_plan(cfg, head_ref, title, default_branch, version_branches=(), histor
 
 def squash_message(key, title, pr, head, base):
     """(subject, body) for the squash commit: the reviewed title plus the trailers verify checks. Built only from validated parts."""
-    t = SQUASH_TITLE_RE.fullmatch(title)
-    if not t or t.group(1) != key or UNSAFE_TITLE_RE.search(title):
+    t = parse_squash_title(title)
+    if not t or t[0] != key:
         raise ValueError("title does not carry the verified key in a safe form")
-    subject = f"{t.group(2)} ({t.group(3)}): {t.group(4)} [{key}] (#{pr})"
+    subject = f"{t[1]} ({t[2]}): {t[3]} [{key}] (#{pr})"
     return subject, f"Jira: {key}\nPR: #{pr}\nReviewed-Head: {head}\nBase: {base}\n"
 
 
