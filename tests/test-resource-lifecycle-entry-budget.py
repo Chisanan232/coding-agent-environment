@@ -107,6 +107,15 @@ class EntryBudgetTests(unittest.TestCase):
         self.assertEqual(report["partial_entry"], self.dirs[1])
         self.assertEqual([Path(u["path"]).name for u in report["unmeasured"]], ["monster"])
 
+    def test_a_du_that_fails_fast_is_not_mislabelled_as_an_entry_budget_skip(self):
+        def failing_du(path, apparent=False, timeout=rl.DU_TIMEOUT):
+            return None if Path(path).name == "small1" else 5          # fails at once: the clock does not move
+
+        with mock.patch.object(rl, "du_kb", failing_du):
+            report, _ = self.inventory(90)
+        self.assertEqual(report["unmeasured_count"], 0)
+        self.assertIn("small1", [Path(r["path"]).name for r in report["resources"]])
+
     def test_calm_case_has_nothing_unmeasured(self):
         with mock.patch.object(rl, "du_kb", lambda *a, **k: 5):
             report, _ = self.inventory(900)
