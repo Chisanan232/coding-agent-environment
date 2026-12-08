@@ -19,8 +19,8 @@ import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[1]
 GIB = 2 ** 30
-SECRET_ARG = 'sentinel-argv-3c9e1f'
-SECRET_ENV = 'sentinel-env-value-77d2'
+ARGV_SENTINEL = 'sentinel-argv-3c9e1f'
+ENV_SENTINEL = 'sentinel-env-value-77d2'
 
 
 def load(name, file):
@@ -66,7 +66,7 @@ class Footprint(unittest.TestCase):
         self.state = self.dir / 'admission' / 'state.json'
         self.state.parent.mkdir()
         self.mode('free')
-        self.env = {'PATH': os.environ['PATH'], 'FAKE_DIR': str(self.dir), 'SECRET_TOKEN': SECRET_ENV}
+        self.env = {'PATH': os.environ['PATH'], 'FAKE_DIR': str(self.dir), 'SENTINEL_TOKEN': ENV_SENTINEL}
         self.patch(hr, 'RUNNER', str(self.dir / 'runner'))
         self.patch(hr, 'RECOVERY_LIB', str(self.dir / 'absent-recovery.py'))
         self.patch(hr, '_footprint_libs', lambda: (da, probe))
@@ -90,7 +90,7 @@ class Footprint(unittest.TestCase):
         self.env.pop('FP_WRITE', None)
         if write:
             self.env['FP_WRITE'] = str(target / 'artifact.rlib')
-        args = hr.parse(['--label', 'fp-job', '--bytes', str(bytes_), *extra, '--', str(self.dir / 'command'), SECRET_ARG])
+        args = hr.parse(['--label', 'fp-job', '--bytes', str(bytes_), *extra, '--', str(self.dir / 'command'), ARGV_SENTINEL])
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             code = hr.admitted(args, self.env, sleep=lambda s: None, clock=lambda: 0.0)
@@ -246,11 +246,11 @@ class Footprint(unittest.TestCase):
         self.assertEqual((code, self.ran(), self.lines()), (2, 0, []))
 
     def test_the_line_holds_no_argv_env_value_or_secret(self):
-        self.env['RUSTC_WRAPPER'] = 'sccache-' + SECRET_ENV
+        self.env['RUSTC_WRAPPER'] = 'sccache-' + ENV_SENTINEL
         self.invoke()
         text = (self.state.parent / da.MEASUREMENTS_NAME).read_text()
         self.assertIn('"footprint"', text)
-        for secret in (SECRET_ARG, SECRET_ENV, 'sccache-'):
+        for secret in (ARGV_SENTINEL, ENV_SENTINEL, 'sccache-'):
             self.assertNotIn(secret, text)
         self.assertIs(self.one_line()['rustc_wrapper_set'], True)
 
