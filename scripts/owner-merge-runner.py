@@ -75,7 +75,7 @@ MIN_KEY_BYTES = 32
 LOGIN_RE = re.compile(r"(app/)?[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?")
 
 PR_FIELDS = ("state,isDraft,author,baseRefName,headRefName,headRefOid,isCrossRepository,mergeable,"
-             "mergeStateStatus,reviewDecision,reviews,statusCheckRollup,files")
+             "mergeStateStatus,reviewDecision,reviews,statusCheckRollup,files,title")
 READBACK_FIELDS = "state,mergeCommit,baseRefName"
 
 BOT_LOGINS = {"dependabot", "renovate"}
@@ -115,7 +115,7 @@ def gh_error(err, stage):
     return f"gh failure stage={stage} status={status or 'unknown'} category={category}"
 
 
-MERGE_METHOD_FLAGS = {"merge": "--merge"}  # the one place a merge method becomes a flag; every other method is refused for now
+MERGE_METHOD_FLAGS = {"merge": "--merge", "squash": "--squash"}  # the one place a merge method becomes a flag
 
 
 # --- Squash method selection and message (SPE-213, pure; not wired into any merge yet) -------------------------------------
@@ -191,8 +191,34 @@ def squash_message(key, title, pr, head, base):
 
 
 def merge_argv(repo, pr, sha, method="merge"):
-    """The only mutating command this program can run."""
+    """The merge-commit shape: one of the only two mutating commands this program can run."""
+    if method != "merge":
+        raise KeyError(method)  # a squash is built only by squash_merge_argv, which carries its subject and body
     return ["pr", "merge", pr, "--repo", repo, MERGE_METHOD_FLAGS[method], "--match-head-commit", sha]
+
+
+def squash_merge_argv(repo, pr, sha, subject, body):
+    """The squash shape: the subject and body are built by squash_message from validated parts and re-checked by check_argv."""
+    return ["pr", "merge", pr, "--repo", repo, "--squash", "--subject", subject, "--body", body, "--match-head-commit", sha]
+
+
+def repo_meta_argv(repo):
+    return ["api", f"repos/{repo}", "--jq", "{default_branch,allow_squash_merge}"]
+
+
+def squash_argv_ok(a):
+    """True only for exactly what squash_message would have built for this PR, repo and head."""
+    if len(a) != 12 or a != squash_merge_argv(a[4], a[2], a[11], a[7], a[9]):
+        return False
+    pr, sha, subject, body = a[2], a[11], a[7], a[9]
+    m = re.fullmatch(r"(.+) \[(" + JIRA_KEY_RE.pattern + r")\] \(#" + re.escape(pr) + r"\)", subject)
+    t = re.fullmatch(r"([^\x00-\x7f]{1,12}) \(([a-z0-9._-]{1,40})\): (\S(?:.{0,97}\S)?)", m.group(1)) if m else None
+    if not t or not _gitmoji_ok(t.group(1)) or "\u200d" in t.group(3) or UNSAFE_TITLE_RE.search(subject):
+        return False
+    lines = body.split("\n")
+    return (len(lines) == 5 and lines[4] == "" and lines[0] == f"Jira: {m.group(2)}" and lines[1] == f"PR: #{pr}"
+            and lines[2] == f"Reviewed-Head: {sha}" and lines[3].startswith("Base: ")
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", lines[3][6:]) is not None and ".." not in lines[3])
 
 
 def pr_view_argv(repo, pr, fields):
@@ -240,6 +266,10 @@ def check_argv(argv):
                 return kind
     if len(a) == 8 and a == merge_argv(a[4], a[2], a[7]) and PR_RE.fullmatch(a[2]) \
             and REPO_RE.fullmatch(a[4]) and SHA_RE.fullmatch(a[7]):
+        return "merge"
+    if len(a) == 4 and a[0] == "api" and REPO_RE.fullmatch(a[1].removeprefix("repos/")) and a == repo_meta_argv(a[1].removeprefix("repos/")):
+        return "repo-meta"
+    if len(a) == 12 and PR_RE.fullmatch(a[2]) and REPO_RE.fullmatch(a[4]) and SHA_RE.fullmatch(a[11]) and squash_argv_ok(a):
         return "merge"
     raise RuntimeError("refused gh argv outside the fixed shapes")
 
@@ -399,7 +429,7 @@ def load_allowlist(path):
 REPO_KEYS = {"required_checks", "reviewers", "require_server_side_protection", "accept_bypass_actors",
              "max_evidence_age_hours", "require_signed_evidence", "local_equivalent_ci",
              "independent_github_reviewers", "protection_capability", "required_local_checks",
-             "local_gate_only"}
+             "local_gate_only", "merge_method", "jira_projects"}
 
 
 def repo_config(allow, repo):
@@ -433,6 +463,11 @@ def repo_config(allow, repo):
     # local_gate_only drops the hosted-check requirement on the base, so every other guard must be present and strict.
     ok = ok and (not gate_only or (cfg["required_checks"] == [] and local_gate and prot is True
                                    and cap == "server-enforced" and lci is True))
+    method = cfg.get("merge_method", "merge") if ok else "merge"
+    projects = cfg.get("jira_projects", []) if ok else []
+    ok = ok and method in ("merge", "squash") and isinstance(projects, list) \
+        and all(isinstance(x, str) and re.fullmatch(r"[A-Z][A-Z0-9]{1,9}", x) for x in projects) and len(set(projects)) == len(projects) \
+        and (bool(projects) if method == "squash" else not projects)  # squash needs the projects it may squash for; merge takes none
     rlc = cfg.get("required_local_checks", []) if ok else []
     ok = ok and isinstance(rlc, list) and all(isinstance(x, str) and x.strip() and x == x.strip() for x in rlc) \
         and len(set(rlc)) == len(rlc)
@@ -450,7 +485,8 @@ def repo_config(allow, repo):
             "require_server_side_protection": prot, "accept_bypass_actors": bypass,
             "max_evidence_age_hours": age, "require_signed_evidence": signed, "local_equivalent_ci": lci,
             "independent_github_reviewers": [x.lower() for x in ind], "protection_capability": cap,
-            "required_local_checks": list(rlc), "local_gate_only": gate_only}
+            "required_local_checks": list(rlc), "local_gate_only": gate_only,
+            "merge_method": method, "jira_projects": list(projects)}
 
 
 def canonical_evidence(ev):
@@ -1116,6 +1152,26 @@ def decide(p, repo, pr, head, me, cfg, exempt=frozenset(), skip_ok=frozenset()):
     return pr_class, checks
 
 
+def merge_decision(runner, repo, pr, head, base, cfg, facts):
+    """('merge',) or ('squash', key, subject, body) for this PR. A repo that has not opted in is always ('merge',) with no extra read.
+    A squash needs a consistent Jira key and safe title (merge_plan) and the repository to allow squash merges; otherwise it refuses."""
+    if cfg["merge_method"] != "squash":
+        return ("merge",)
+    meta = runner.json(repo_meta_argv(repo))
+    default = meta.get("default_branch")
+    if not isinstance(default, str) or not default:
+        raise Refused(["SQUASH_REPO_UNREADABLE: the repository's default branch could not be read"])
+    method, key, reasons = merge_plan(cfg, facts.get("headRefName") or "", facts.get("title") or "", default)
+    if method == "refuse":
+        raise Refused(reasons)
+    if method == "merge":
+        return ("merge",)
+    if meta.get("allow_squash_merge") is not True:
+        raise Refused(["SQUASH_NOT_ENABLED: the repository does not allow squash merges; the owner enables it once the workflow is verified"])
+    subject, body = squash_message(key, facts.get("title") or "", pr, head, base)
+    return ("squash", key, subject, body)
+
+
 def evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin=None):
     """One complete read-and-decide pass. The base branch comes from the first PR read of the first pass and is
     pinned: every later PR read, the protection reads, the evidence and the read-back must agree with it, and the
@@ -1160,7 +1216,7 @@ def evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin=None):
                   local_equivalent_required=sorted(exempt & req), local_equivalent_optional=sorted(exempt - req),
                   exempted_entries=sum(v != "SUCCESS" and n in exempt for n, v in entries),
                   path_filtered_skips=sorted(skip_ok), merge_state=after.get("mergeStateStatus"))  # an exempted check is never reported as CI_PASS
-    return observed, pr_class, checks, info, {"base": base, "evidence": digest}
+    return observed, pr_class, checks, info, {"base": base, "evidence": digest, "plan": merge_decision(runner, repo, pr, head, base, cfg, after)}
 
 
 class AuditError(OSError):
@@ -1239,13 +1295,19 @@ def run(repo, pr, head, evidence, allowlist, audit, dry_run, gh, clock=time.time
         rec["decision"] = "APPROVE"
         # Full re-evaluation immediately before the one mutating call; any change refuses.
         try:
-            observed2, class2, checks2, rec["server_side"], _ = evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin)
+            observed2, class2, checks2, rec["server_side"], pin2 = evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin)
         except Refused as e:
             raise Refused(["changed before execution: " + x for x in e.reasons])
         if server_kind(rec["server_side"]) != kind:
             raise Refused(["changed before execution: the kind of server-side backing differs between passes"])
         if checks2 != rec["checks"]:
             raise Refused(["changed before execution: check results or CI classification differ"])
+        if pin2["plan"] != pin["plan"]:
+            raise Refused(["changed before execution: the merge method, title or message differs between passes"])
+        plan = pin["plan"]
+        rec["merge_method"] = plan[0]
+        if plan[0] == "squash":
+            rec["jira"] = plan[1]
         if observed2 != head or class2 != rec["class"]:
             rec["observed_head"] = observed2
             raise Refused(["changed before execution: head or PR class differs"])
@@ -1258,7 +1320,7 @@ def run(repo, pr, head, evidence, allowlist, audit, dry_run, gh, clock=time.time
             except OSError as e:
                 raise Refused(["audit record could not be written, refusing before execution: " + scrub(e)])
             rec["merge_attempted"] = True
-            mrc, _, merr = runner.call(merge_argv(repo, pr, head))
+            mrc, _, merr = runner.call(merge_argv(repo, pr, head) if plan[0] == "merge" else squash_merge_argv(repo, pr, head, plan[2], plan[3]))
             if mrc != 0:
                 rec["reasons"].append(gh_error(merr, "merge"))
                 rec["outcome"], code = ("DENIED", EXIT_DENIED) if DENIAL_RE.search(merr) else ("ERROR", EXIT_ERROR)
