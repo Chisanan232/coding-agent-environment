@@ -246,6 +246,54 @@ recorder's printed line as a PR comment (the local-first flow above), `evidence 
 run `record` once more at the same head. Limit: the record and logs are written by the same OS user that runs the tool, so this removes hand-typed results but cannot prove a forged record
 (a user who can edit the record and the logs together); the signature and the host's own classifier are the remaining controls.
 
+## Squash merge for an opted-in repository (SPE-213)
+
+Squash is the integration strategy for ordinary implementation PRs in a repository the owner has switched, one coherent commit per
+PR. It is opt-in per repository and changes nothing for any other repository: the default stays `--merge`.
+
+**Opting in (owner only).** In `~/.claude/owner-merge-runner-allowlist.json` set `"merge_method": "squash"` and
+`"jira_projects": ["SPE", ...]` for the repository, reinstall the runner (`scripts/install-owner-merge-runner.sh`), and only then enable
+"Allow squash merging" on the GitHub repository. Keep "Allow merge commits" on and never enable "Require linear history": sync,
+merge-back, promote and forward-port PRs need merge commits. No host permission rule changes; the agent never chooses the method, the
+runner builds the squash argv itself.
+
+**Which PRs squash.** `merge_plan` (runner) decides. Forward-port, line-integration and promote heads (`fwdport/`, `lineint/`,
+`promote/`), bot heads, the default branch and version-branch heads keep `--merge`: a squash would drop their provenance trailers or
+rewrite version ancestry. Every other PR needs one Jira key shared by its branch (`<phase>/<KEY>/<type>/<summary>`) and its title
+(`[KEY] <gitmoji> (<scope>): <summary>`), the key's project in `jira_projects`, and a safe title (no quotes, backticks, `$`, control,
+bidi or zero-width characters; the gitmoji is checked by Unicode category, a joiner is only valid between two symbols). A PR without a
+consistent key is refused, never merged another way (`SQUASH_KEY_MISSING`, `SQUASH_KEY_MISMATCH`, `SQUASH_TITLE_UNSAFE`).
+
+**The commit.** Subject `<gitmoji> (<scope>): <summary> [KEY] (#N)`, body exactly four trailers: `Jira`, `PR`, `Reviewed-Head`, `Base`.
+Nothing from the PR description or the review comments is copied. Detailed evidence stays in the PR, Jira and the evidence records.
+
+**Gate and runner.** `check` prints `merge_method` and a `verify_command`. In a squash repository an ordinary PR is only offered
+through the runner (`SQUASH_REQUIRES_RUNNER` otherwise); `queue` applies the same rules and `host-denied` prints the runner command.
+A listed repository whose `merge_method`/`jira_projects` are malformed is refused (`SQUASH_CONFIG_INVALID`), never treated as `merge`.
+The gate loads `owner-merge-runner.py` from its own directory to share `merge_plan`, so the two scripts must be installed together. The runner reads the default branch and `allow_squash_merge`, refuses with
+`SQUASH_NOT_ENABLED` before any merge call if the repository does not allow squash, re-decides the plan on its second evaluation
+pass (a title or branch change between passes refuses), and its `check_argv` accepts a squash argv only when subject, key, PR, head
+and base agree with its body.
+
+**Verify (read-only).** `owner-merge-gate.py verify --repo R --pr N --head H --method squash [--clone PATH]`. VERIFIED needs one
+parent, the squash commit on the base, the four trailers matching the PR and the subject's `[KEY]`, the PR's final head equal to the
+reviewed head, and a content proof by tree equality: when the squash parent is an ancestor of the reviewed head, the squash tree must
+equal the head's tree; when the base moved after review, `--clone` is required and the squash tree must equal what
+`git merge-tree --write-tree <parent> <head>` produces, otherwise the result is `CONTENT_UNPROVEN` and exits non-zero. Patch-id is
+deliberately not used: it ignores line positions and breaks when the base moves. A mismatch is an incident to investigate, not a gate
+to waive.
+
+**Stacked PRs.** When a parent PR is squash merged, its child still carries the parent's commits, so the child's diff against the new
+base would duplicate them. `check` holds a child (`STACK_PARENT_SQUASHED`) only when its base branch still sits exactly on the final
+head of a parent PR that merged into the default branch as a single-parent squash commit; a reused or long-lived branch name, a parent
+merged with a merge commit, or a deleted base branch (GitHub retargets those children itself) never holds. Reconcile without
+rewriting shared history: retarget the child to the default branch (`gh pr edit N --base <default>`), merge the default branch into the
+child with a normal merge commit (no force-push), then refresh review and CI at the new head. Merging the default branch into a child
+that touched the parent's lines can conflict; resolve it in the child like any other merge conflict.
+
+**Rollback.** Set `merge_method` back to `merge` (or remove the keys) in the allowlist; the next merge uses `--merge`. Already
+squashed history is left as it is.
+
 ## Version integration branches (Development-Ahead / Sequential Release)
 
 `main` is the protected cumulative release baseline. A founder-approved version integration branch (for example

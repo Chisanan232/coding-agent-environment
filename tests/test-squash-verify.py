@@ -92,6 +92,21 @@ class SquashVerifyTierA(unittest.TestCase):
         self.assertEqual(omg.verify(FakeGh(), REPO, PR, HEAD, "bogus")["verdict"], "ERROR")
 
 
+class SquashVerifyUsesOnlyAllowedReads(unittest.TestCase):
+    """The real gate wrapper refuses any gh call outside its read-only allowlist; the verifier must stay inside it."""
+
+    def guarded(self, fake):
+        def run(*a):
+            omg.read_only(a)
+            return fake(*a)
+        return run
+
+    def test_tier_a_and_tier_b_make_only_allowlisted_calls(self):
+        self.assertEqual(verify(self.guarded(FakeGh()))["verdict"], "VERIFIED")
+        git = lambda a: (0, "") if "fetch" in a else (0, TREE + "\n")  # noqa: E731
+        self.assertEqual(verify(self.guarded(FakeGh(rel="diverged")), "/clone", git)["verdict"], "VERIFIED")
+
+
 class SquashVerifyTierB(unittest.TestCase):
     def test_base_moved_without_a_clone_is_unproven_never_verified(self):
         out = verify(FakeGh(rel="diverged"))
