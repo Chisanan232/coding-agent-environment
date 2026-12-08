@@ -26,7 +26,7 @@ MUTANTS = [
     ("local_gate_only bypass actors", '        if actors:\n            raise Refused(["local_gate_only: a ruleset allows bypass actors"])', '        pass'),
     ("local_gate_only ruleset unreadable", '        if rc != 0 or not isinstance(actors, list) or not all(isinstance(a, dict) for a in actors):\n            raise Refused(["local_gate_only', '        if False:\n            raise Refused(["local_gate_only'),
     ("head pin", '    if observed != head:\n        bad.append("observed head differs from expected head")', '    if False:\n        bad.append("observed head differs from expected head")'),
-    ("pre-exec full re-evaluation removed", '            observed2, class2, checks2, rec["server_side"], _ = evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin)', '            observed2, class2, checks2 = head, rec["class"], rec["checks"]'),
+    ("pre-exec full re-evaluation removed", '            observed2, class2, checks2, rec["server_side"], pin2 = evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin)', '            observed2, class2, checks2, pin2 = head, rec["class"], rec["checks"], pin'),
     ("pre-exec class compare", 'or class2 != rec["class"]', 'or False'),
     ("pre-exec head compare", 'if observed2 != head', 'if False'),
     ("server protection check skipped", '        info = check_server_protection(runner, repo, base, cfg)', '        info = {"contexts": []}'),
@@ -225,6 +225,20 @@ MUTANTS = [
     ("pfs: real proof used in decision", 'pr_class, checks = decide(facts, repo, pr, head, me, cfg, exempt, skip_ok)', 'pr_class, checks = decide(facts, repo, pr, head, me, cfg, exempt, frozenset(cfg["required_checks"]))'),
     ("pfs: run argv shape", 'for rx, kind in ((RUN_PATH_RE, "run"), (RUN_JOBS_RE, "run-jobs")):', 'for rx, kind in ():'),
     ("pfs: api errors refuse not crash-through", 'except (Unproven, RuntimeError):\n            continue', 'except Unproven:\n            continue'),
+    # SPE-213 squash path
+    ("squash: default repos skip the metadata read", '    if cfg["merge_method"] != "squash":\n        return ("merge",)', '    if False:\n        return ("merge",)'),
+    ("squash: allow_squash_merge preflight", '    if meta.get("allow_squash_merge") is not True:', '    if False:'),
+    ("squash: merge_plan refusal honoured", '    if method == "refuse":\n        raise Refused(reasons)', '    if method == "refuse":\n        pass'),
+    ("squash: plan pinned across passes", '        if pin2["plan"] != pin["plan"]:', '        if False:'),
+    ("squash: argv body PR trailer", 'lines[1] == f"PR: #{pr}"', 'True'),
+    ("squash: argv body head trailer", 'lines[2] == f"Reviewed-Head: {sha}"', 'True'),
+    ("squash: argv body key trailer", 'lines[0] == f"Jira: {m.group(2)}"', 'True'),
+    ("squash: argv gitmoji check", 'not _gitmoji_ok(t.group(1)) or', 'False or'),
+    ("squash: argv equals the builder", 'a != squash_merge_argv(a[4], a[2], a[11], a[7], a[9])', 'False'),
+    ("squash: config projects rule", '(bool(projects) if method == "squash" else not projects)', 'True'),
+    ("squash: merge_argv refuses non-merge", '    if method != "merge":\n        raise KeyError(method)', '    if False:\n        raise KeyError(method)'),
+    ("squash: history heads keep merge", '    if (head_ref.startswith(tuple(history_prefixes)) or', '    if (False or'),
+    ("squash: project allowed", '    if key.split("-")[0] not in (cfg.get("jira_projects") or []):', '    if False:'),
 ]
 
 
