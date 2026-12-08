@@ -127,6 +127,40 @@ class Notices(unittest.TestCase):
         self.assertEqual(len(out), mon.NOTICE_LIST_MAX + 1)
         self.assertIn("4 more waiters run a non-deployed script", out[-1])
 
+    def test_a_fifo_a_huge_file_or_a_symlinked_last_component_is_never_read_blockingly_or_fully(self):
+        fifo_dir = self.root / "fifo"
+        fifo_dir.mkdir()
+        os.mkfifo(fifo_dir / "heavy-run")
+        big = self.root / "big"
+        big.mkdir()
+        (big / "heavy-run").write_bytes(b"x" * (mon.WAITER_SCRIPT_MAX_BYTES + 1))
+        link = self.root / "lnk"
+        link.mkdir()
+        (link / "heavy-run").symlink_to(self.deployed / "heavy-run")
+        found = {"q1": ("heavy-run", str(fifo_dir / "heavy-run")), "q2": ("heavy-run", str(big / "heavy-run"))}
+        started = time.monotonic()
+        self.assertEqual(mon.stale_waiter_notices(found, str(self.deployed)), [])      # would hang on the FIFO if it were read
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(mon.stale_waiter_notices({"q3": ("heavy-run", str(self.deployed / "heavy-run"))}, str(big)), [])      # a huge deployed file too
+        with self.assertRaises(OSError):      # O_NOFOLLOW: the digest refuses a symlink in the last component (the caller treats OSError as no notice)
+            mon._script_digest(str(link / "heavy-run"))
+        self.assertEqual(mon.stale_waiter_notices({"q4": ("heavy-run", str(link / "heavy-run"))}, str(self.deployed)), [])
+
+    def test_the_default_probe_calls_get_a_timeout_that_cannot_outlive_the_budget(self):
+        seen = []
+        real = mon.subprocess.run
+        mon.subprocess.run = lambda *a, **k: seen.append(k["timeout"]) or subprocess.CompletedProcess(a, 1, "", "")
+        try:
+            mon.waiter_script_probe([entry("q1", pid=50)], budget_s=1)
+        finally:
+            mon.subprocess.run = real
+        self.assertTrue(seen and all(0.5 <= t <= 1.0 for t in seen), seen)
+
+    def test_one_entry_without_an_id_does_not_hide_the_others(self):
+        rows = {50: (1, ["python3", "/a/heavy-run"])}
+        found = mon.waiter_script_probe([{"state": "QUEUED", "waiter": {"pid": 50}}, entry("q2", pid=50)], command=lambda p: rows.get(p))
+        self.assertEqual(found, {"q2": ("heavy-run", "/a/heavy-run")})
+
     def test_nothing_from_the_command_line_reaches_a_notice(self):
         command = lambda pid: (1, ["python3", self.copy("heavy-run", "old\n"), "--token", "ghp_SECRETSECRETSECRET1234"])  # noqa: E731
         found = mon.waiter_script_probe([entry("q1", pid=7)], command=command)
