@@ -86,6 +86,16 @@ class Trial(unittest.TestCase):
     def criteria(self, report):
         return {c['name']: c for c in report['criteria']}
 
+    def test_a_footprint_line_never_moves_a_jobs_timing_or_overlap(self):
+        qid = self.job('build-crate', T0, 10, 600, overlapped=False, release=False)
+        window = (T0 - timedelta(hours=1), T0 + timedelta(days=1))
+        before = da.trial_report(self.path, *window, now=T0 + timedelta(days=1))
+        da._append_measurement(self.path, {'label': 'job-1', 'pid': 7, 'start_token': 't', 'v': 1, 'event': 'footprint',
+                                           'ts': iso(T0 + timedelta(hours=5)), 'queue_id': qid, 'fp_v': 1})
+        after = da.trial_report(self.path, *window, now=T0 + timedelta(days=1))
+        self.assertEqual(before['criteria'], after['criteria'])
+        self.assertEqual({k: v for k, v in before.items() if k != 'criteria'}, {k: v for k, v in after.items() if k != 'criteria'})
+
     def test_a_clean_trial_passes_with_the_figures_the_fixture_implies(self):
         self.scenario()
         report = self.report()

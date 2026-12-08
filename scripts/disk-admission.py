@@ -1185,6 +1185,9 @@ def _release(label, state_path):
 # pid and start token only: never argv, a command line or the environment.
 MEASUREMENTS_NAME = 'measurements.jsonl'
 MEASUREMENT_VERSION = 1
+# Lines in the measurement log that are not part of a run's start/sample history: the end summary and the per-run
+# footprint (SPE-216). Readers that derive timing or concurrency from a run's earlier lines must skip them.
+RUN_LINE_EXCLUDED_EVENTS = ('end', 'footprint')
 MEASUREMENT_FAILURES = 0
 SAMPLE_INTERVAL_S = 60  # the snapshot refresher's cadence, so figures are lower bounds
 MIN_SOLO_RUNS = 3
@@ -1363,7 +1366,7 @@ def _end_measurement(state_path, record, free_bytes, now):
         everything = [ln for ln in _read_measurement_lines(state_path)[0] if all(ln.get(k) == v for k, v in key.items())]
         if any(ln.get('event') == 'end' for ln in everything):
             return  # one end line per run: the legacy release() and the queue's release pass can both see the same run
-        mine = [ln for ln in everything if ln.get('event') != 'end']
+        mine = [ln for ln in everything if ln.get('event') not in RUN_LINE_EXCLUDED_EVENTS]
         line = dict(key, v=MEASUREMENT_VERSION, ts=iso_utc(now), event='end', duration_s=None, free_delta_bytes=None,
                     free_bytes=free_bytes)
         if record.get('queue_id'):
@@ -1400,7 +1403,7 @@ def measurements_summary(state_path):
     lines, skipped = _read_measurement_lines(state_path)
     runs = {}
     for line in lines:
-        if line.get('event') == 'end' or type(line.get('rss_bytes')) is not int:
+        if line.get('event') in RUN_LINE_EXCLUDED_EVENTS or type(line.get('rss_bytes')) is not int:
             continue
         key = (line['label'], line.get('pid'), line.get('start_token'))
         run = runs.setdefault(key, {'class': line.get('class') or line['label'] or 'unclassified', 'peak': 0, 'concurrent': False,
@@ -2707,7 +2710,7 @@ def trial_report(state_path, since, until=None, baseline=None, now=None, policy=
     measurement_lines = _read_measurement_lines(state_path)[0]
     by_qid = {}
     for line in measurement_lines:
-        if line.get('event') != 'end' and isinstance(line.get('queue_id'), str):
+        if line.get('event') not in RUN_LINE_EXCLUDED_EVENTS and isinstance(line.get('queue_id'), str):
             by_qid.setdefault(line['queue_id'], []).append(line)
     jobs = _trial_jobs(entries, by_qid, since, until)
     base_jobs = _trial_jobs(entries, by_qid, baseline[0], baseline[1]) if baseline else jobs
