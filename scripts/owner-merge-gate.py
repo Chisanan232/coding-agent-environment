@@ -1187,7 +1187,7 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
     if p["isCrossRepository"]:
         reasons.append("CROSS_REPOSITORY_HEAD: head lives in another repository")
     default_branch = meta["defaultBranchRef"]["name"]
-    facts.update(head_ref=p.get("headRefName") or "", title=p.get("title") or "", default_branch=default_branch)  # squash planning (SPE-213)
+    facts["_squash"] = {"head_ref": p.get("headRefName") or "", "title": p.get("title") or "", "default_branch": default_branch}  # squash planning (SPE-213); never printed
     pol = (version_policy or {}).get(repo.lower())
     head_ref = p.get("headRefName") or ""
     future_version_into_main = bool(pol and base == default_branch
@@ -1642,35 +1642,83 @@ def _runner_module():
 
 
 def repo_merge_config(home, repo):
-    """The allowlist's merge_method and jira_projects for this repo; ('merge', []) when absent or unreadable (the default)."""
+    """(method, projects) from the allowlist. ('merge', []) when the file, the repo or the key is absent or the file does not parse
+    (the runner fails closed on its own then). ('invalid', []) when the repo IS listed but its squash keys are malformed, so the gate
+    never prints a direct merge for an owner who meant squash."""
     try:
         with open(os.path.join(home, ALLOWLIST_REL)) as fh:
-            cfg = {k.lower(): v for k, v in json.load(fh)["repos"].items()}[repo.lower()]
-        method, projects = cfg.get("merge_method", "merge"), cfg.get("jira_projects", [])
-        if method in ("merge", "squash") and isinstance(projects, list):
-            return method, projects
+            repos = {k.lower(): v for k, v in json.load(fh)["repos"].items()}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        pass
-    return "merge", []
+        return "merge", []
+    cfg = repos.get(repo.lower())
+    if cfg is None:
+        return "merge", []
+    if not isinstance(cfg, dict):
+        return "invalid", []
+    method, projects = cfg.get("merge_method", "merge"), cfg.get("jira_projects", [])
+    if method not in ("merge", "squash") or not isinstance(projects, list) \
+            or (method == "squash" and not projects) or (method == "merge" and projects):
+        return "invalid", []
+    return method, projects
+
+
+def _stacked_on_squashed_parent(run, repo, base, default_branch):
+    """The merged parent PR number when `base` is still the head branch of a squash-merged parent, else None. Bounded so a reused or
+    long-lived branch name cannot hold PRs forever: the parent must have merged into the default branch as a single-parent commit
+    (a squash) and the base branch must still sit exactly on that parent's final head."""
+    if not BASE_REF_RE.fullmatch(base) or ".." in base:
+        return "?"
+    parents = _json(run, "pr", "list", "--repo", repo, "--state", "merged", "--head", base, "--json", "number,mergeCommit,baseRefName,headRefOid")
+    for parent in parents:
+        if parent.get("baseRefName") != default_branch or not parent.get("mergeCommit"):
+            continue
+        nparents = _json(run, "api", f"repos/{repo}/commits/{parent['mergeCommit']['oid']}", "--jq", "[.parents[].sha]|length")
+        if nparents != 1:
+            continue
+        try:
+            tip = run("api", f"repos/{repo}/branches/{base}", "--jq", ".commit.sha").strip()
+        except Exception:  # branch gone: GitHub retargets the child itself
+            continue
+        if tip == parent.get("headRefOid"):
+            return parent["number"]
+    return None
 
 
 def squash_gate(run, home, repo, facts, executor):
     """(refuse_reasons, wait_reasons) for a squash repo; ([], []) for every other repo, with no extra gh call."""
     method, projects = repo_merge_config(home, repo)
+    if method == "invalid":
+        return ["SQUASH_CONFIG_INVALID: this repo's merge_method/jira_projects in the owner's allowlist are malformed; the owner must fix them"], []
     if method != "squash":
         return [], []
-    plan, key, why = _runner_module().merge_plan({"merge_method": "squash", "jira_projects": projects}, facts.get("head_ref", ""),
-                                                 facts.get("title", ""), facts.get("default_branch", ""))
-    refuse = [r for r in why]
+    sq = facts.get("_squash") or {}
+    plan, key, why = _runner_module().merge_plan({"merge_method": "squash", "jira_projects": projects}, sq.get("head_ref", ""),
+                                                 sq.get("title", ""), sq.get("default_branch", ""))
+    refuse = list(why)
     if plan == "squash" and executor != "owner-merge-runner":
         refuse.append("SQUASH_REQUIRES_RUNNER: this repo squashes only through the owner-merge-runner; install it, add the repo to its allowlist and allow it")
     wait = []
-    if facts.get("base") and facts.get("base") != facts.get("default_branch"):
-        parents = _json(run, "pr", "list", "--repo", repo, "--state", "merged", "--head", facts["base"], "--json", "number,mergeCommit")
-        if parents:
-            wait.append(f"STACK_PARENT_SQUASHED: parent PR #{parents[0]['number']} (head {facts['base']}) is already merged; retarget this PR to "
-                        f"{facts.get('default_branch')}, merge it in (no force-push), then re-review and re-run CI")
+    if plan == "squash" and facts.get("base") and facts["base"] != sq.get("default_branch"):
+        parent = _stacked_on_squashed_parent(run, repo, facts["base"], sq.get("default_branch", ""))
+        if parent == "?":
+            wait.append("STACK_PARENT_SQUASHED: the base branch name is not safe to look up; retarget this PR to the default branch")
+        elif parent:
+            wait.append(f"STACK_PARENT_SQUASHED: parent PR #{parent} (head {facts['base']}) was squash merged and the base branch still sits on its "
+                        f"final head; retarget this PR to {sq.get('default_branch')}, merge it in (no force-push), then re-review and re-run CI")
     return refuse, wait
+
+
+def apply_squash(run, home, repo, verdict, reasons, facts, sel):
+    """Fold the squash gate into a PASS: (verdict, reasons, sel). Shared by check and queue so neither prints a command the other refuses."""
+    if verdict != "PASS" or sel is None:
+        return verdict, reasons, sel
+    refuse, wait = squash_gate(run, home, repo, facts, sel["executor"])
+    if refuse:
+        return "REFUSE", reasons + refuse + wait, None
+    if wait:
+        return "WAIT", reasons + wait, None
+    return verdict, reasons, sel
+
 
 # --- Three-outcome decision (SPE-118): ALLOW / ASK / DENY -----------------------------------------------------------------
 # The gate verdict (PASS/WAIT/REFUSE) is only the engineering and GitHub dimensions. A decision also needs the host tool
@@ -1684,6 +1732,7 @@ REASON_TABLE = {
     "SQUASH_KEY_MISMATCH": (ASK, "author_fixes_title", "ENGINEERING_GATE"),
     "SQUASH_TITLE_UNSAFE": (ASK, "author_fixes_title", "ENGINEERING_GATE"),
     "SQUASH_REQUIRES_RUNNER": (ASK, "owner_installs_runner", "ENGINEERING_GATE"),
+    "SQUASH_CONFIG_INVALID": (ASK, "owner_fixes_allowlist", "ENGINEERING_GATE"),
     "STACK_PARENT_SQUASHED": (ASK, "author_retargets_child", "GITHUB_MERGE_ELIGIBILITY"),
     # Post-merge squash verification (SPE-213): a mismatch is an incident to investigate, never a waivable gate.
     "CONTENT_DIFFERS": (DENY, "none", "ENGINEERING_GATE"),
@@ -1817,13 +1866,17 @@ def decide(verdict, reasons, facts, host="not_evaluated", command=None):
     return out
 
 
-def host_denied(repo, pr, head, message):
-    """Print-only record of a host refusal. A denial stands: no alternate route is ever offered."""
+def host_denied(repo, pr, head, message, home=None):
+    """Print-only record of a host refusal. A denial stands: no alternate route is ever offered. In a squash repo the operation
+    that was denied is the runner's, so that is what is printed; a direct merge command would be the wrong method there."""
     if not REPO_RE.fullmatch(repo) or not re.fullmatch(r"[0-9a-f]{40}", head):
         raise ValueError("bad repo or head")
+    home = home or os.path.expanduser("~")
     text = re.sub(r"[\r\n]+", " ", message)[:300]
+    facts = {"pr": pr, "repo": repo, "head": head}
+    blocked = runner_command(facts, home) if repo_merge_config(home, repo)[0] in ("squash", "invalid") else merge_command(facts)
     return {"status": "HARNESS_PERMISSION_BLOCK", "action": "stop", "alternate_route_allowed": False,
-            "blocked_operation": merge_command({"pr": pr, "repo": repo, "head": head}),
+            "blocked_operation": blocked,
             "host_message": text,
             "owner_action": "Run the blocked_operation yourself (prefix ! in the session), or approve it from /permissions > Recently denied. Then run verify."}
 
@@ -1942,6 +1995,11 @@ def queue_report(run, repo, prs, owners, ci_unavailable=False, settings=None, ve
             lines.append(f"#{n} ERROR  {type(e).__name__}: {str(e)[:200]}")
             continue
         sel = select_executor(settings, facts, os.path.expanduser("~"), *runner_available(os.path.expanduser("~"))) if verdict == "PASS" else None
+        try:
+            verdict, reasons, sel = apply_squash(run, os.path.expanduser("~"), repo, verdict, reasons, facts, sel)
+        except Exception as e:
+            lines.append(f"#{n} ERROR  {type(e).__name__}: {str(e)[:200]}")
+            continue
         decision = decide(verdict, reasons, facts, sel["host"] if sel else "not_evaluated", sel and sel["command"])
         lines.append(f"#{n} {verdict} [{facts.get('class', '?')}] decision={decision['outcome']}" + (f"  {'; '.join(reasons)}" if reasons else ""))
         if verdict == "WAIT" and facts.get("approve_command"):
@@ -2064,15 +2122,13 @@ def main(argv=None, run=None):
             policy = read_version_policy(a.version_policy or VERSION_POLICY_DEFAULT, bool(a.version_policy))
             verdict, reasons, facts = evaluate(run, a.repo, a.pr, owners, a.ci_unavailable, version_policy=policy, ci_exception=a.ci_exception,
                                                local_first=read_local_first(a))
-            out = {"verdict": verdict, "reasons": reasons, **facts}
+            out = {"verdict": verdict, "reasons": reasons, **{k: v for k, v in facts.items() if k != "_squash"}}
             sel = None
             if verdict == "PASS":
                 sel = select_executor(a.settings, facts, os.path.expanduser("~"), *runner_available(os.path.expanduser("~")))
-                sq_refuse, sq_wait = squash_gate(run, os.path.expanduser("~"), a.repo, facts, sel["executor"])
-                if sq_refuse or sq_wait:
-                    verdict, reasons, sel = ("REFUSE", reasons + sq_refuse + sq_wait, None) if sq_refuse else ("WAIT", reasons + sq_wait, None)
-                    out.update(verdict=verdict, reasons=reasons)
-            if repo_merge_config(os.path.expanduser("~"), a.repo)[0] == "squash":
+                verdict, reasons, sel = apply_squash(run, os.path.expanduser("~"), a.repo, verdict, reasons, facts, sel)
+                out.update(verdict=verdict, reasons=reasons)
+            if verdict == "PASS" and repo_merge_config(os.path.expanduser("~"), a.repo)[0] == "squash":
                 out["merge_method"] = "squash"
                 out["verify_command"] = f"owner-merge-gate.py verify --repo {a.repo} --pr {a.pr} --head {facts['head']} --method squash --clone <local clone, needed only if the base moved>"
             host = sel["host"] if sel else "not_evaluated"
