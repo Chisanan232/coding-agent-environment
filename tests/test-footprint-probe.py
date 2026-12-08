@@ -127,6 +127,22 @@ class Walk(unittest.TestCase):
         result = fp.walk(link, self.since)
         self.assertEqual((result["errors"], result["born_bytes"]), (1, 0))
 
+    def test_a_symlinked_root_with_a_trailing_slash_is_refused_too(self):
+        real = Path(self.temp.name).resolve() / "real2"
+        put(real / "a", 20_000)
+        link = Path(self.temp.name).resolve() / "link2"
+        os.symlink(real, link)
+        for spelling in (str(link), str(link) + "/"):
+            with self.subTest(spelling=spelling):
+                result = fp.walk(spelling, self.since)
+                self.assertEqual((result["errors"], result["born_bytes"]), (1, 0))
+
+    def test_a_platform_without_birthtime_reports_it_up_front(self):
+        put(self.root / "a", 20_000)
+        self.assertTrue(fp.walk(self.root, self.since)["has_birthtime"])
+        with unittest.mock.patch.object(fp.os, "stat_result", type("NoBirth", (), {}), create=True):
+            self.assertFalse(fp.walk(self.root, self.since)["has_birthtime"])
+
     def test_entry_budget_sets_truncated(self):
         for index in range(30):
             put(self.root / f"f{index}", 10)
@@ -218,9 +234,11 @@ class Cli(unittest.TestCase):
             self.assertTrue(json.loads(out.getvalue())["truncated"])
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(fp.main(["--path", str(root / "nope"), "--since", "1"]), 3)
+            with contextlib.redirect_stdout(io.StringIO()), unittest.mock.patch.object(fp.os, "stat_result", type("NoBirth", (), {}), create=True):
+                self.assertEqual(fp.main(["--path", str(root), "--since", "1"]), 3)
 
     def test_bad_times_are_usage_errors_not_tracebacks(self):
-        for extra in (["--since", "not-a-time"], ["--since", "nan"], ["--since", "inf"], ["--since", "10", "--until", "5"]):
+        for extra in (["--since", "not-a-time"], ["--since", "nan"], ["--since", "inf"], ["--since", "10", "--until", "5"], ["--since", "1", "--until", ""]):
             argv = ["--path", "."] + extra
             with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
                 fp.main(argv)
