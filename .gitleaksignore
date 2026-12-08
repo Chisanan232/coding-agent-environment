@@ -1,3 +1,7 @@
 # Synthetic test value, never a credential: an AWS-access-key-shaped placeholder that tests/test-ask-observe.py once held as a literal
 # (the observer test now assembles it at run time). Fingerprint = <commit>:<file>:<rule>:<line> for that one historic commit.
 c03144346bc5106970f48daa6ab8eabc07fe789d:tests/test-ask-observe.py:aws-access-token:67
+
+# Synthetic test sentinel, never a credential: tests/test-heavy-run-footprint.py named its argv sentinel SECRET_ARG at commit 647d735
+# (gitleaks keyed on the variable name). The tree now calls it ARGV_SENTINEL; history is not rewritten. Fingerprint = <commit>:<file>:<rule>:<line>.
+647d735aa49a5a3a55bdc9ef52e330bb34b03c23:tests/test-heavy-run-footprint.py:generic-api-key:21
