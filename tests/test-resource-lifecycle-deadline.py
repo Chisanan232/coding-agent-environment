@@ -112,6 +112,34 @@ class DeadlineTests(unittest.TestCase):
             self.assertIsNone(rl.du_kb("/x", timeout=rl._remaining(90.0, rl.DU_TIMEOUT)))   # nothing left: du not started
         self.assertEqual(timeouts, [30.0, rl.DU_TIMEOUT])
 
+    def test_measure_hands_du_and_the_marker_scan_the_remaining_budget(self):
+        seen = {"du": [], "scan": []}
+        real_scan = rl.scan_markers
+
+        def fake_run(cmd, **kw):
+            seen["du"].append(kw["timeout"])
+            return mock.Mock(stdout="5\t/x\n")
+
+        def spy_scan(*a, **kw):
+            seen["scan"].append(kw.get("seconds"))
+            return real_scan(*a, **kw)
+        self.clock.t = 100
+        ctx = {"deadline": 130.0, "handles": set(), "handles_known": True, "sessions": [], "self_session": SELF, "sessions_checked": True}
+        with mock.patch.object(rl.subprocess, "run", fake_run), mock.patch.object(rl, "scan_markers", spy_scan):
+            try:
+                rl.measure(str(self.root / "a"), "cargo_target", ctx)
+            except KeyError:
+                pass                                   # a trimmed ctx may lack keys classify needs; only the budgets matter here
+        self.assertTrue(seen["du"] and all(t <= 30.0 for t in seen["du"]), seen)
+        self.assertTrue(seen["scan"] and all(t is not None and t <= 30.0 for t in seen["scan"]), seen)
+
+    def test_inventory_gives_open_paths_a_deadline(self):
+        got = []
+        with mock.patch.object(rl, "open_paths", lambda deadline=None: (got.append(deadline), (set(), True))[1]):
+            self.inventory(60)
+        self.assertEqual(len(got), 1)
+        self.assertIsNotNone(got[0])
+
     def test_deadline_mid_loop_is_partial_and_names_the_entry(self):
         real = rl.measure
 
