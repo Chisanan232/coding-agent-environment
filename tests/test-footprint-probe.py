@@ -94,6 +94,94 @@ class Walk(unittest.TestCase):
         os.utime(self.root, (PAST, PAST))
         self.assertEqual(fp.walk(self.root, self.since)["born_bytes"], 0)
 
+    def test_files_in_an_untouched_directory_are_never_statted(self):
+        put(self.root / "quiet/old.o", 30_000, PAST)
+        os.utime(self.root / "quiet", (PAST, PAST))
+        put(self.root / "busy/new.o", 30_000)
+        real, statted = os.scandir, []
+
+        class Spy:
+            def __init__(self, entry):
+                self.entry = entry
+                self.path, self.name = entry.path, entry.name
+
+            def is_symlink(self):
+                return self.entry.is_symlink()
+
+            def is_dir(self, follow_symlinks=True):
+                return self.entry.is_dir(follow_symlinks=follow_symlinks)
+
+            def stat(self, follow_symlinks=True):
+                if not self.entry.is_dir(follow_symlinks=False):
+                    statted.append(self.path)
+                return self.entry.stat(follow_symlinks=follow_symlinks)
+
+        class Scan:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.inner.close()
+
+            def __iter__(self):
+                return (Spy(e) for e in self.inner)
+
+        with unittest.mock.patch.object(fp.os, "scandir", lambda path: Scan(real(path))):
+            result = fp.walk(self.root, self.since)
+        self.assertEqual(statted, [str(self.root / "busy/new.o")])
+        self.assertGreaterEqual(result["born_bytes"], 30_000)
+
+    def test_a_directory_on_another_device_is_not_entered_and_is_an_error(self):
+        put(self.root / "mnt/big.o", 30_000)
+        put(self.root / "ok/a.o", 10_000)
+        mount = str(self.root / "mnt")
+
+        class Info:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def __getattr__(self, name):
+                return self.inner.st_dev + 1 if name == "st_dev" else getattr(self.inner, name)
+
+        real_scandir = os.scandir
+
+        class Scan:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.inner.close()
+
+            def __iter__(self):
+                for entry in self.inner:
+                    yield Foreign(entry) if entry.path == mount else entry
+
+        class Foreign:
+            def __init__(self, entry):
+                self.entry, self.path, self.name = entry, entry.path, entry.name
+
+            def is_symlink(self):
+                return False
+
+            def is_dir(self, follow_symlinks=True):
+                return True
+
+            def stat(self, follow_symlinks=True):
+                return Info(self.entry.stat(follow_symlinks=False))
+
+        with unittest.mock.patch.object(fp.os, "scandir", lambda path: Scan(real_scandir(path))):
+            result = fp.walk(self.root, self.since)
+        self.assertEqual((result["errors"], result["device_boundary"]), (1, 1))
+        self.assertLess(result["born_bytes"], 30_000 + 10_000)
+        self.assertGreaterEqual(result["born_bytes"], 10_000)
+        self.assertEqual(fp.attribute("cargo-shared", result), ("unknown", "walk-error"))
+
     def test_vanishing_directory_mid_listing_is_an_error_not_a_crash(self):
         put(self.root / "sub/a", 10)
         real = os.scandir
@@ -126,6 +214,7 @@ class Walk(unittest.TestCase):
         os.symlink(real, link)
         result = fp.walk(link, self.since)
         self.assertEqual((result["errors"], result["born_bytes"]), (1, 0))
+        self.assertIn("symlink", result["root_error"])
 
     def test_a_symlinked_root_with_a_trailing_slash_is_refused_too(self):
         real = Path(self.temp.name).resolve() / "real2"
@@ -161,6 +250,7 @@ class Walk(unittest.TestCase):
         result = fp.walk(self.root / "nope", self.since)
         self.assertEqual(result["errors"], 1)
         self.assertEqual(result["born_bytes"], 0)
+        self.assertTrue(result["root_error"])
         self.assertEqual(fp.attribute("cargo-shared", result), ("unknown", "walk-error"))
 
     def test_until_excludes_files_born_after_the_window(self):
@@ -170,7 +260,7 @@ class Walk(unittest.TestCase):
 
 
 class Attribute(unittest.TestCase):
-    OK = {"truncated": False, "has_birthtime": True}
+    OK = {"truncated": False, "has_birthtime": True, "errors": 0}
 
     def test_exclusive_only_when_everything_is_proven(self):
         for kind in ("cargo-isolated", "cargo-shared"):
@@ -178,8 +268,8 @@ class Attribute(unittest.TestCase):
 
     def test_each_doubt_forces_unknown_with_a_reason(self):
         cases = [
-            (dict(kind="cargo-shared", walk_result={"truncated": True}), "truncated"),
-            (dict(kind="cargo-shared", walk_result={"truncated": False, "has_birthtime": False}), "no-birthtime"),
+            (dict(kind="cargo-shared", walk_result={"truncated": True, "errors": 0}), "truncated"),
+            (dict(kind="cargo-shared", walk_result={"truncated": False, "has_birthtime": False, "errors": 0}), "no-birthtime"),
             (dict(kind="cargo-shared", walk_result=self.OK, clashing=1), "clashing-holder"),
             (dict(kind="cargo-shared", walk_result=self.OK, keyless=2), "keyless-holder"),
             (dict(kind="cargo-shared", walk_result=self.OK, error=True), "walk-error"),
@@ -190,6 +280,15 @@ class Attribute(unittest.TestCase):
         for kwargs, reason in cases:
             with self.subTest(reason=reason, kwargs=kwargs):
                 self.assertEqual(fp.attribute(**kwargs), ("unknown", reason))
+
+    def test_missing_walk_keys_default_to_unproven(self):
+        cases = [({"has_birthtime": True, "errors": 0}, "truncated"), ({"truncated": False, "errors": 0}, "no-birthtime"),
+                 ({"truncated": False, "has_birthtime": True}, "walk-error"), ({}, "walk-error"),
+                 ({"truncated": False, "has_birthtime": True, "errors": None}, "walk-error"),
+                 ({"truncated": False, "has_birthtime": True, "errors": "0"}, "walk-error")]
+        for walk_result, reason in cases:
+            with self.subTest(walk_result=walk_result):
+                self.assertEqual(fp.attribute("cargo-shared", walk_result), ("unknown", reason))
 
     def test_a_walk_with_read_errors_is_never_exclusive(self):
         self.assertEqual(fp.attribute("cargo-isolated", {"truncated": False, "has_birthtime": True, "errors": 2}),
