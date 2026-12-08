@@ -105,6 +105,15 @@ def default_consumers(tmp=None):
 DU_TIMEOUT = 90
 SCAN_SECONDS = 20
 SCAN_LIMIT = 20000
+# One entry may use at most this share of the global inventory budget, so a single huge tree (the shared cargo target)
+# cannot starve every entry behind it. The floor keeps a tiny --max-seconds from producing a useless slice.
+ENTRY_MIN_S = 15
+ENTRY_SHARE_DIVISOR = 8
+
+
+def entry_budget(max_seconds, remaining):
+    """Seconds one entry may use: a share of the whole budget, never more than what is left."""
+    return max(0, min(remaining, max(ENTRY_MIN_S, max_seconds / ENTRY_SHARE_DIVISOR)))
 
 
 def _now():
@@ -598,6 +607,7 @@ def inventory(args):
     ctx = make_ctx(args.self_session, args.sessions_dir, deadline)
     before = free_bytes()
     partial_reason = partial_entry = None
+    unmeasured = []
 
     def expired():
         return _now() > deadline
@@ -612,7 +622,15 @@ def inventory(args):
             partial_reason, partial_entry = partial_reason or 'measure', partial_entry or hit
             break
         t0 = time.monotonic()
-        rec = measure(hit, kind, ctx)
+        entry_deadline = _now() + entry_budget(args.max_seconds, deadline - _now())
+        rec = measure(hit, kind, dict(ctx, deadline=entry_deadline))
+        if not expired() and entry_deadline < deadline and _now() >= entry_deadline and None in (rec['logical_bytes'], rec['allocated_bytes']):
+            # Over its own share while the global budget is alive: not measured, so never reclaimable (class C, kept out
+            # of the resources list and every manifest), and the loop moves on to the next entry.
+            unmeasured.append({'path': str(hit), 'kind': kind, 'class': 'C', 'reasons': ['entry-budget'],
+                               'logical_bytes': None, 'allocated_bytes': None})
+            print('[%d/%d] skipped %s %s: entry budget exceeded' % (n, len(found), kind, hit), file=sys.stderr, flush=True)
+            continue
         if expired() and None in (rec['logical_bytes'], rec['allocated_bytes']):
             # a measurement cut short by the deadline is dropped, never reported with unknown sizes
             partial_reason, partial_entry = partial_reason or 'measure', hit
@@ -623,6 +641,9 @@ def inventory(args):
     if partial_reason:
         print('stopping: --max-seconds reached (phase %s, entry %s) after %d of %d resources; the report is partial'
               % (partial_reason, partial_entry or '-', len(records), len(found)), file=sys.stderr)
+    if unmeasured:
+        print('%d of %d resources skipped by the per-entry budget (unmeasured, class C); see "unmeasured" in the report'
+              % (len(unmeasured), len(found)), file=sys.stderr)
     records.sort(key=lambda r: -(r['allocated_bytes'] or 0))
     out = Path(args.out or HOME / '.local/state/coding-agent-environment/gc')
     out.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -630,6 +651,7 @@ def inventory(args):
     report = {'schema': 1, 'generated': stamp, 'free_bytes': before, 'self_session': args.self_session,
               'handles_known': ctx['handles_known'], 'partial': partial_reason is not None,
               'partial_reason': partial_reason, 'partial_entry': partial_entry, 'resources': records,
+              'unmeasured_count': len(unmeasured), 'unmeasured': unmeasured,
               'note': 'allocated_bytes is an upper bound (APFS clones/shared blocks); only measured free-space change counts as reclaimed'}
     path = out / ('inventory-%s.json' % stamp)
     write_private(path, report)
