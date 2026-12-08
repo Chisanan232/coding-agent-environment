@@ -134,7 +134,11 @@ open(os.environ["MARKER"], "w").write(json.dumps([sys.argv[1:], os.environ.get("
 
     def test_initial_busy_before_acquisition_retries_until_held_then_launches(self):
         child = self.root / "busy-then-held-child"
-        child.write_text('#!/bin/sh\ntouch "$MARKER"\n')
+        # The adapter sends release only if the child is still alive when it has the register_child reply (an already-exited
+        # child keeps the hold, by design). An instant child made this test race the adapter on a loaded runner (a main CI
+        # run failed with ['child_pending', 'register_child']), so the child outlives the registration check.
+        child.write_text('#!/bin/sh\ni=0\nwhile [ $i -lt 200 ] && ! grep -q register_child "$PROTOCOL_LOG" 2>/dev/null; do sleep 0.05; i=$((i+1)); done\n'
+                         'sleep 1\ntouch "$MARKER"\n')
         child.chmod(0o755)
         attempts = self.root / "hold-attempts"
         env = dict(self.env, CORE_INITIAL_MODE="busy_then_success", CORE_BUSY_HOLD_COUNT="2",
@@ -144,12 +148,25 @@ open(os.environ["MARKER"], "w").write(json.dumps([sys.argv[1:], os.environ.get("
                "ns['HOLD_RETRY_WINDOW']=1; raise SystemExit(ns['main'](sys.argv[2:]))")
         self.prelaunch_core(env)
         result = subprocess.run([sys.executable, "-c", run, str(ADAPTER), "--host", "claude", "--",
-                                 str(child)], env=env, text=True, capture_output=True, timeout=4)
+                                 str(child)], env=env, text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.marker.exists())
         self.assertEqual(attempts.read_text(), "3")
         self.assertEqual([r["op"] for r in self.requests()],
                          ["child_pending", "register_child", "release"])
+
+    def test_a_child_that_exits_before_registration_is_confirmed_keeps_the_hold_and_sends_no_release(self):
+        """The design the test above must not race: a slow register reply plus an instant child means no release."""
+        child = self.root / "instant-child"
+        child.write_text('#!/bin/sh\ntouch "$MARKER"\n')
+        child.chmod(0o755)
+        env = dict(self.env, CORE_DELAY_REGISTER="0.6", MARKER=str(self.marker))
+        self.prelaunch_core(env)
+        result = subprocess.run([sys.executable, str(ADAPTER), "--host", "claude", "--", str(child)],
+                                env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("child exited before registration was confirmed; preserving resource hold", result.stderr)
+        self.assertEqual([r["op"] for r in self.requests()], ["child_pending", "register_child"])
 
     def prelaunch_core(self, env):
         """Launch the fake core once so a timed retry window does not absorb its first-launch cost.
