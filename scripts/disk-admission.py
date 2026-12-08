@@ -1399,40 +1399,49 @@ def _percentile95(values):
 
 
 FOOTPRINT_VERSION = 1
+FOOTPRINT_MAX_BYTES = 2 ** 50   # 1 PiB: above any real directory, small enough that float division and display can never overflow
+FOOTPRINT_TEXT_MAX = 64         # host/class/reason strings are echoed in reports; longer or control-character values are refused
+
+
+def _footprint_text(value):
+    """A short printable string, else None. Log lines are untrusted: a newline in host/class would forge report rows."""
+    return value if isinstance(value, str) and 0 < len(value) <= FOOTPRINT_TEXT_MAX and value.isprintable() else None
 
 
 def _footprint_summary(lines):
-    """Per host x class x resource-kind evidence from `footprint` lines (SPE-216). Report only: nothing here feeds WORKLOAD_CLASSES or an
-    admission decision. A sample counts toward an estimate only when the walk proved exclusivity (attribution `exclusive`, not truncated);
-    hosts and resource kinds are never pooled. Peaks are not measured yet, so `born_bytes` at job end is the only figure."""
+    """Per host x class x resource-kind observations from `footprint` lines (SPE-216). Report only: nothing here feeds WORKLOAD_CLASSES or an
+    admission decision. A sample counts only when the walk proved exclusivity (attribution `exclusive`, walk not truncated, a sane
+    non-negative byte count); hosts, classes and resource kinds are never pooled. `born_bytes` is a single end-of-job reading, not a peak:
+    files deleted before the job ended are not in it, so `max_end_born_bytes` is an observation, never a size to reserve."""
     groups, skipped = {}, 0
     for line in lines:
         if line.get('event') != 'footprint':
             continue
         walk = line.get('walk') if isinstance(line.get('walk'), dict) else {}
         resource = line.get('resource') if isinstance(line.get('resource'), dict) else {}
-        host, kind, born = line.get('host'), resource.get('kind'), line.get('born_bytes')
-        if line.get('fp_v') != FOOTPRINT_VERSION or not isinstance(host, str) or not isinstance(kind, str):
+        host, kind, born = _footprint_text(line.get('host')), _footprint_text(resource.get('kind')), line.get('born_bytes')
+        name = _footprint_text(line.get('class')) if line.get('class') is not None else 'unclassified'
+        if type(line.get('fp_v')) is not int or line['fp_v'] != FOOTPRINT_VERSION or not host or not kind or not name:
             skipped += 1
             continue
-        group = groups.setdefault((host, str(line.get('class') or 'unclassified'), kind),
-                                  {'runs': 0, 'attribution': {}, 'reasons': {}, 'born': []})
+        group = groups.setdefault((host, name, kind), {'runs': 0, 'attribution': {}, 'reasons': {}, 'born': []})
         group['runs'] += 1
         attribution = line.get('attribution') if line.get('attribution') in ('exclusive', 'shared', 'unknown') else 'unknown'
         group['attribution'][attribution] = group['attribution'].get(attribution, 0) + 1
-        reason = line.get('reason') if isinstance(line.get('reason'), str) else 'unknown'
-        group['reasons'][reason] = group['reasons'].get(reason, 0) + 1
-        if (attribution == 'exclusive' and walk.get('truncated') is False and type(born) is int and born >= 0):
+        reason = _footprint_text(line.get('reason')) or 'unknown'
+        if reason in group['reasons'] or len(group['reasons']) < 16:
+            group['reasons'][reason] = group['reasons'].get(reason, 0) + 1
+        if (attribution == 'exclusive' and walk.get('truncated') is False and type(born) is int and 0 <= born <= FOOTPRINT_MAX_BYTES):
             group['born'].append(born)
     out = []
     for (host, name, kind), group in sorted(groups.items()):
         born = group['born']
-        entry = {'host': host, 'class': name, 'kind': kind, 'runs': group['runs'], 'attribution': group['attribution'],
-                 'reasons': group['reasons'], 'qualifying_runs': len(born),
-                 'max_born_bytes': max(born) if born else None, 'p95_born_bytes': _percentile95(born) if born else None}
-        entry['estimate_born_bytes'] = max(born) if len(born) >= MIN_SOLO_RUNS else None
-        entry['estimate'] = ('%.2f GiB' % (max(born) / GIB) if len(born) >= MIN_SOLO_RUNS else 'insufficient evidence')
-        out.append(entry)
+        enough = len(born) >= MIN_SOLO_RUNS
+        out.append({'host': host, 'class': name, 'kind': kind, 'runs': group['runs'], 'attribution': group['attribution'],
+                    'reasons': group['reasons'], 'qualifying_runs': len(born),
+                    'max_end_born_bytes': max(born) if enough else None, 'p95_end_born_bytes': _percentile95(born) if enough else None,
+                    'observation': ('max end-of-job born %.2f GiB over %d exclusive runs (not a peak)' % (max(born) / GIB, len(born))
+                                    if enough else 'insufficient evidence')})
     return {'groups': out, 'skipped_lines': skipped}
 
 
@@ -1480,9 +1489,9 @@ def format_measurements(summary):
         name, e['runs'], e['max_rss_bytes'] / GIB, e['p95_rss_bytes'] / GIB, e['solo_runs'], e['concurrent_runs'],
         e['pressured_samples'], e['estimate']) for name, e in summary['classes'].items()]
     foot = summary.get('footprints', {}).get('groups', [])
-    rows += ['footprint %s %s %s runs=%d qualifying=%d attribution=%s max_born=%s estimate=%s' % (
+    rows += ['footprint %s %s %s runs=%d qualifying=%d attribution=%s: %s' % (
         g['host'], g['class'], g['kind'], g['runs'], g['qualifying_runs'], ','.join('%s:%d' % kv for kv in sorted(g['attribution'].items())),
-        '%.2f GiB' % (g['max_born_bytes'] / GIB) if g['max_born_bytes'] is not None else 'n/a', g['estimate']) for g in foot]
+        g['observation']) for g in foot]
     return '\n'.join(rows + ['no measurements recorded'] * (not rows) +
                      ['note: ' + summary['note'], 'unreadable lines skipped: %d' % summary['skipped_lines']])
 
