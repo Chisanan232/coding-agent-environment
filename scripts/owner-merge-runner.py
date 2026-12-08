@@ -117,6 +117,47 @@ def gh_error(err, stage):
 MERGE_METHOD_FLAGS = {"merge": "--merge"}  # the one place a merge method becomes a flag; every other method is refused for now
 
 
+# --- Squash method selection and message (SPE-213, pure; not wired into any merge yet) -------------------------------------
+JIRA_KEY_RE = re.compile(r"[A-Z][A-Z0-9]{1,9}-[1-9][0-9]{0,6}")
+SQUASH_BRANCH_RE = re.compile(r"[A-Za-z0-9._-]+/(" + JIRA_KEY_RE.pattern + r")/[a-z]+/[a-z0-9_]+")
+SQUASH_TITLE_RE = re.compile(r"\[(" + JIRA_KEY_RE.pattern + r")\] ([^\sA-Za-z0-9()\[\]]{1,12}) \(([a-z0-9._-]{1,40})\): (\S(?:.{0,97}\S)?)")
+HISTORY_HEAD_PREFIXES = ("fwdport/", "lineint/", "promote/")  # release-line.py heads: a squash would drop their provenance trailers
+BOT_HEAD_RE = re.compile(r"(dependabot|renovate)/")
+UNSAFE_TITLE_RE = re.compile(r"[\x00-\x1f\x7f`$\\\"']")
+
+
+def merge_plan(cfg, head_ref, base_ref, title, default_branch, version_branches=()):
+    """(method, jira_key, reasons) for one PR. Only a repo that opted in with merge_method=squash is ever planned a squash,
+    and then only an ordinary ticketed PR; history-preserving PRs keep --merge; an ordinary PR without a consistent verified
+    Jira key is refused rather than merged some other way."""
+    if cfg.get("merge_method", "merge") != "squash":
+        return "merge", None, []
+    if (head_ref.startswith(HISTORY_HEAD_PREFIXES) or BOT_HEAD_RE.match(head_ref) or head_ref == default_branch
+            or head_ref in version_branches):
+        return "merge", None, []
+    reasons = []
+    if UNSAFE_TITLE_RE.search(title) or len(title) > 120:
+        return "refuse", None, ["SQUASH_TITLE_UNSAFE: the PR title has control characters, quotes, backticks, $ or is too long"]
+    b, t = SQUASH_BRANCH_RE.fullmatch(head_ref), SQUASH_TITLE_RE.fullmatch(title)
+    if not b or not t:
+        return "refuse", None, ["SQUASH_KEY_MISSING: branch must be <phase>/<KEY>/<type>/<summary> and title '[KEY] <gitmoji> (<scope>): <summary>'"]
+    key = b.group(1)
+    if t.group(1) != key:
+        reasons.append("SQUASH_KEY_MISMATCH: the branch and the title name different Jira keys")
+    if key.split("-")[0] not in (cfg.get("jira_projects") or []):
+        reasons.append("SQUASH_KEY_MISMATCH: the Jira project is not one this repo allows")
+    return ("refuse", None, reasons) if reasons else ("squash", key, [])
+
+
+def squash_message(key, title, pr, head, base):
+    """(subject, body) for the squash commit: the reviewed title plus the trailers verify checks. Built only from validated parts."""
+    t = SQUASH_TITLE_RE.fullmatch(title)
+    if not t or t.group(1) != key or UNSAFE_TITLE_RE.search(title):
+        raise ValueError("title does not carry the verified key in a safe form")
+    subject = f"{t.group(2)} ({t.group(3)}): {t.group(4)} [{key}] (#{pr})"
+    return subject, f"Jira: {key}\nPR: #{pr}\nReviewed-Head: {head}\nBase: {base}\n"
+
+
 def merge_argv(repo, pr, sha, method="merge"):
     """The only mutating command this program can run."""
     return ["pr", "merge", pr, "--repo", repo, MERGE_METHOD_FLAGS[method], "--match-head-commit", sha]
