@@ -88,6 +88,7 @@ class MonitorBase(unittest.TestCase):
         self.addCleanup(lambda: self.assertEqual(self.spawned, []))
         self.statuses = {}
         self.process_answers = {}
+        self.waiter_scripts = {}
         self.shim = types.SimpleNamespace(**{k: getattr(da, k) for k in dir(da) if not k.startswith('__')})
         self.reasons = {}
         self.shim.holder_status = lambda pid, token, workload, *a: da.HolderStatus(self.statuses.get(pid, 'alive'), reason=self.reasons.get(pid, ''))
@@ -103,7 +104,8 @@ class MonitorBase(unittest.TestCase):
                        advance=lambda: self.advances.append(self.clock.now) or {'exit': 0}, sample_memory=lambda: self.samples.append(self.clock.now) or {'exit': 0}, notify=lambda a: self.alerts.append(a) or True,
                        clear=lambda: self.cleared.append(self.clock.now) or True,
                        emit_incident=self.emit, emit_recovered=self.emit_recovered,
-                       owner_process=lambda pid, token: self.process_answers.get(pid))      # never the real process table: unknown unless a test says otherwise
+                       owner_process=lambda pid, token: self.process_answers.get(pid),      # never the real process table: unknown unless a test says otherwise
+                       waiter_scripts=lambda entries: dict(self.waiter_scripts))      # SPE-215: never ps or lsof here
 
     def emit(self, alert):
         self.alerts.append(alert)
@@ -2152,7 +2154,8 @@ class SharedClock(MonitorBase):
         os.environ['ADMISSION_MONITOR_DIR'] = str(mon.monitor_dir(self.state_path))
         env = mon.Env(self.shim, self.state_path, self.memory_state, mon.default_limits(da, ma), clock=self.clock, boot=lambda: self.boot,
                       table=lambda: self.table, memory=lambda: dict(self.mem), free=lambda: self.free, notify=lambda a: True, clear=lambda: True,
-                      emit_incident=lambda a: dict(self.emit_result), emit_recovered=lambda a: dict(self.emit_result))      # no `mono`: the production default
+                      emit_incident=lambda a: dict(self.emit_result), emit_recovered=lambda a: dict(self.emit_result),
+                      waiter_scripts=lambda entries: {})      # no `mono`: the production default
         return mon.tick(env)
 
     def test_the_default_clock_does_not_read_the_per_process_monotonic_clock(self):
@@ -2551,7 +2554,8 @@ class SafetyShape(unittest.TestCase):
             try:
                 mon.tick(mon.Env(da, state, memory, mon.default_limits(da, ma), memory=lambda: {'latched': True, 'ok_streak': 0, 'metrics': dict(CALM)},
                                  table=lambda: {}, free=lambda: 300 * GIB, boot=lambda: 1, notify=lambda a: True, clear=lambda: True,
-                                 emit_incident=lambda a: {'result': 'queued', 'delivery': 'sent'}, emit_recovered=lambda a: {'result': 'queued', 'delivery': 'sent'}))
+                                 emit_incident=lambda a: {'result': 'queued', 'delivery': 'sent'}, emit_recovered=lambda a: {'result': 'queued', 'delivery': 'sent'},
+                                 waiter_scripts=lambda entries: {}))
             finally:
                 os.environ.pop('ADMISSION_MONITOR_DIR')
             self.assertEqual(memory.read_bytes(), before)
