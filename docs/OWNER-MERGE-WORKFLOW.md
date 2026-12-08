@@ -268,7 +268,9 @@ consistent key is refused, never merged another way (`SQUASH_KEY_MISSING`, `SQUA
 Nothing from the PR description or the review comments is copied. Detailed evidence stays in the PR, Jira and the evidence records.
 
 **Gate and runner.** `check` prints `merge_method` and a `verify_command`. In a squash repository an ordinary PR is only offered
-through the runner (`SQUASH_REQUIRES_RUNNER` otherwise). The runner reads the default branch and `allow_squash_merge`, refuses with
+through the runner (`SQUASH_REQUIRES_RUNNER` otherwise); `queue` applies the same rules and `host-denied` prints the runner command.
+A listed repository whose `merge_method`/`jira_projects` are malformed is refused (`SQUASH_CONFIG_INVALID`), never treated as `merge`.
+The gate loads `owner-merge-runner.py` from its own directory to share `merge_plan`, so the two scripts must be installed together. The runner reads the default branch and `allow_squash_merge`, refuses with
 `SQUASH_NOT_ENABLED` before any merge call if the repository does not allow squash, re-decides the plan on its second evaluation
 pass (a title or branch change between passes refuses), and its `check_argv` accepts a squash argv only when subject, key, PR, head
 and base agree with its body.
@@ -282,9 +284,12 @@ deliberately not used: it ignores line positions and breaks when the base moves.
 to waive.
 
 **Stacked PRs.** When a parent PR is squash merged, its child still carries the parent's commits, so the child's diff against the new
-base would duplicate them. `check` holds a child whose base is a merged parent head (`STACK_PARENT_SQUASHED`). Reconcile without
+base would duplicate them. `check` holds a child (`STACK_PARENT_SQUASHED`) only when its base branch still sits exactly on the final
+head of a parent PR that merged into the default branch as a single-parent squash commit; a reused or long-lived branch name, a parent
+merged with a merge commit, or a deleted base branch (GitHub retargets those children itself) never holds. Reconcile without
 rewriting shared history: retarget the child to the default branch (`gh pr edit N --base <default>`), merge the default branch into the
-child with a normal merge commit (no force-push), then refresh review and CI at the new head.
+child with a normal merge commit (no force-push), then refresh review and CI at the new head. Merging the default branch into a child
+that touched the parent's lines can conflict; resolve it in the child like any other merge conflict.
 
 **Rollback.** Set `merge_method` back to `merge` (or remove the keys) in the allowlist; the next merge uses `--merge`. Already
 squashed history is left as it is.
