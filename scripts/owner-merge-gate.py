@@ -531,6 +531,7 @@ _RO = r"repos/[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.{1,2}/)[A-Za-z0-9._-]{1,100}"
 _REF = r"(?!.*(?:^|/)\.\.(?:/|$))[A-Za-z0-9._/-]{1,200}"
 API_READS = [re.compile(x) for x in (
     _RO + rf"/compare/{_REF}\.\.\.{_REF}", _RO + r"/commits/[0-9a-f]{40}", _RO + r"/pulls/\d{1,9}/files",
+    _RO + rf"/branches/{_REF}",  # SPE-213: the tip of a stacked PR's base branch
     _RO + r"/contents/(\.github/CODEOWNERS|CODEOWNERS|docs/CODEOWNERS)", _RO + r"/contents/\.github/workflows\?ref=(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._/-]{0,199}",
     # The billing waiver (--ci-unavailable) reads one check run, its job and its annotations by numeric id.
     _RO + r"/check-runs/\d{1,15}", _RO + r"/actions/jobs/\d{1,15}", _RO + r"/check-runs/\d{1,15}/annotations\?per_page=100",
@@ -555,6 +556,12 @@ def read_only(args):
     """
     args = [str(x) for x in args]
     verb = tuple(args[:2])
+    if verb == ("pr", "list"):  # SPE-213: exactly one fixed read, merged PRs by head branch, for the stacked-parent check
+        if len(args) == 10 and args[2] == "--repo" and REPO_RE.fullmatch(args[3]) and args[4:6] == ["--state", "merged"] \
+                and args[6] == "--head" and re.fullmatch(_REF, args[7]) and args[8] == "--json" \
+                and args[9] == "number,mergeCommit,baseRefName,headRefOid":
+            return
+        raise RuntimeError("refused non-read-only gh call: pr list")
     ok_api = verb[0] == "api" and len(args) > 1 and (verb[1] in ("user", "graphql") or any(r.fullmatch(verb[1]) for r in API_READS))
     if verb not in (("repo", "view"), ("pr", "view")) and not ok_api:
         raise RuntimeError(f"refused non-read-only gh call: {' '.join(verb)}")
@@ -1677,8 +1684,10 @@ def _stacked_on_squashed_parent(run, repo, base, default_branch):
             continue
         try:
             tip = run("api", f"repos/{repo}/branches/{base}", "--jq", ".commit.sha").strip()
-        except Exception:  # branch gone: GitHub retargets the child itself
-            continue
+        except RuntimeError as e:
+            if "404" in str(e) or "Not Found" in str(e):  # branch gone: GitHub retargets the child itself
+                continue
+            raise  # any other failure (rate limit, network) must not read as "no hold"
         if tip == parent.get("headRefOid"):
             return parent["number"]
     return None
