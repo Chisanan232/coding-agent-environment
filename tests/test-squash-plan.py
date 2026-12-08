@@ -3,6 +3,7 @@
 import importlib.util
 import pathlib
 import sys
+import inspect
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -23,11 +24,37 @@ HEAD_REF, TITLE = "phase1/SPE-213/feat/squash_plan", "[SPE-213] ✨ (merge): cho
 HEAD, BASE = "a" * 40, "main"
 
 
-def plan(cfg=SQ, head=HEAD_REF, base=BASE, title=TITLE, default="main", versions=()):
-    return omr.merge_plan(cfg, head, base, title, default, versions)
+def inspect_params(fn):
+    return list(inspect.signature(fn).parameters)
+
+
+def plan(cfg=SQ, head=HEAD_REF, title=TITLE, default="main", versions=(), prefixes=omr.HISTORY_HEAD_PREFIXES):
+    return omr.merge_plan(cfg, head, title, default, versions, prefixes)
 
 
 class MergePlan(unittest.TestCase):
+    def test_the_target_branch_does_not_change_the_plan_only_the_kind_of_head_does(self):
+        self.assertEqual(inspect_params(omr.merge_plan), ["cfg", "head_ref", "title", "default_branch", "version_branches", "history_prefixes"])
+        self.assertEqual(plan(default="main", versions=("release/v1",)), ("squash", "SPE-213", []))
+
+    def test_configured_history_prefixes_are_honoured_and_case_matters(self):
+        self.assertEqual(plan(head="sync/SPE-213/feat/x", prefixes=("sync/",))[0], "merge")
+        self.assertEqual(plan(head="Fwdport/SPE-213/feat/x")[0], "squash")  # refs are case-sensitive; release-line emits lowercase
+
+    def test_gitmoji_must_be_non_ascii_and_free_of_format_controls(self):
+        for bad in ("#", "-", ":", "@", "<", "|", ";", "%", "&", "\u202e", "\u200b", "\ufeff"):
+            title = f"[SPE-213] {bad} (merge): x"
+            self.assertEqual(plan(title=title)[0], "refuse", repr(bad))
+        for good in ("✨", "🐛", "♻️", "🔒"):
+            self.assertEqual(plan(title=f"[SPE-213] {good} (merge): x")[0], "squash", good)
+        self.assertEqual(plan(title="[SPE-213] ✨ (merge): a\u202eb")[0], "refuse")
+        self.assertEqual(plan(title="[SPE-213] ✨ (merge): a\u2028b")[0], "refuse")
+
+    def test_a_trailing_newline_or_altered_gitmoji_is_refused(self):
+        self.assertEqual(plan(title=TITLE + "\n")[0], "refuse")
+        with self.assertRaises(ValueError):
+            omr.squash_message("SPE-213", "[SPE-213] # (merge): x", 1, HEAD, BASE)
+
     def test_a_repo_that_has_not_opted_in_always_merges(self):
         for cfg in ({}, {"merge_method": "merge"}):
             self.assertEqual(plan(cfg), ("merge", None, []))
