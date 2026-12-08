@@ -1624,6 +1624,17 @@ def select_executor(settings, facts, home, installed, repos):
 # (outcome, resolver, dimension) per reason code; resolver says who clears it.
 DENY, ASK = "DENY", "ASK"
 REASON_TABLE = {
+    # Post-merge squash verification (SPE-213): a mismatch is an incident to investigate, never a waivable gate.
+    "CONTENT_DIFFERS": (DENY, "none", "ENGINEERING_GATE"),
+    "HEAD_DIFFERS": (DENY, "none", "ENGINEERING_GATE"),
+    "SQUASH_NOT_ON_BASE": (DENY, "none", "ENGINEERING_GATE"),
+    "SQUASH_PARENTS": (DENY, "none", "ENGINEERING_GATE"),
+    "SQUASH_SUBJECT_JIRA": (DENY, "none", "ENGINEERING_GATE"),
+    "SQUASH_TRAILER_BASE": (DENY, "none", "ENGINEERING_GATE"),
+    "SQUASH_TRAILER_HEAD": (DENY, "none", "ENGINEERING_GATE"),
+    "SQUASH_TRAILER_JIRA": (DENY, "none", "ENGINEERING_GATE"),
+    "SQUASH_TRAILER_PR": (DENY, "none", "ENGINEERING_GATE"),
+    "TRIAL_MERGE_FAILED": (DENY, "none", "ENGINEERING_GATE"),
     "UNAUTHORIZED_REPO": (DENY, "none", "GITHUB_MERGE_ELIGIBILITY"), "NOT_CANONICAL_REPO": (DENY, "none", "GITHUB_MERGE_ELIGIBILITY"),
     "FORK_REPO": (DENY, "none", "GITHUB_MERGE_ELIGIBILITY"), "CROSS_REPOSITORY_HEAD": (DENY, "none", "GITHUB_MERGE_ELIGIBILITY"),
     "NOT_OPEN": (DENY, "none", "GITHUB_MERGE_ELIGIBILITY"), "BLOCKED_BY_REPOSITORY_RULES": (DENY, "none", "GITHUB_MERGE_ELIGIBILITY"),
