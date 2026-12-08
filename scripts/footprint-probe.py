@@ -11,14 +11,12 @@ reported as `truncated`, which forces attribution `unknown`. Nothing here writes
 import argparse
 import json
 import os
+import stat
 import sys
 import time
 from datetime import datetime, timezone
 
 BLOCK = 512
-# Directories at or above this depth are always listed; deeper ones are entered only if their mtime is inside the
-# window (a cargo target is wide at the top and deep below, and untouched subtrees are the bulk of its entries).
-ALWAYS_LIST_DEPTH = 4
 DEFAULT_MAX_ENTRIES = 400_000
 DEFAULT_MAX_SECONDS = 5.0
 
@@ -38,19 +36,27 @@ def parse_time(text):
     return stamp.timestamp()
 
 
+def _finite_time(text):
+    value = parse_time(text)
+    if value != value or value in (float("inf"), float("-inf")):
+        raise ValueError("not a finite time: %r" % (text,))
+    return value
+
+
 def walk(root, since, until=None, max_entries=DEFAULT_MAX_ENTRIES, max_seconds=DEFAULT_MAX_SECONDS, clock=time.monotonic):
     """Return born/rewritten bytes under `root` for the window [since, until]; never raises for a vanishing file.
 
     born_bytes      files whose birthtime is inside the window (counted once per inode)
     rewritten_bytes files born earlier but modified inside it (reported, never added to born)
-    A subtree is skipped when its directory mtime predates the window and it is deeper than ALWAYS_LIST_DEPTH;
-    a file is stat'd only inside a directory modified in the window. In-place rewrites do not touch the
-    directory mtime, so rewritten_bytes is a lower bound.
+    Every directory is listed (a new file deep in an old chain changes only its own parent's mtime, so pruning by
+    ancestor mtime would silently miss it); a file is stat'd only inside a directory modified in the window, because
+    creating a file always touches its directory. In-place rewrites do not touch the directory mtime, so
+    rewritten_bytes is a lower bound. A budget hit or any read error is reported, never hidden.
     """
     until = float("inf") if until is None else until
     started = clock()
     result = {"born_bytes": 0, "rewritten_bytes": 0, "entries": 0, "seconds": 0.0, "truncated": False,
-              "has_birthtime": True, "errors": 0, "method": "birthtime-mtime-pruned"}
+              "has_birthtime": hasattr(os.stat_result, "st_birthtime"), "errors": 0, "method": "birthtime-mtime-pruned"}
     seen_links = set()
 
     def over_budget():
@@ -59,53 +65,57 @@ def walk(root, since, until=None, max_entries=DEFAULT_MAX_ENTRIES, max_seconds=D
         return result["truncated"]
 
     try:
-        root_mtime = os.stat(root, follow_symlinks=False).st_mtime
+        root_info = os.stat(root, follow_symlinks=False)
+        if not stat.S_ISDIR(root_info.st_mode):
+            raise OSError("root is not a plain directory")
+        root_mtime = root_info.st_mtime
     except OSError:
         result["errors"] += 1
         result["seconds"] = clock() - started
         return result
-    stack = [(root, 0, root_mtime)]
+    stack = [(root, root_mtime)]
     while stack and not over_budget():
-        path, depth, dir_mtime = stack.pop()
+        path, dir_mtime = stack.pop()
         touched = dir_mtime >= since
         try:
             scan = os.scandir(path)
         except OSError:
             result["errors"] += 1
             continue
-        with scan:
-            for entry in scan:
-                if over_budget():
-                    break
-                result["entries"] += 1
-                try:
-                    if entry.is_symlink():
-                        continue
-                    if entry.is_dir(follow_symlinks=False):
+        try:
+            with scan:
+                for entry in scan:
+                    if over_budget():
+                        break
+                    result["entries"] += 1
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append((entry.path, entry.stat(follow_symlinks=False).st_mtime))
+                            continue
+                        if not touched:
+                            continue
                         info = entry.stat(follow_symlinks=False)
-                        if depth + 1 <= ALWAYS_LIST_DEPTH or info.st_mtime >= since:
-                            stack.append((entry.path, depth + 1, info.st_mtime))
+                    except OSError:
+                        result["errors"] += 1
                         continue
-                    if not touched:
+                    birth = getattr(info, "st_birthtime", None)
+                    if birth is None:
+                        result["has_birthtime"] = False
                         continue
-                    info = entry.stat(follow_symlinks=False)
-                except OSError:
-                    result["errors"] += 1
-                    continue
-                birth = getattr(info, "st_birthtime", None)
-                if birth is None:
-                    result["has_birthtime"] = False
-                    continue
-                size = info.st_blocks * BLOCK
-                if info.st_nlink > 1:
-                    identity = (info.st_dev, info.st_ino)
-                    if identity in seen_links:
-                        continue
-                    seen_links.add(identity)
-                if since <= birth <= until:
-                    result["born_bytes"] += size
-                elif birth < since and since <= info.st_mtime <= until:
-                    result["rewritten_bytes"] += size
+                    size = info.st_blocks * BLOCK
+                    if info.st_nlink > 1:
+                        identity = (info.st_dev, info.st_ino)
+                        if identity in seen_links:
+                            continue
+                        seen_links.add(identity)
+                    if since <= birth <= until:
+                        result["born_bytes"] += size
+                    elif birth < since and since <= info.st_mtime <= until:
+                        result["rewritten_bytes"] += size
+        except OSError:
+            result["errors"] += 1  # the directory vanished or became unreadable mid-listing: an incomplete walk
     result["seconds"] = round(clock() - started, 3)
     return result
 
@@ -122,7 +132,7 @@ def attribute(kind, walk_result=None, clashing=0, keyless=0, error=False):
         return "shared", "shared-daemon"
     if kind not in EXCLUSIVE_KINDS:
         return "unknown", "no-key"
-    if walk_result is None:
+    if walk_result is None or walk_result.get("errors"):
         return "unknown", "walk-error"
     if walk_result.get("truncated"):
         return "unknown", "truncated"
@@ -136,6 +146,7 @@ def attribute(kind, walk_result=None, clashing=0, keyless=0, error=False):
 
 
 def main(argv=None):
+    """Print the walk as JSON. Exit 0 only for a complete walk; 3 when it was truncated or hit read errors."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--path", required=True)
     parser.add_argument("--since", required=True)
@@ -143,12 +154,18 @@ def main(argv=None):
     parser.add_argument("--max-entries", type=int, default=DEFAULT_MAX_ENTRIES)
     parser.add_argument("--max-seconds", type=float, default=DEFAULT_MAX_SECONDS)
     args = parser.parse_args(argv)
-    if args.max_entries < 1 or args.max_seconds <= 0:
-        parser.error("budgets must be positive")
-    since = parse_time(args.since)
-    until = parse_time(args.until) if args.until else None
-    print(json.dumps(walk(args.path, since, until, args.max_entries, args.max_seconds), sort_keys=True))
-    return 0
+    if args.max_entries < 1 or not 0 < args.max_seconds < float("inf"):
+        parser.error("budgets must be positive and finite")
+    try:
+        since = _finite_time(args.since)
+        until = _finite_time(args.until) if args.until else None
+    except ValueError as exc:
+        parser.error(str(exc))
+    if until is not None and until < since:
+        parser.error("--until precedes --since")
+    result = walk(args.path, since, until, args.max_entries, args.max_seconds)
+    print(json.dumps(result, sort_keys=True))
+    return 3 if result["truncated"] or result["errors"] else 0
 
 
 if __name__ == "__main__":
