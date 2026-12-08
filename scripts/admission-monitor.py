@@ -30,6 +30,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -256,15 +257,15 @@ WAITER_PROBE_BUDGET_S = 8      # the whole probe, so a slow lsof on a loaded hos
 WAITER_ANCESTORS = 6
 
 
-def _waiter_command(pid):
+def _waiter_command(pid, timeout=5):
     """(ppid, argv list) of a process, or None. The command line is only parsed for a script path and is never stored or printed."""
-    done = subprocess.run(['/bin/ps', '-o', 'ppid=,command=', '-p', str(pid)], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL)
+    done = subprocess.run(['/bin/ps', '-o', 'ppid=,command=', '-p', str(pid)], capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     parts = done.stdout.strip().split(None, 1) if done.returncode == 0 else []
     return (int(parts[0]), parts[1].split()) if len(parts) == 2 and parts[0].isdigit() else None
 
 
-def _process_cwd(pid):
-    done = subprocess.run(['/usr/sbin/lsof', '-a', '-p', str(pid), '-d', 'cwd', '-Fn'], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL)
+def _process_cwd(pid, timeout=5):
+    done = subprocess.run(['/usr/sbin/lsof', '-a', '-p', str(pid), '-d', 'cwd', '-Fn'], capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     return next((line[1:] for line in done.stdout.splitlines() if line.startswith('n')), None) if done.returncode == 0 else None
 
 
@@ -288,9 +289,14 @@ def waiter_script_token(argv):
 def waiter_script_probe(entries, budget_s=WAITER_PROBE_BUDGET_S, command=None, cwd=None, mono=time.monotonic):
     """{entry id: (script name, script path)} for the heavy-run or la-cargo process in the ancestry of each queued or claimed entry's pid.
     Read-only: ps and lsof only; an entry whose chain cannot be inspected is simply absent."""
-    command, cwd, found, deadline = command or _waiter_command, cwd or _process_cwd, {}, mono() + budget_s
+    found, deadline = {}, mono() + budget_s
+
+    def left():
+        return max(0.5, min(5.0, deadline - mono()))      # a call may not outlive the probe's budget by more than half a second
+    command = command or (lambda pid: _waiter_command(pid, left()))
+    cwd = cwd or (lambda pid: _process_cwd(pid, left()))
     for entry in entries:
-        if entry.get('state') not in ('QUEUED', 'CLAIMED', 'ELIGIBLE'):
+        if entry.get('state') not in ('QUEUED', 'CLAIMED', 'ELIGIBLE') or not isinstance(entry.get('id'), str):
             continue
         holder = entry.get('holder') if isinstance(entry.get('holder'), dict) else {}
         waiter = entry.get('waiter') if isinstance(entry.get('waiter'), dict) else {}
@@ -311,6 +317,24 @@ def waiter_script_probe(entries, budget_s=WAITER_PROBE_BUDGET_S, command=None, c
     return found
 
 
+WAITER_SCRIPT_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _script_digest(path):
+    """sha256 of a regular file of bounded size, or None. The path comes from another process's argv, so a FIFO, a device or a huge file must
+    neither block nor bloat a monitor tick that holds its lock: it is opened non-blocking, never followed through a symlink in the last
+    component, checked by fstat on the descriptor and read with a cap."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > WAITER_SCRIPT_MAX_BYTES:
+            return None
+        with os.fdopen(fd, 'rb', closefd=False) as f:
+            return hashlib.sha256(f.read(WAITER_SCRIPT_MAX_BYTES + 1)).digest()
+    finally:
+        os.close(fd)
+
+
 def stale_waiter_notices(found, deployed_dir, limit=None):
     """Status lines for waiters running a heavy-run or la-cargo whose bytes differ from the deployed copy. Never an action, never a page."""
     limit = limit or NOTICE_LIST_MAX
@@ -320,10 +344,12 @@ def stale_waiter_notices(found, deployed_dir, limit=None):
         try:
             if os.path.realpath(path) == os.path.realpath(deployed):
                 continue
-            same = hashlib.sha256(Path(path).read_bytes()).digest() == hashlib.sha256(Path(deployed).read_bytes()).digest()
+            mine, theirs = _script_digest(path), _script_digest(deployed)
         except OSError:
             continue
-        if not same:
+        if mine is None or theirs is None:      # not a regular file of sane size: nothing to compare, nothing to say
+            continue
+        if mine != theirs:
             lines.append('%s waiter runs a %s that differs from the deployed one (%s); its queue-status retry fix may be missing' % (
                 qid, name, os.path.dirname(path)))
     return lines[:limit] + (['%d more waiters run a non-deployed script' % (len(lines) - limit)] if len(lines) > limit else [])
