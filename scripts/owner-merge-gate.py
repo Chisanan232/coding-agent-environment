@@ -1456,8 +1456,12 @@ def verify(run, repo, pr, head):
     return out
 
 
+MERGE_METHOD_FLAGS = {"merge": "--merge"}  # same single source of truth as the runner's merge_argv
+
+
 def merge_command(facts):
-    command = f"gh pr merge {facts['pr']} --repo {facts['repo']} --merge --match-head-commit {facts['head']}"
+    flag = MERGE_METHOD_FLAGS[facts.get("merge_method", "merge")]
+    command = f"gh pr merge {facts['pr']} --repo {facts['repo']} {flag} --match-head-commit {facts['head']}"
     return command + (" --admin" if facts.get("standing_admin_merge") else "")
 
 
@@ -1641,7 +1645,7 @@ def host_denied(repo, pr, head, message):
         raise ValueError("bad repo or head")
     text = re.sub(r"[\r\n]+", " ", message)[:300]
     return {"status": "HARNESS_PERMISSION_BLOCK", "action": "stop", "alternate_route_allowed": False,
-            "blocked_operation": f"gh pr merge {pr} --repo {repo} --merge --match-head-commit {head}",
+            "blocked_operation": merge_command({"pr": pr, "repo": repo, "head": head}),
             "host_message": text,
             "owner_action": "Run the blocked_operation yourself (prefix ! in the session), or approve it from /permissions > Recently denied. Then run verify."}
 
