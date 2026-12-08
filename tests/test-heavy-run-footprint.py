@@ -75,6 +75,17 @@ class Footprint(unittest.TestCase):
         self.patch(da, '_queue_entries', lambda state_path: ([], []))
         self.patch(da, '_reservation_holders', lambda state_path: [])
 
+    def tearDown(self):
+        """A job's footprint thread may outlive its test (a test can abandon it on purpose). Let it finish while this test's patches
+        still point at a scratch state, so a late write never reaches the live measurement log."""
+        import threading
+        if getattr(self, 'release', None) is not None:
+            self.release.set()
+        for thread in threading.enumerate():
+            if thread is not threading.current_thread() and thread.name == hr.FOOTPRINT_THREAD:
+                thread.join(30)
+                self.assertFalse(thread.is_alive(), 'footprint thread still running at teardown')
+
     def patch(self, target, name, value):
         patcher = unittest.mock.patch.object(target, name, value)
         patcher.start()
@@ -219,8 +230,7 @@ class Footprint(unittest.TestCase):
 
     def test_a_walk_stuck_in_the_kernel_is_abandoned_at_the_deadline(self):
         import threading
-        release = threading.Event()
-        self.addCleanup(release.set)
+        release = self.release = threading.Event()
         self.patch(hr, '_record_footprint', lambda *a, **k: release.wait(30))
         self.patch(hr, 'FOOTPRINT_DEADLINE_S', 0.05)
         started = time.monotonic()
