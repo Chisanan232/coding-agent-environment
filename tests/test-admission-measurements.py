@@ -135,6 +135,119 @@ class Append(Base):
         self.assertEqual((end['event'], end['duration_s'], end['solo']), ('end', 90, True))
         self.assertEqual(da.measurements_summary(self.path)['classes'].get('footprint'), None)
 
+    def footprint(self, born=GIB, attribution='exclusive', truncated=False, host='m3', cls='build-cold-isolated', kind='cargo-isolated', fp_v=1,
+                  reason='ok'):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        da._append_measurement(self.path, {'label': 'fp', 'v': 1, 'event': 'footprint', 'fp_v': fp_v, 'ts': da.iso_utc(NOW), 'host': host,
+                                           'class': cls, 'resource': {'key': 'cargo-target:/t', 'kind': kind}, 'attribution': attribution,
+                                           'reason': reason, 'born_bytes': born, 'rewritten_bytes': 0,
+                                           'walk': {'truncated': truncated, 'entries': 5, 'seconds': 0.1, 'method': 'm'}})
+
+    def groups(self):
+        return {(g['host'], g['class'], g['kind']): g for g in da.measurements_summary(self.path)['footprints']['groups']}
+
+    def test_footprint_estimate_needs_three_exclusive_complete_walks(self):
+        for born in (GIB, 3 * GIB):
+            self.footprint(born=born)
+        group = self.groups()[('m3', 'build-cold-isolated', 'cargo-isolated')]
+        self.assertEqual((group['qualifying_runs'], group['observation'], group['max_end_born_bytes']), (2, 'insufficient evidence', None))
+        self.footprint(born=2 * GIB)
+        group = self.groups()[('m3', 'build-cold-isolated', 'cargo-isolated')]
+        self.assertEqual((group['qualifying_runs'], group['max_end_born_bytes'], group['observation']),
+                         (3, 3 * GIB, 'max end-of-job born 3.00 GiB over 3 exclusive runs (not a peak)'))
+
+    def test_unproven_footprints_are_counted_with_reasons_but_never_qualify(self):
+        self.footprint(attribution='unknown', reason='truncated', truncated=True, born=9 * GIB)
+        self.footprint(attribution='exclusive', truncated=True, born=9 * GIB)      # contradictory line: still refused
+        self.footprint(attribution='shared', reason='shared-daemon', born=9 * GIB)
+        self.footprint(born=-5)
+        self.footprint(born=True)
+        group = self.groups()[('m3', 'build-cold-isolated', 'cargo-isolated')]
+        self.assertEqual((group['runs'], group['qualifying_runs'], group['max_end_born_bytes']), (5, 0, None))
+        self.assertEqual(group['attribution'], {'unknown': 1, 'exclusive': 3, 'shared': 1})
+        self.assertEqual(group['reasons']['truncated'], 1)
+
+    def test_hosts_classes_and_resource_kinds_are_never_pooled(self):
+        for host, cls, kind in (('m3', 'a', 'cargo-isolated'), ('intel', 'a', 'cargo-isolated'), ('m3', 'b', 'cargo-isolated'),
+                                ('m3', 'a', 'cargo-shared')):
+            self.footprint(host=host, cls=cls, kind=kind)
+        self.assertEqual(len(self.groups()), 4)
+
+    def test_unknown_footprint_versions_and_malformed_lines_are_skipped_and_counted(self):
+        self.footprint(fp_v=2)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        da._append_measurement(self.path, {'label': 'fp', 'v': 1, 'event': 'footprint', 'fp_v': 1, 'ts': da.iso_utc(NOW)})
+        summary = da.measurements_summary(self.path)['footprints']
+        self.assertEqual((summary['groups'], summary['skipped_lines']), ([], 2))
+
+    def test_footprint_lines_leave_the_rss_classes_untouched_and_show_in_the_report(self):
+        before = da.measurements_summary(self.path)['classes']
+        for _ in range(3):
+            self.footprint()
+        summary = da.measurements_summary(self.path)
+        self.assertEqual(summary['classes'], before)
+        text = da.format_measurements(summary)
+        self.assertIn('footprint m3 build-cold-isolated cargo-isolated runs=3 qualifying=3', text)
+        self.assertIn('max end-of-job born 1.00 GiB over 3 exclusive runs (not a peak)', text)
+
+    def test_hostile_footprint_lines_never_crash_or_forge_report_rows(self):
+        self.footprint(born=10 ** 400)                                    # would overflow float division in the display
+        self.footprint(born=2 ** 50 + 1)
+        self.footprint(host='m3\nfootprint forged row')
+        self.footprint(cls='x\ny')
+        self.footprint(fp_v=True)
+        self.footprint(fp_v=1.0)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        for odd in ({'walk': [], 'resource': 'x'}, {'walk': {'truncated': None}}, {'attribution': ['x']}, {'host': 7}, {'class': 5},
+                    {'reason': 'r' * 10_000}, {'born_bytes': 1.5}, {'born_bytes': 'a'}, {'born_bytes': None}):
+            line = {'label': 'fp', 'v': 1, 'event': 'footprint', 'fp_v': 1, 'ts': da.iso_utc(NOW), 'host': 'm3', 'class': 'c',
+                    'resource': {'kind': 'cargo-isolated'}, 'attribution': 'exclusive', 'walk': {'truncated': False}, 'born_bytes': GIB}
+            line.update(odd)
+            da._append_measurement(self.path, line)
+        summary = da.measurements_summary(self.path)
+        text = da.format_measurements(summary)
+        self.assertNotIn('forged row', text)
+        self.assertEqual(sum(1 for row in text.splitlines() if row.startswith('footprint ')), len(summary['footprints']['groups']))
+        self.assertTrue(all(g['qualifying_runs'] == 0 or g['max_end_born_bytes'] is None or g['max_end_born_bytes'] <= 2 ** 50
+                            for g in summary['footprints']['groups']))
+        self.assertGreaterEqual(summary['footprints']['skipped_lines'], 5)
+
+    def test_an_oversized_byte_count_cannot_reach_the_display_even_when_it_would_qualify(self):
+        for _ in range(3):
+            self.footprint(born=10 ** 400)
+        group = self.groups()[('m3', 'build-cold-isolated', 'cargo-isolated')]
+        self.assertEqual((group['runs'], group['qualifying_runs']), (3, 0))
+        da.format_measurements(da.measurements_summary(self.path))        # must not raise OverflowError
+
+    def test_a_boolean_or_float_version_is_never_version_one(self):
+        for bad in (True, 1.0):
+            for _ in range(3):
+                self.footprint(fp_v=bad)
+        self.assertEqual(self.groups(), {})
+        self.assertEqual(da.measurements_summary(self.path)['footprints']['skipped_lines'], 6)
+
+    def test_distinct_reasons_are_capped_and_still_add_up_to_the_runs(self):
+        for index in range(40):
+            self.footprint(attribution='unknown', reason='r%d' % index)
+        self.footprint(attribution='unknown', reason='x' * 500)
+        self.footprint(attribution='unknown', reason='bad\nreason')
+        group = self.groups()[('m3', 'build-cold-isolated', 'cargo-isolated')]
+        self.assertLessEqual(len(group['reasons']), 17)
+        self.assertEqual(sum(group['reasons'].values()), group['runs'])
+        self.assertEqual(group['reasons']['other'], 26)                   # 24 distinct past the cap + the oversized and non-printable ones
+        self.assertNotIn('x' * 500, json.dumps(group))
+
+    def test_a_missing_walk_or_unproven_truncation_never_qualifies(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        for walk in (None, {}, {'truncated': None}, {'truncated': 0}):
+            for _ in range(3):
+                line = {'label': 'fp', 'v': 1, 'event': 'footprint', 'fp_v': 1, 'ts': da.iso_utc(NOW), 'host': 'm3', 'class': 'c',
+                        'resource': {'kind': 'cargo-isolated'}, 'attribution': 'exclusive', 'born_bytes': GIB}
+                if walk is not None:
+                    line['walk'] = walk
+                da._append_measurement(self.path, line)
+        self.assertEqual(self.groups()[('m3', 'c', 'cargo-isolated')]['qualifying_runs'], 0)
+
     def test_release_of_missing_reservation_logs_nothing(self):
         da.release('nobody', self.path)
         self.assertFalse(self.log.exists())
