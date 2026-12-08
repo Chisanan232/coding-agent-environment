@@ -42,6 +42,7 @@ import base64
 import calendar
 import fnmatch
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -1186,6 +1187,7 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
     if p["isCrossRepository"]:
         reasons.append("CROSS_REPOSITORY_HEAD: head lives in another repository")
     default_branch = meta["defaultBranchRef"]["name"]
+    facts.update(head_ref=p.get("headRefName") or "", title=p.get("title") or "", default_branch=default_branch)  # squash planning (SPE-213)
     pol = (version_policy or {}).get(repo.lower())
     head_ref = p.get("headRefName") or ""
     future_version_into_main = bool(pol and base == default_branch
@@ -1620,6 +1622,56 @@ def select_executor(settings, facts, home, installed, repos):
     return {"executor": "direct-gh", "command": command, "host": host_permission(settings, command)}
 
 
+
+# --- Squash repositories (SPE-213) -------------------------------------------------------------------------------------------
+# A repo opts in by merge_method=squash in the owner's runner allowlist. For such a repo the gate (a) refuses an ordinary PR whose
+# branch/title cannot be squashed (the runner would refuse it too, so say it early), (b) refuses to print a direct `gh pr merge`
+# for an ordinary PR, because only the runner builds a squash and the agent never picks the method, (c) holds a stacked child
+# whose parent was squash merged until it is retargeted and refreshed, and (d) prints the verify command with the right method.
+_RUNNER_MOD = None
+
+
+def _runner_module():
+    global _RUNNER_MOD
+    if _RUNNER_MOD is None:
+        spec = importlib.util.spec_from_file_location("owner_merge_runner_for_gate", os.path.join(os.path.dirname(os.path.abspath(__file__)), "owner-merge-runner.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _RUNNER_MOD = mod
+    return _RUNNER_MOD
+
+
+def repo_merge_config(home, repo):
+    """The allowlist's merge_method and jira_projects for this repo; ('merge', []) when absent or unreadable (the default)."""
+    try:
+        with open(os.path.join(home, ALLOWLIST_REL)) as fh:
+            cfg = {k.lower(): v for k, v in json.load(fh)["repos"].items()}[repo.lower()]
+        method, projects = cfg.get("merge_method", "merge"), cfg.get("jira_projects", [])
+        if method in ("merge", "squash") and isinstance(projects, list):
+            return method, projects
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return "merge", []
+
+
+def squash_gate(run, home, repo, facts, executor):
+    """(refuse_reasons, wait_reasons) for a squash repo; ([], []) for every other repo, with no extra gh call."""
+    method, projects = repo_merge_config(home, repo)
+    if method != "squash":
+        return [], []
+    plan, key, why = _runner_module().merge_plan({"merge_method": "squash", "jira_projects": projects}, facts.get("head_ref", ""),
+                                                 facts.get("title", ""), facts.get("default_branch", ""))
+    refuse = [r for r in why]
+    if plan == "squash" and executor != "owner-merge-runner":
+        refuse.append("SQUASH_REQUIRES_RUNNER: this repo squashes only through the owner-merge-runner; install it, add the repo to its allowlist and allow it")
+    wait = []
+    if facts.get("base") and facts.get("base") != facts.get("default_branch"):
+        parents = _json(run, "pr", "list", "--repo", repo, "--state", "merged", "--head", facts["base"], "--json", "number,mergeCommit")
+        if parents:
+            wait.append(f"STACK_PARENT_SQUASHED: parent PR #{parents[0]['number']} (head {facts['base']}) is already merged; retarget this PR to "
+                        f"{facts.get('default_branch')}, merge it in (no force-push), then re-review and re-run CI")
+    return refuse, wait
+
 # --- Three-outcome decision (SPE-118): ALLOW / ASK / DENY -----------------------------------------------------------------
 # The gate verdict (PASS/WAIT/REFUSE) is only the engineering and GitHub dimensions. A decision also needs the host tool
 # permission, and a PASS in one dimension is never a PASS in all. DENY is reserved for constraints nobody here may waive;
@@ -1627,6 +1679,12 @@ def select_executor(settings, facts, home, installed, repos):
 # (outcome, resolver, dimension) per reason code; resolver says who clears it.
 DENY, ASK = "DENY", "ASK"
 REASON_TABLE = {
+    # Squash repositories (SPE-213): all are fixable by the author or the owner, none is a hard deny.
+    "SQUASH_KEY_MISSING": (ASK, "author_fixes_title", "ENGINEERING_GATE"),
+    "SQUASH_KEY_MISMATCH": (ASK, "author_fixes_title", "ENGINEERING_GATE"),
+    "SQUASH_TITLE_UNSAFE": (ASK, "author_fixes_title", "ENGINEERING_GATE"),
+    "SQUASH_REQUIRES_RUNNER": (ASK, "owner_installs_runner", "ENGINEERING_GATE"),
+    "STACK_PARENT_SQUASHED": (ASK, "author_retargets_child", "GITHUB_MERGE_ELIGIBILITY"),
     # Post-merge squash verification (SPE-213): a mismatch is an incident to investigate, never a waivable gate.
     "CONTENT_DIFFERS": (DENY, "none", "ENGINEERING_GATE"),
     "HEAD_DIFFERS": (DENY, "none", "ENGINEERING_GATE"),
@@ -2010,6 +2068,13 @@ def main(argv=None, run=None):
             sel = None
             if verdict == "PASS":
                 sel = select_executor(a.settings, facts, os.path.expanduser("~"), *runner_available(os.path.expanduser("~")))
+                sq_refuse, sq_wait = squash_gate(run, os.path.expanduser("~"), a.repo, facts, sel["executor"])
+                if sq_refuse or sq_wait:
+                    verdict, reasons, sel = ("REFUSE", reasons + sq_refuse + sq_wait, None) if sq_refuse else ("WAIT", reasons + sq_wait, None)
+                    out.update(verdict=verdict, reasons=reasons)
+            if repo_merge_config(os.path.expanduser("~"), a.repo)[0] == "squash":
+                out["merge_method"] = "squash"
+                out["verify_command"] = f"owner-merge-gate.py verify --repo {a.repo} --pr {a.pr} --head {facts['head']} --method squash --clone <local clone, needed only if the base moved>"
             host = sel["host"] if sel else "not_evaluated"
             out["decision"] = decide(verdict, reasons, facts, host, sel and sel["command"])
             if sel and out["decision"]["outcome"] != DENY:  # a host deny leaves nothing to run
