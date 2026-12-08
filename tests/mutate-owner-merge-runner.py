@@ -69,7 +69,7 @@ MUTANTS = [
     ("allowlist age bound", 'and 1 <= age <= MAX_EVIDENCE_AGE_HOURS', 'and True'),
     ("allowlist signed needs key", '    ok = ok and not (signed and key_file is None)\n', ''),
     ("allowlist signed default", 'cfg.get("require_signed_evidence", key_file is not None)', 'cfg.get("require_signed_evidence", False)'),
-    ("argv: merge_argv adds --admin", '"--merge", "--match-head-commit", sha]', '"--merge", "--admin", "--match-head-commit", sha]'),
+    ("argv: merge_argv adds --admin", 'MERGE_METHOD_FLAGS[method], "--match-head-commit", sha]', 'MERGE_METHOD_FLAGS[method], "--admin", "--match-head-commit", sha]'),
     ("argv: check_argv disabled", '    raise RuntimeError("refused gh argv outside the fixed shapes")', '    return "merge"'),
     ("mergeStateStatus", '    if mss != "CLEAN":', '    if False:'),
     ("changes requested", '    if decision == "CHANGES_REQUESTED" or any(v[0] == "CHANGES_REQUESTED" for v in latest.values()):', '    if False:'),
