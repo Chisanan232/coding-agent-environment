@@ -13,6 +13,7 @@ import json
 import os
 import stat
 import tempfile
+import time
 import unittest
 import unittest.mock
 
@@ -206,6 +207,27 @@ class Footprint(unittest.TestCase):
         code, err = self.invoke(rc=9)
         self.assertEqual((code, self.ran()), (9, 1))
         self.assertIn('footprint not recorded (OSError)', err)
+
+    def test_a_termination_or_interrupt_while_waiting_never_changes_the_exit_code(self):
+        for raised in (SystemExit(143), SystemExit(129), KeyboardInterrupt()):
+            with self.subTest(raised=type(raised).__name__ + str(getattr(raised, 'code', ''))):
+                with unittest.mock.patch.object(hr.threading.Thread if hasattr(hr, 'threading') else __import__('threading').Thread,
+                                                'join', side_effect=raised):
+                    code, err = self.invoke(rc=6)
+                self.assertEqual((code, self.ran()), (6, self.ran()))
+                self.assertIn('footprint not recorded', err)
+
+    def test_a_walk_stuck_in_the_kernel_is_abandoned_at_the_deadline(self):
+        import threading
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.patch(hr, '_record_footprint', lambda *a, **k: release.wait(30))
+        self.patch(hr, 'FOOTPRINT_DEADLINE_S', 0.05)
+        started = time.monotonic()
+        code, err = self.invoke(rc=4)
+        self.assertEqual(code, 4)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertIn('footprint measurement abandoned (deadline)', err)
 
     def test_a_signal_death_still_maps_to_128_plus_n(self):
         self.env['FAKE_COMMAND_KILL'] = '15'
