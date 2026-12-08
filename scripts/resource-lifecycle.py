@@ -107,13 +107,24 @@ SCAN_SECONDS = 20
 SCAN_LIMIT = 20000
 
 
-def du_kb(path, apparent=False):
+def _now():
+    return time.monotonic()
+
+
+def _remaining(deadline, cap):
+    """Seconds a step may still use: its own cap, shortened to the inventory deadline (None means no deadline)."""
+    return cap if deadline is None else min(cap, deadline - _now())
+
+
+def du_kb(path, apparent=False, timeout=DU_TIMEOUT):
     """Block (or apparent) kilobytes of one path via du; None on failure or timeout (the record then fails closed)."""
+    if timeout <= 0:
+        return None
     cmd = ['du', '-sk']
     if apparent:
         cmd.insert(1, '-A' if sys.platform == 'darwin' else '--apparent-size')
     try:
-        out = subprocess.run(cmd + [str(path)], capture_output=True, text=True, timeout=DU_TIMEOUT).stdout.split()
+        out = subprocess.run(cmd + [str(path)], capture_output=True, text=True, timeout=timeout).stdout.split()
         return int(out[0]) if out else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
@@ -125,10 +136,14 @@ def free_bytes(path='/System/Volumes/Data'):
     return st.f_bavail * st.f_frsize
 
 
-def open_paths():
-    """(paths with an open handle or used as a working directory, known). One lsof for everything."""
+def open_paths(deadline=None):
+    """(paths with an open handle or used as a working directory, known). One lsof for everything. Each attempt is
+    capped by the time left before the deadline; without a result the handles are unknown and every resource is class C."""
     out = ''
     for timeout in (120, 300):
+        timeout = _remaining(deadline, timeout)
+        if timeout <= 0:
+            break
         try:
             out = subprocess.run(['lsof', '-nP', '-w', '-F', 'n'], capture_output=True, text=True, timeout=timeout).stdout
             break
@@ -509,10 +524,12 @@ def classify(rec, ctx):
 
 def measure(path, kind, ctx):
     shallow = KINDS.get(kind, KINDS['unknown'])[2]
+    deadline = ctx.get('deadline')
+    scan_s = max(0, _remaining(deadline, SCAN_SECONDS))
     if kind == 'cargo_incremental':
         # rustc writes only generated session files here; a marker scan of millions of them would never finish and would
         # fail the resource closed. The top level is still checked, and `safe_remove` never follows a link.
-        markers, complete = scan_markers(path, False, max_depth=0)
+        markers, complete = scan_markers(path, False, max_depth=0, seconds=scan_s)
         # Crate names such as `agent_id_bound_to_token_test-<hash>` are compiler-generated, not secrets (SPE-176). Only a
         # positively verified rustc layout drops the two name markers; every other marker still stands.
         if complete and is_generated_incremental_tree(path):
@@ -520,10 +537,11 @@ def measure(path, kind, ctx):
     elif kind == 'worktree':
         # Ignored local files (.env.local, a sqlite database) are invisible to `git status`: scan deep, skipping the
         # reproducible dependency and build trees.
-        markers, complete = scan_markers(path, False, max_depth=WORKTREE_DEPTH, skip=WORKTREE_SKIP)
+        markers, complete = scan_markers(path, False, max_depth=WORKTREE_DEPTH, skip=WORKTREE_SKIP, seconds=scan_s)
     else:
-        markers, complete = scan_markers(path, shallow)
-    logical, allocated = du_kb(path, apparent=True), du_kb(path)
+        markers, complete = scan_markers(path, shallow, seconds=scan_s)
+    logical = du_kb(path, apparent=True, timeout=_remaining(deadline, DU_TIMEOUT))
+    allocated = du_kb(path, timeout=_remaining(deadline, DU_TIMEOUT))
     session_id = session_from_path(path)
     session_alive = bool(session_id) and (session_id.lower() in ctx['live_sessions'] or session_id in ctx['self_sessions'])
     try:
@@ -540,18 +558,21 @@ def measure(path, kind, ctx):
     return rec
 
 
-def make_ctx(self_session, sessions_dir=None):
-    handles, known = open_paths()
+def make_ctx(self_session, sessions_dir=None, deadline=None):
+    handles, known = open_paths() if deadline is None else open_paths(deadline)
     live, sessions_known, uncertain = live_sessions_checked(sessions_dir or HOME / '.claude/sessions')
     return {'self_session': self_session, 'self_sessions': set(filter(None, (self_session or '').split(','))),
             'handles': handles, 'handles_known': known, 'live_sessions': live, 'sessions_known': sessions_known,
-            'uncertain_sessions': uncertain}
+            'uncertain_sessions': uncertain, 'deadline': deadline}
 
 
-def discover(consumers):
+def discover(consumers, deadline=None):
+    """Matching directories. A single glob cannot be interrupted; the deadline is checked between patterns."""
     seen, out = set(), []
     for kind, patterns in consumers:
         for pattern in patterns:
+            if deadline is not None and _now() > deadline:
+                return out
             for hit in sorted(glob.glob(pattern)):
                 real = os.path.realpath(hit)
                 if hit in seen or not os.path.isdir(hit):
@@ -570,30 +591,45 @@ def inventory(args):
         print('refusing: load per core %.1f > %.1f; an inventory reads a lot of the disk. Retry when the host is calmer '
               'or pass --force-busy.' % (load, args.max_load_per_core), file=sys.stderr)
         return 75
+    deadline = _now() + args.max_seconds
     consumers = load_consumers(args.consumers)
     if args.only:
         consumers = [c for c in consumers if c[0] in args.only.split(',')]
-    ctx = make_ctx(args.self_session, args.sessions_dir)
+    ctx = make_ctx(args.self_session, args.sessions_dir, deadline)
     before = free_bytes()
-    records, found = [], discover(consumers)
-    started, partial = time.monotonic(), False
+    partial_reason = partial_entry = None
+
+    def expired():
+        return _now() > deadline
+
+    if expired() and not ctx['handles_known']:
+        partial_reason = 'handles'
+    records, found = [], discover(consumers, deadline)
+    if partial_reason is None and expired():
+        partial_reason = 'discover'
     for n, (kind, hit, real) in enumerate(found, 1):
-        if time.monotonic() - started > args.max_seconds:
-            partial = True
-            print('stopping: --max-seconds reached after %d of %d resources; the report is partial' % (n - 1, len(found)),
-                  file=sys.stderr)
+        if expired():
+            partial_reason, partial_entry = partial_reason or 'measure', partial_entry or hit
             break
         t0 = time.monotonic()
         rec = measure(hit, kind, ctx)
+        if expired() and None in (rec['logical_bytes'], rec['allocated_bytes']):
+            # a measurement cut short by the deadline is dropped, never reported with unknown sizes
+            partial_reason, partial_entry = partial_reason or 'measure', hit
+            break
         rec['class'], rec['reasons'] = classify(rec, ctx)
         records.append(rec)
         print('[%d/%d] %s %s %.0fs' % (n, len(found), rec['class'], kind, time.monotonic() - t0), file=sys.stderr, flush=True)
+    if partial_reason:
+        print('stopping: --max-seconds reached (phase %s, entry %s) after %d of %d resources; the report is partial'
+              % (partial_reason, partial_entry or '-', len(records), len(found)), file=sys.stderr)
     records.sort(key=lambda r: -(r['allocated_bytes'] or 0))
     out = Path(args.out or HOME / '.local/state/coding-agent-environment/gc')
     out.mkdir(parents=True, exist_ok=True, mode=0o700)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     report = {'schema': 1, 'generated': stamp, 'free_bytes': before, 'self_session': args.self_session,
-              'handles_known': ctx['handles_known'], 'partial': partial, 'resources': records,
+              'handles_known': ctx['handles_known'], 'partial': partial_reason is not None,
+              'partial_reason': partial_reason, 'partial_entry': partial_entry, 'resources': records,
               'note': 'allocated_bytes is an upper bound (APFS clones/shared blocks); only measured free-space change counts as reclaimed'}
     path = out / ('inventory-%s.json' % stamp)
     write_private(path, report)

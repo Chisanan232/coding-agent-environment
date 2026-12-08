@@ -36,7 +36,7 @@ class Fixture(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         self.handles = (set(), True)
-        self.patch(rl, "open_paths", lambda: self.handles)
+        self.patch(rl, "open_paths", lambda *a, **k: self.handles)
         self.patch(rl.os, "getloadavg", lambda: (0.0, 0.0, 0.0))   # tests never depend on the host's real load
         self.sessions = self.root / "sessions"
         self.sessions.mkdir()
