@@ -122,6 +122,19 @@ class Append(Base):
         end = self.lines()[-1]
         self.assertEqual((end['event'], end['duration_s'], end['free_delta_bytes']), ('end', 90, -10 * GIB))
 
+    def test_a_footprint_line_leaves_solo_and_duration_of_the_end_line_unchanged(self):
+        proc = self.real_holder()
+        self.reserve(proc=proc)
+        start = self.lines()[0]
+        da._append_measurement(self.path, {'label': start['label'], 'pid': start['pid'], 'start_token': start['start_token'],
+                                           'v': 1, 'event': 'footprint', 'ts': da.iso_utc(NOW + timedelta(seconds=80)), 'fp_v': 1})
+        with unittest.mock.patch.object(da, 'datetime', wraps=datetime) as clock:
+            clock.now.return_value = NOW + timedelta(seconds=90)
+            da.release('build-a', self.path, lambda: 390 * GIB)
+        end = self.lines()[-1]
+        self.assertEqual((end['event'], end['duration_s'], end['solo']), ('end', 90, True))
+        self.assertEqual(da.measurements_summary(self.path)['classes'].get('footprint'), None)
+
     def test_release_of_missing_reservation_logs_nothing(self):
         da.release('nobody', self.path)
         self.assertFalse(self.log.exists())
