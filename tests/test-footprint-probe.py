@@ -9,6 +9,7 @@ import os
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = spec_from_file_location("footprint_probe", ROOT / "scripts/footprint-probe.py")
@@ -76,18 +77,55 @@ class Walk(unittest.TestCase):
         os.symlink(outside / "big", self.root / "linkfile")
         self.assertEqual(fp.walk(self.root, self.since)["born_bytes"], 0)
 
-    def test_deep_untouched_subtree_is_pruned(self):
+    def test_new_file_deep_under_an_untouched_chain_is_still_found(self):
         deep = self.root
         for part in "abcdef":
             deep = deep / part
-        put(deep / "old.o", 30_000, PAST)
-        for directory in [deep, *deep.parents]:
-            if directory == self.root.parent:
-                break
+        deep.mkdir(parents=True)
+        for directory in [self.root / "a", self.root / "a/b", self.root / "a/b/c", self.root / "a/b/c/d", self.root / "a/b/c/d/e"]:
             os.utime(directory, (PAST, PAST))
+        os.utime(self.root, (PAST, PAST))
+        put(deep / "new.o", 30_000)  # touches only its own directory, not any ancestor
         result = fp.walk(self.root, self.since)
-        self.assertEqual(result["born_bytes"], 0)
-        self.assertLess(result["entries"], 10)
+        self.assertGreaterEqual(result["born_bytes"], 30_000)
+
+    def test_old_files_in_an_untouched_directory_are_not_statted(self):
+        put(self.root / "old.o", 30_000, PAST)
+        os.utime(self.root, (PAST, PAST))
+        self.assertEqual(fp.walk(self.root, self.since)["born_bytes"], 0)
+
+    def test_vanishing_directory_mid_listing_is_an_error_not_a_crash(self):
+        put(self.root / "sub/a", 10)
+        real = os.scandir
+
+        class Exploding:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.inner.close()
+
+            def __iter__(self):
+                raise FileNotFoundError("gone")
+
+        def fake(path):
+            return Exploding(real(path)) if str(path).endswith("sub") else real(path)
+
+        with unittest.mock.patch.object(fp.os, "scandir", fake):
+            result = fp.walk(self.root, self.since)
+        self.assertEqual(result["errors"], 1)
+        self.assertEqual(fp.attribute("cargo-shared", result), ("unknown", "walk-error"))
+
+    def test_a_symlinked_root_is_refused(self):
+        real = Path(self.temp.name).resolve() / "real"
+        put(real / "a", 20_000)
+        link = Path(self.temp.name).resolve() / "link"
+        os.symlink(real, link)
+        result = fp.walk(link, self.since)
+        self.assertEqual((result["errors"], result["born_bytes"]), (1, 0))
 
     def test_entry_budget_sets_truncated(self):
         for index in range(30):
@@ -107,6 +145,7 @@ class Walk(unittest.TestCase):
         result = fp.walk(self.root / "nope", self.since)
         self.assertEqual(result["errors"], 1)
         self.assertEqual(result["born_bytes"], 0)
+        self.assertEqual(fp.attribute("cargo-shared", result), ("unknown", "walk-error"))
 
     def test_until_excludes_files_born_after_the_window(self):
         put(self.root / "late", 40_000)
@@ -136,6 +175,10 @@ class Attribute(unittest.TestCase):
             with self.subTest(reason=reason, kwargs=kwargs):
                 self.assertEqual(fp.attribute(**kwargs), ("unknown", reason))
 
+    def test_a_walk_with_read_errors_is_never_exclusive(self):
+        self.assertEqual(fp.attribute("cargo-isolated", {"truncated": False, "has_birthtime": True, "errors": 2}),
+                         ("unknown", "walk-error"))
+
     def test_docker_is_shared_and_never_exclusive(self):
         self.assertEqual(fp.attribute("docker", self.OK), ("shared", "shared-daemon"))
         self.assertEqual(fp.attribute("docker", None), ("shared", "shared-daemon"))
@@ -162,6 +205,26 @@ class Cli(unittest.TestCase):
         self.assertEqual(fp.parse_time("100"), 100.0)
         self.assertEqual(fp.parse_time("1970-01-01T00:01:40Z"), 100.0)
         self.assertEqual(fp.parse_time("1970-01-01T00:01:40"), 100.0)
+
+    def test_truncated_or_failed_walk_exits_nonzero_but_still_prints(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve() / "t"
+            for index in range(10):
+                put(root / f"f{index}", 10)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = fp.main(["--path", str(root), "--since", str(time.time() - 5), "--max-entries", "2"])
+            self.assertEqual(code, 3)
+            self.assertTrue(json.loads(out.getvalue())["truncated"])
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(fp.main(["--path", str(root / "nope"), "--since", "1"]), 3)
+
+    def test_bad_times_are_usage_errors_not_tracebacks(self):
+        for extra in (["--since", "not-a-time"], ["--since", "nan"], ["--since", "inf"], ["--since", "10", "--until", "5"]):
+            argv = ["--path", "."] + extra
+            with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                fp.main(argv)
+            self.assertEqual(caught.exception.code, 2)
 
     def test_bad_budget_is_a_usage_error(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
