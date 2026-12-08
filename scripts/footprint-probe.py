@@ -51,7 +51,8 @@ def walk(root, since, until=None, max_entries=DEFAULT_MAX_ENTRIES, max_seconds=D
     Every directory is listed (a new file deep in an old chain changes only its own parent's mtime, so pruning by
     ancestor mtime would silently miss it); a file is stat'd only inside a directory modified in the window, because
     creating a file always touches its directory. In-place rewrites do not touch the directory mtime, so
-    rewritten_bytes is a lower bound. A budget hit or any read error is reported, never hidden.
+    rewritten_bytes is a lower bound, and born_bytes assumes honest directory mtimes (a tar/rsync extraction or
+    `touch -d` on a directory can hide new files there). A budget hit or any read error is reported, never hidden.
     """
     until = float("inf") if until is None else until
     started = clock()
@@ -65,6 +66,9 @@ def walk(root, since, until=None, max_entries=DEFAULT_MAX_ENTRIES, max_seconds=D
         return result["truncated"]
 
     try:
+        # lstat resolves a symlink when the path ends in a separator, so refuse any root whose real path differs.
+        if os.path.realpath(root) != os.path.abspath(root):
+            raise OSError("root is or passes through a symlink")
         root_info = os.stat(root, follow_symlinks=False)
         if not stat.S_ISDIR(root_info.st_mode):
             raise OSError("root is not a plain directory")
@@ -101,7 +105,7 @@ def walk(root, since, until=None, max_entries=DEFAULT_MAX_ENTRIES, max_seconds=D
                         result["errors"] += 1
                         continue
                     birth = getattr(info, "st_birthtime", None)
-                    if birth is None:
+                    if not birth:  # absent, or 0 on filesystems that do not record it: birth time is unknown
                         result["has_birthtime"] = False
                         continue
                     size = info.st_blocks * BLOCK
@@ -146,7 +150,7 @@ def attribute(kind, walk_result=None, clashing=0, keyless=0, error=False):
 
 
 def main(argv=None):
-    """Print the walk as JSON. Exit 0 only for a complete walk; 3 when it was truncated or hit read errors."""
+    """Print the walk as JSON. Exit 0 only for a complete walk; 3 when it was truncated, hit read errors or the platform has no birthtime."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--path", required=True)
     parser.add_argument("--since", required=True)
@@ -158,14 +162,14 @@ def main(argv=None):
         parser.error("budgets must be positive and finite")
     try:
         since = _finite_time(args.since)
-        until = _finite_time(args.until) if args.until else None
+        until = _finite_time(args.until) if args.until is not None else None
     except ValueError as exc:
         parser.error(str(exc))
     if until is not None and until < since:
         parser.error("--until precedes --since")
     result = walk(args.path, since, until, args.max_entries, args.max_seconds)
     print(json.dumps(result, sort_keys=True))
-    return 3 if result["truncated"] or result["errors"] else 0
+    return 3 if result["truncated"] or result["errors"] or not result["has_birthtime"] else 0
 
 
 if __name__ == "__main__":
