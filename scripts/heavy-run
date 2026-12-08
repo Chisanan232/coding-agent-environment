@@ -313,6 +313,7 @@ def _record_footprint(args, env, job, t0, t1, queue_id=None):
         print(f"heavy-run: footprint not recorded ({exc.__class__.__name__}).", file=sys.stderr)
 
 
+FOOTPRINT_THREAD = "heavy-run-footprint"
 FOOTPRINT_DEADLINE_S = 15.0   # hard cap on the whole end-of-job measurement, whatever a stuck filesystem call does
 
 
@@ -322,7 +323,7 @@ def record_footprint(args, env, job, t0, t1, queue_id=None, deadline_s=None):
     SystemExit/KeyboardInterrupt) is absorbed, and a walk stuck in the kernel (hung mount) is abandoned with the thread."""
     import threading
     try:
-        worker = threading.Thread(target=_record_footprint, args=(args, env, job, t0, t1, queue_id), daemon=True)
+        worker = threading.Thread(target=_record_footprint, args=(args, env, job, t0, t1, queue_id), daemon=True, name=FOOTPRINT_THREAD)
         worker.start()
         worker.join(FOOTPRINT_DEADLINE_S if deadline_s is None else deadline_s)
         if worker.is_alive():
