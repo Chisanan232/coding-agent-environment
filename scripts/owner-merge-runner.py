@@ -120,19 +120,22 @@ MERGE_METHOD_FLAGS = {"merge": "--merge"}  # the one place a merge method become
 # --- Squash method selection and message (SPE-213, pure; not wired into any merge yet) -------------------------------------
 JIRA_KEY_RE = re.compile(r"[A-Z][A-Z0-9]{1,9}-[1-9][0-9]{0,6}")
 SQUASH_BRANCH_RE = re.compile(r"[A-Za-z0-9._-]+/(" + JIRA_KEY_RE.pattern + r")/[a-z]+/[a-z0-9_]+")
-SQUASH_TITLE_RE = re.compile(r"\[(" + JIRA_KEY_RE.pattern + r")\] ([^\sA-Za-z0-9()\[\]]{1,12}) \(([a-z0-9._-]{1,40})\): (\S(?:.{0,97}\S)?)")
+SQUASH_TITLE_RE = re.compile(r"\[(" + JIRA_KEY_RE.pattern + r")\] ([^\x00-\x7f]{1,12}) \(([a-z0-9._-]{1,40})\): (\S(?:.{0,97}\S)?)")
 HISTORY_HEAD_PREFIXES = ("fwdport/", "lineint/", "promote/")  # release-line.py heads: a squash would drop their provenance trailers
 BOT_HEAD_RE = re.compile(r"(dependabot|renovate)/")
-UNSAFE_TITLE_RE = re.compile(r"[\x00-\x1f\x7f`$\\\"']")
+UNSAFE_TITLE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f`$\\\"'\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]")
 
 
-def merge_plan(cfg, head_ref, base_ref, title, default_branch, version_branches=()):
+def merge_plan(cfg, head_ref, title, default_branch, version_branches=(), history_prefixes=HISTORY_HEAD_PREFIXES):
     """(method, jira_key, reasons) for one PR. Only a repo that opted in with merge_method=squash is ever planned a squash,
     and then only an ordinary ticketed PR; history-preserving PRs keep --merge; an ordinary PR without a consistent verified
     Jira key is refused rather than merged some other way."""
     if cfg.get("merge_method", "merge") != "squash":
         return "merge", None, []
-    if (head_ref.startswith(HISTORY_HEAD_PREFIXES) or BOT_HEAD_RE.match(head_ref) or head_ref == default_branch
+    # The base is deliberately not an input: an ordinary ticketed PR is squashed into the default branch and into a version
+    # branch alike; what keeps history is the kind of head, not where it lands. history_prefixes lets a caller pass the release-line
+    # registry's configured prefixes; the default is the three heads release-line.py creates.
+    if (head_ref.startswith(tuple(history_prefixes)) or BOT_HEAD_RE.match(head_ref) or head_ref == default_branch
             or head_ref in version_branches):
         return "merge", None, []
     reasons = []
