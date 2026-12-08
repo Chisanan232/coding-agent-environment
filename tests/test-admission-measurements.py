@@ -150,10 +150,11 @@ class Append(Base):
         for born in (GIB, 3 * GIB):
             self.footprint(born=born)
         group = self.groups()[('m3', 'build-cold-isolated', 'cargo-isolated')]
-        self.assertEqual((group['qualifying_runs'], group['estimate'], group['estimate_born_bytes']), (2, 'insufficient evidence', None))
+        self.assertEqual((group['qualifying_runs'], group['observation'], group['max_end_born_bytes']), (2, 'insufficient evidence', None))
         self.footprint(born=2 * GIB)
         group = self.groups()[('m3', 'build-cold-isolated', 'cargo-isolated')]
-        self.assertEqual((group['qualifying_runs'], group['estimate_born_bytes'], group['estimate']), (3, 3 * GIB, '3.00 GiB'))
+        self.assertEqual((group['qualifying_runs'], group['max_end_born_bytes'], group['observation']),
+                         (3, 3 * GIB, 'max end-of-job born 3.00 GiB over 3 exclusive runs (not a peak)'))
 
     def test_unproven_footprints_are_counted_with_reasons_but_never_qualify(self):
         self.footprint(attribution='unknown', reason='truncated', truncated=True, born=9 * GIB)
@@ -162,7 +163,7 @@ class Append(Base):
         self.footprint(born=-5)
         self.footprint(born=True)
         group = self.groups()[('m3', 'build-cold-isolated', 'cargo-isolated')]
-        self.assertEqual((group['runs'], group['qualifying_runs'], group['max_born_bytes']), (5, 0, None))
+        self.assertEqual((group['runs'], group['qualifying_runs'], group['max_end_born_bytes']), (5, 0, None))
         self.assertEqual(group['attribution'], {'unknown': 1, 'exclusive': 3, 'shared': 1})
         self.assertEqual(group['reasons']['truncated'], 1)
 
@@ -187,7 +188,40 @@ class Append(Base):
         self.assertEqual(summary['classes'], before)
         text = da.format_measurements(summary)
         self.assertIn('footprint m3 build-cold-isolated cargo-isolated runs=3 qualifying=3', text)
-        self.assertIn('estimate=1.00 GiB', text)
+        self.assertIn('max end-of-job born 1.00 GiB over 3 exclusive runs (not a peak)', text)
+
+    def test_hostile_footprint_lines_never_crash_or_forge_report_rows(self):
+        self.footprint(born=10 ** 400)                                    # would overflow float division in the display
+        self.footprint(born=2 ** 50 + 1)
+        self.footprint(host='m3\nfootprint forged row')
+        self.footprint(cls='x\ny')
+        self.footprint(fp_v=True)
+        self.footprint(fp_v=1.0)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        for odd in ({'walk': [], 'resource': 'x'}, {'walk': {'truncated': None}}, {'attribution': ['x']}, {'host': 7}, {'class': 5},
+                    {'reason': 'r' * 10_000}, {'born_bytes': 1.5}, {'born_bytes': 'a'}, {'born_bytes': None}):
+            line = {'label': 'fp', 'v': 1, 'event': 'footprint', 'fp_v': 1, 'ts': da.iso_utc(NOW), 'host': 'm3', 'class': 'c',
+                    'resource': {'kind': 'cargo-isolated'}, 'attribution': 'exclusive', 'walk': {'truncated': False}, 'born_bytes': GIB}
+            line.update(odd)
+            da._append_measurement(self.path, line)
+        summary = da.measurements_summary(self.path)
+        text = da.format_measurements(summary)
+        self.assertNotIn('forged row', text)
+        self.assertEqual(sum(1 for row in text.splitlines() if row.startswith('footprint ')), len(summary['footprints']['groups']))
+        self.assertTrue(all(g['qualifying_runs'] == 0 or g['max_end_born_bytes'] is None or g['max_end_born_bytes'] <= 2 ** 50
+                            for g in summary['footprints']['groups']))
+        self.assertGreaterEqual(summary['footprints']['skipped_lines'], 5)
+
+    def test_a_missing_walk_or_unproven_truncation_never_qualifies(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        for walk in (None, {}, {'truncated': None}, {'truncated': 0}):
+            for _ in range(3):
+                line = {'label': 'fp', 'v': 1, 'event': 'footprint', 'fp_v': 1, 'ts': da.iso_utc(NOW), 'host': 'm3', 'class': 'c',
+                        'resource': {'kind': 'cargo-isolated'}, 'attribution': 'exclusive', 'born_bytes': GIB}
+                if walk is not None:
+                    line['walk'] = walk
+                da._append_measurement(self.path, line)
+        self.assertEqual(self.groups()[('m3', 'c', 'cargo-isolated')]['qualifying_runs'], 0)
 
     def test_release_of_missing_reservation_logs_nothing(self):
         da.release('nobody', self.path)
