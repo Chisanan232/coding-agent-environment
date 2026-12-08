@@ -258,7 +258,7 @@ def _footprint_run_key(admission, state_path, label, queue_id, t0):
     return {"pid": next(iter(runs))[0], "start_token": next(iter(runs))[1]} if len(runs) == 1 else None
 
 
-def record_footprint(args, env, job, t0, t1, queue_id=None):
+def _record_footprint(args, env, job, t0, t1, queue_id=None):
     """Append one `footprint` line for the job that just ran (SPE-216): what it wrote into its exclusive resource during [t0, t1].
 
     Observation only. It runs after the lane was released, so it never holds a lane; it never changes the job's exit code, admission,
@@ -310,6 +310,24 @@ def record_footprint(args, env, job, t0, t1, queue_id=None):
                         overlap={"clashing": clashing, "keyless": keyless})
         admission._append_measurement(state_path, line)
     except Exception as exc:     # observation must never change the job's outcome
+        print(f"heavy-run: footprint not recorded ({exc.__class__.__name__}).", file=sys.stderr)
+
+
+FOOTPRINT_DEADLINE_S = 15.0   # hard cap on the whole end-of-job measurement, whatever a stuck filesystem call does
+
+
+def record_footprint(args, env, job, t0, t1, queue_id=None, deadline_s=None):
+    """Run the footprint measurement in a daemon thread and wait at most `deadline_s`. The job has already finished and its lane is
+    released, so nothing here may change the exit code: a SIGTERM/SIGHUP/Ctrl-C that lands while waiting (the main thread would raise
+    SystemExit/KeyboardInterrupt) is absorbed, and a walk stuck in the kernel (hung mount) is abandoned with the thread."""
+    import threading
+    try:
+        worker = threading.Thread(target=_record_footprint, args=(args, env, job, t0, t1, queue_id), daemon=True)
+        worker.start()
+        worker.join(FOOTPRINT_DEADLINE_S if deadline_s is None else deadline_s)
+        if worker.is_alive():
+            print("heavy-run: footprint measurement abandoned (deadline).", file=sys.stderr)
+    except BaseException as exc:  # noqa: BLE001 - the job is done; only its own exit code may leave this function
         print(f"heavy-run: footprint not recorded ({exc.__class__.__name__}).", file=sys.stderr)
 
 
