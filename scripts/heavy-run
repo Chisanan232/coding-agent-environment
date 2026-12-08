@@ -24,6 +24,7 @@ import argparse
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
+import platform
 import re
 import shutil
 import signal
@@ -34,6 +35,8 @@ import time
 
 RUNNER = os.path.join(os.path.dirname(os.path.realpath(__file__)), "disk-admission.py")
 RECOVERY_LIB = os.path.join(os.path.dirname(RUNNER), "admission-recovery.py")
+FOOTPRINT_LIB = os.path.join(os.path.dirname(RUNNER), "footprint-probe.py")
+NO_FOOTPRINT_ENV = "HEAVY_RUN_NO_FOOTPRINT"   # "1" turns the end-of-job footprint measurement off
 HOLDER_ENV = "CAE_ADMISSION_HOLDER"          # "<label>:<pid>", exported by the runner's run / queue claim
 REFUSED_EXIT = 77
 TIMEOUT_EXIT = 75
@@ -164,6 +167,152 @@ def _release(cmd, env):
               "once the command has ended.", file=sys.stderr)
 
 
+def _load_lib(path, name):
+    spec = spec_from_file_location(name, path)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _footprint_libs():
+    """(runner module, probe module), loaded fresh from the checkout like the other sibling libraries."""
+    return _load_lib(RUNNER, "disk_admission_fp"), _load_lib(FOOTPRINT_LIB, "footprint_probe_fp")
+
+
+def _footprint_state_path(admission):
+    """The admission state the runner itself uses (the measurement log lives next to it)."""
+    return admission.default_state_path()
+
+
+def _footprint_kind(admission, key, env):
+    """'none' | 'docker' | 'cargo-shared' | 'cargo-isolated' for an exclusion key. A cargo target is isolated only when the host's
+    configured default target directory (build.target-dir in the Cargo config, read by the runner's own resolver) is known and differs
+    from it; when the default cannot be told the key counts as shared, the conservative label."""
+    if not key:
+        return "none"
+    if not key.startswith(admission.CARGO_KEY):
+        return "docker" if key == "docker" else "none"
+    home = admission.account_home()
+    sub_env = {name: env[name] for name in ("CARGO_HOME",) if name in env}
+    default = admission._cargo_target_dir(sub_env, home, str(home))
+    configured = default != os.path.realpath(os.path.join(str(home), "target"))
+    return "cargo-isolated" if configured and key[len(admission.CARGO_KEY):] != default else "cargo-shared"
+
+
+def _classify_holder(admission, my_key, keys):
+    """'keyless' | 'clashing' | 'apart' for another holder's declared exclusion keys (absent or empty: it could write anywhere)."""
+    if not isinstance(keys, list) or not keys:
+        return "keyless"
+    return "clashing" if any(admission.excl_keys_clash(my_key, other) for other in keys) else "apart"
+
+
+def _footprint_overlap(admission, state_path, t0, t1, my_key, label, queue_id, own_run):
+    """(clashing, keyless): other holders whose claimed..released window touches [t0, t1], from queue entries, live reservations and
+    runs only the measurement log remembers (a finished direct run left no key behind, so it counts as keyless)."""
+    counts = {"clashing": 0, "keyless": 0, "apart": 0}
+    seen_ids, seen_runs = set(), set()
+    if own_run:
+        seen_runs.add((label, own_run["pid"], own_run["start_token"]))
+    if queue_id:
+        seen_ids.add(queue_id)
+    entries, _ = admission._queue_entries(state_path)
+    for entry in entries:
+        holder = entry.get("holder") or {}
+        claimed = admission._trial_time(holder.get("claimed_at"))
+        if entry.get("id") in seen_ids or claimed is None:
+            continue
+        released = admission._trial_time((entry.get("release") or {}).get("at"))
+        if claimed.timestamp() > t1 or (released is not None and released.timestamp() < t0):
+            continue
+        seen_ids.add(entry["id"])
+        if holder.get("pid") is not None:
+            seen_runs.add((entry.get("label"), holder.get("pid"), holder.get("start_token")))
+        counts[_classify_holder(admission, my_key, entry.get("excl_keys"))] += 1
+    for record in admission._reservation_holders(state_path):
+        run = (record["label"], record["pid"], record["start_token"])
+        if run in seen_runs or record.get("queue_id") in seen_ids:
+            continue
+        seen_runs.add(run)
+        counts[_classify_holder(admission, my_key, record.get("excl_keys"))] += 1
+    spans = {}
+    for line in admission._read_measurement_lines(state_path)[0]:
+        moment = admission._trial_time(line.get("ts"))
+        run = (line.get("label"), line.get("pid"), line.get("start_token"))
+        if moment is None or line.get("event") == "footprint" or run[1] is None or run in seen_runs or line.get("queue_id") in seen_ids:
+            continue
+        low, high = spans.get(run, (moment, moment))
+        spans[run] = (min(low, moment), max(high, moment))
+    counts["keyless"] += sum(1 for low, high in spans.values() if low.timestamp() <= t1 and high.timestamp() >= t0)
+    return counts["clashing"], counts["keyless"]
+
+
+def _footprint_run_key(admission, state_path, label, queue_id, t0):
+    """{'pid', 'start_token'} of the reservation this job ran under, from the runner's own start/sample lines, or None when it is not
+    one unambiguous run (the line then carries the label and queue id only)."""
+    runs = set()
+    for line in admission._read_measurement_lines(state_path)[0]:
+        moment = admission._trial_time(line.get("ts"))
+        if (line.get("label") == label and moment is not None and moment.timestamp() >= t0 - 2 and type(line.get("pid")) is int
+                and isinstance(line.get("start_token"), str) and (queue_id is None or line.get("queue_id") == queue_id)):
+            runs.add((line["pid"], line["start_token"]))
+    return {"pid": next(iter(runs))[0], "start_token": next(iter(runs))[1]} if len(runs) == 1 else None
+
+
+def record_footprint(args, env, job, t0, t1, queue_id=None):
+    """Append one `footprint` line for the job that just ran (SPE-216): what it wrote into its exclusive resource during [t0, t1].
+
+    Observation only. It runs after the lane was released, so it never holds a lane; it never changes the job's exit code, admission,
+    FIFO or reservations; every failure is swallowed and costs one stderr line. A walk is bounded by the probe's own budgets (5 s,
+    400k entries). The line holds numbers, the label, queue id, class, the exclusion key and a boolean for RUSTC_WRAPPER; never argv,
+    environment values or secrets."""
+    try:
+        if env.get(NO_FOOTPRINT_ENV) == "1":
+            return
+        admission, probe = _footprint_libs()
+        fields, error = admission.resolve_workload(args.workload_class, None, None, args.bytes, env=env, cwd=os.getcwd(), argv=job,
+                                                   cargo_target=not args.no_cargo_target)
+        keys = (fields or {}).get("excl_keys") or []
+        key = keys[0] if keys else None
+        kind = _footprint_kind(admission, key, env)
+        if error or kind == "none":
+            return
+        state_path = _footprint_state_path(admission)
+        run = _footprint_run_key(admission, state_path, args.label, queue_id, t0)
+        measured, failed = None, False
+        if kind != "docker":
+            try:
+                measured = probe.walk(key[len(admission.CARGO_KEY):], t0, t1)
+            except Exception:
+                failed = True
+        clashing, keyless = (0, 0)
+        if kind != "docker":
+            try:
+                clashing, keyless = _footprint_overlap(admission, state_path, t0, t1, key, args.label, queue_id, run)
+            except Exception:
+                failed = True
+        attribution, reason = probe.attribute(kind, measured, clashing, keyless, failed)
+
+        def moment(seconds):
+            return admission.iso_utc(admission.datetime.fromtimestamp(seconds, admission.timezone.utc))
+
+        line = {"label": args.label, "v": admission.MEASUREMENT_VERSION, "event": "footprint", "fp_v": 1,
+                "ts": moment(time.time()), "host": platform.node(), "machine": platform.machine(),
+                "window": {"start": moment(t0), "end": moment(t1)}, "resource": {"key": key, "kind": kind},
+                "attribution": attribution, "reason": reason, "rustc_wrapper_set": bool(env.get("RUSTC_WRAPPER") or env.get("CARGO_BUILD_RUSTC_WRAPPER"))}
+        line.update(run or {})
+        if queue_id:
+            line["queue_id"] = queue_id
+        if args.workload_class:
+            line["class"] = args.workload_class
+        if measured is not None:
+            line.update(born_bytes=measured["born_bytes"], rewritten_bytes=measured["rewritten_bytes"],
+                        walk={name: measured.get(name) for name in ("entries", "seconds", "truncated", "method")},
+                        overlap={"clashing": clashing, "keyless": keyless})
+        admission._append_measurement(state_path, line)
+    except Exception as exc:     # observation must never change the job's outcome
+        print(f"heavy-run: footprint not recorded ({exc.__class__.__name__}).", file=sys.stderr)
+
+
 def admitted(args, env, sleep=time.sleep, clock=time.monotonic):
     label = args.label
     session = f"heavy-run-{os.getpid()}-{int(time.time())}"
@@ -179,9 +328,12 @@ def admitted(args, env, sleep=time.sleep, clock=time.monotonic):
         declare += ["--no-cargo-target"]
     run_extra = ["--ttl-s", str(args.ttl_s)]
     try:
+        t0 = time.time()
         rc = subprocess.call(runner_cmd("run", *declare, *run_extra, "--", *job), env=env)
+        t1 = time.time()
         if os.path.exists(proof):
             _release(["release", "--label", label], env)
+            record_footprint(args, env, job, t0, t1)
             return exit_code(rc)
         if rc != REFUSED_EXIT:
             print(f"heavy-run: the admission runner failed (exit {rc}) before starting the command; refusing (fail closed).", file=sys.stderr)
@@ -246,10 +398,13 @@ def _queued(args, declare, run_extra, job, proof, session, env, sleep, clock):
             entry = info
             state = entry.get("state")
             if state == "GRANTED":
+                t0 = time.time()
                 rc = subprocess.call(runner_cmd("run", *declare, *run_extra, "--queue-id", qid, "--", *job), env=env)
+                t1 = time.time()
                 if os.path.exists(proof):
                     claimed = True
                     _release(["queue", "release", "--id", qid, "--session-id", session], env)
+                    record_footprint(args, env, job, t0, t1, qid)
                     return exit_code(rc)
                 print(f"heavy-run: claim of {qid} refused (exit {rc}); the grant is kept, retrying.", file=sys.stderr)
             elif state == "EXPIRED" and requeues >= REQUEUE_MAX:
