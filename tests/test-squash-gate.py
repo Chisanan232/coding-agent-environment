@@ -84,10 +84,11 @@ class SquashGateTests(unittest.TestCase):
                 refuse, _ = omg.squash_gate(lambda *a: "[]", h, REPO, facts, "owner-merge-runner")
                 self.assertTrue(refuse[0].startswith(code), (code, refuse))
 
-    def stack_run(self, parent=None, parents_of_merge=1, tip=None, branch_gone=False, calls=None):
+    def stack_run(self, parent=None, parents_of_merge=1, tip=None, branch_gone=False, branch_error=False, calls=None):
         parent = parent if parent is not None else {"number": 5, "mergeCommit": {"oid": "b" * 40}, "baseRefName": "main", "headRefOid": "d" * 40}
 
         def run(*a):
+            omg.read_only(a)  # the real gate wrapper's allowlist must accept every call this code makes
             if calls is not None:
                 calls.append(a)
             if a[0] == "pr":
@@ -96,7 +97,9 @@ class SquashGateTests(unittest.TestCase):
                 return json.dumps(parents_of_merge)
             if "/branches/" in a[1]:
                 if branch_gone:
-                    raise RuntimeError("HTTP 404")
+                    raise RuntimeError("gh api branches failed: gh: Not Found (HTTP 404)")
+                if branch_error:
+                    raise RuntimeError("gh api branches failed: HTTP 502 Bad Gateway")
                 return (tip or "d" * 40) + "\n"
             raise AssertionError(a)
         return run
@@ -122,6 +125,30 @@ class SquashGateTests(unittest.TestCase):
             for name, run in cases.items():
                 with self.subTest(name):
                     self.assertEqual(omg.squash_gate(run, h, REPO, facts, "owner-merge-runner"), ([], []))
+
+    def test_a_transient_api_failure_is_an_error_not_a_silent_no_hold(self):
+        with home_with(merge_method="squash", jira_projects=["SPE"]) as h:
+            with self.assertRaises(RuntimeError):
+                omg.squash_gate(self.stack_run(branch_error=True), h, REPO, {**GOOD, "base": "phase1/SPE-212/feat/parent"}, "owner-merge-runner")
+
+    def test_the_real_wrapper_allowlist_accepts_exactly_the_calls_the_squash_code_makes_and_nothing_wider(self):
+        ok = [("pr", "list", "--repo", REPO, "--state", "merged", "--head", "phase1/SPE-212/feat/p", "--json", "number,mergeCommit,baseRefName,headRefOid"),
+              ("api", f"repos/{REPO}/branches/phase1/SPE-212/feat/p", "--jq", ".commit.sha"),
+              ("api", f"repos/{REPO}/commits/{'b' * 40}", "--jq", "[.parents[].sha]|length"),
+              ("pr", "view", "7", "--repo", REPO, "--json", "state,mergeCommit,baseRefName,headRefOid"),
+              ("api", f"repos/{REPO}/compare/{'b' * 40}...{'a' * 40}", "--jq", ".status")]
+        for argv in ok:
+            omg.read_only(argv)
+        bad = [("pr", "list", "--repo", REPO, "--state", "open", "--head", "x", "--json", "number,mergeCommit,baseRefName,headRefOid"),
+               ("pr", "list", "--repo", REPO, "--state", "merged", "--head", "../x", "--json", "number,mergeCommit,baseRefName,headRefOid"),
+               ("pr", "list", "--repo", REPO, "--state", "merged", "--head", "x", "--json", "number,mergeCommit,baseRefName,headRefOid", "--limit", "5"),
+               ("pr", "list", "--repo", REPO, "--state", "merged", "--head", "x", "--json", "body"),
+               ("pr", "list", "--repo", REPO, "--state", "merged", "--head", "x", "--json", "number,mergeCommit,baseRefName,headRefOid", "--web"),
+               ("api", f"repos/{REPO}/branches/../x", "--jq", ".name"),
+               ("api", f"repos/{REPO}/branches/x", "--method", "DELETE")]
+        for argv in bad:
+            with self.subTest(argv=argv), self.assertRaises(RuntimeError):
+                omg.read_only(argv)
 
     def test_a_history_preserving_head_never_looks_for_a_parent(self):
         with home_with(merge_method="squash", jira_projects=["SPE"]) as h:
