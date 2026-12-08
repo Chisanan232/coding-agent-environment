@@ -249,6 +249,86 @@ def memory_view(memory_state_path):
     return dict(latch, metrics=metrics)
 
 
+# ---- waiter scripts that differ from the deployed ones (SPE-215, status only) -----------------------------------------------
+
+WAITER_SCRIPTS = ('heavy-run', 'la-cargo')
+WAITER_PROBE_BUDGET_S = 8      # the whole probe, so a slow lsof on a loaded host cannot stretch a tick
+WAITER_ANCESTORS = 6
+
+
+def _waiter_command(pid):
+    """(ppid, argv list) of a process, or None. The command line is only parsed for a script path and is never stored or printed."""
+    done = subprocess.run(['/bin/ps', '-o', 'ppid=,command=', '-p', str(pid)], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL)
+    parts = done.stdout.strip().split(None, 1) if done.returncode == 0 else []
+    return (int(parts[0]), parts[1].split()) if len(parts) == 2 and parts[0].isdigit() else None
+
+
+def _process_cwd(pid):
+    done = subprocess.run(['/usr/sbin/lsof', '-a', '-p', str(pid), '-d', 'cwd', '-Fn'], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL)
+    return next((line[1:] for line in done.stdout.splitlines() if line.startswith('n')), None) if done.returncode == 0 else None
+
+
+INTERPRETER_FLAGS = {'-u', '-B', '-I', '-E', '-S', '-s', '-O', '-OO', '-b', '-bb', '-q', '-x'}      # python flags that take no value
+
+
+def waiter_script_token(argv):
+    """The heavy-run or la-cargo path a process was started to run: argv[0] itself, or the first argument after an interpreter's value-less flags.
+    A bare mention (`python3 -c heavy-run`, an editor opening heavy-run-notes.md) is not a waiter."""
+    if not argv:
+        return None
+    if os.path.basename(argv[0]) in WAITER_SCRIPTS:
+        return argv[0]
+    for token in argv[1:]:
+        if token in INTERPRETER_FLAGS:
+            continue
+        return token if os.path.basename(token) in WAITER_SCRIPTS else None
+    return None
+
+
+def waiter_script_probe(entries, budget_s=WAITER_PROBE_BUDGET_S, command=None, cwd=None, mono=time.monotonic):
+    """{entry id: (script name, script path)} for the heavy-run or la-cargo process in the ancestry of each queued or claimed entry's pid.
+    Read-only: ps and lsof only; an entry whose chain cannot be inspected is simply absent."""
+    command, cwd, found, deadline = command or _waiter_command, cwd or _process_cwd, {}, mono() + budget_s
+    for entry in entries:
+        if entry.get('state') not in ('QUEUED', 'CLAIMED', 'ELIGIBLE'):
+            continue
+        holder = entry.get('holder') if isinstance(entry.get('holder'), dict) else {}
+        waiter = entry.get('waiter') if isinstance(entry.get('waiter'), dict) else {}
+        pid = holder.get('pid') if type(holder.get('pid')) is int else waiter.get('pid')
+        for _ in range(WAITER_ANCESTORS):
+            if mono() > deadline or type(pid) is not int or pid <= 1:
+                break
+            try:
+                info = command(pid)
+                token = waiter_script_token(info[1]) if info else None
+                if token is not None:
+                    base = token if os.path.isabs(token) else os.path.join(cwd(pid) or '', token)
+                    found[entry['id']] = (os.path.basename(token), os.path.normpath(base))
+                    break
+                pid = info[0] if info else None
+            except (OSError, subprocess.SubprocessError, ValueError):
+                break
+    return found
+
+
+def stale_waiter_notices(found, deployed_dir, limit=None):
+    """Status lines for waiters running a heavy-run or la-cargo whose bytes differ from the deployed copy. Never an action, never a page."""
+    limit = limit or NOTICE_LIST_MAX
+    lines = []
+    for qid, (name, path) in sorted(found.items()):
+        deployed = os.path.join(deployed_dir, name)
+        try:
+            if os.path.realpath(path) == os.path.realpath(deployed):
+                continue
+            same = hashlib.sha256(Path(path).read_bytes()).digest() == hashlib.sha256(Path(deployed).read_bytes()).digest()
+        except OSError:
+            continue
+        if not same:
+            lines.append('%s waiter runs a %s that differs from the deployed one (%s); its queue-status retry fix may be missing' % (
+                qid, name, os.path.dirname(path)))
+    return lines[:limit] + (['%d more waiters run a non-deployed script' % (len(lines) - limit)] if len(lines) > limit else [])
+
+
 # ---- pure core -------------------------------------------------------------------------------------------------------
 
 # Causes that a `queue advance` from this checkout can clear (it releases proven-exited claims, expires lapsed grants and probes the
@@ -537,6 +617,14 @@ def wait_notices(entries, now, gaps=()):
     return lines
 
 
+def stale_waiters(env, entries):
+    """Notices for waiters running a non-deployed heavy-run or la-cargo; any probe failure means no notice, never a failed tick."""
+    try:
+        return stale_waiter_notices(env.waiter_scripts(entries), str(HERE))
+    except Exception:
+        return []
+
+
 def track_dead_claims(state, entries, claims, now, wall):
     """Ids of CLAIMED entries confirmed abandoned: the same holder identity (pid and start token) seen with its wrapper gone and never witnessed on
     ABANDON_TICKS observations at least CONFIRM_SPACING_S apart, the claim at least ABANDON_MIN_AGE_S old. A holder that is alive, uninspectable, still has a
@@ -815,7 +903,7 @@ class Env:
 
     def __init__(self, da, state_path, memory_state_path, limits, clock=None, mono=None, boot=None, table=None, memory=None,
                  free=None, advance=None, sample_memory=None, notify=None, clear=None, reservations=None, stamps=None, events=None, emit_incident=None, emit_recovered=None,
-                 owner_sessions=None, owner_process=None, owner_launcher=None, recovery_env=None):
+                 owner_sessions=None, owner_process=None, owner_launcher=None, recovery_env=None, waiter_scripts=None):
         self.da, self.state_path, self.memory_state_path, self.limits = da, Path(state_path), Path(memory_state_path), limits
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.mono = mono or host_uptime
@@ -834,6 +922,7 @@ class Env:
         self.owner_process = owner_process or self._owner_process
         self.owner_launcher = owner_launcher or (lambda session: None)      # launcher metadata is not readable here: uninspectable, never gone
         self.recovery_env = recovery_env or self._recovery_env
+        self.waiter_scripts = waiter_scripts or waiter_script_probe
         self.notify = notify or session_notify
         self.clear = clear or session_clear
 
@@ -1199,7 +1288,7 @@ def _tick_locked(env, directory, act, if_due, advance_only=False):
     result = {'ran': True, 'at': iso(now), 'observation_gap': gap, 'observation_gap_streak': state['gap_streak'], 'primary': verdict['primary'], 'causes': verdict['causes'],
               'waiting': waiting, 'stalled': stalled, 'stalled_for_s': stalled_for, 'signature': sig, 'confirmed': confirmed,
               'owner_action': OWNER_ACTION.get(verdict['primary']), 'granted_is_execution': False, 'actions': [],
-              'notes': verdict['notes'], 'notices': verdict['notices'] + wait_notices(entries, now, state['gaps'])}
+              'notes': verdict['notes'], 'notices': verdict['notices'] + wait_notices(entries, now, state['gaps']) + stale_waiters(env, entries)}
     state['advances'] = [t for t in state['advances'] if wall - t < ADVANCE_WINDOW_S]
     state['memory_advances'] = [t for t in state.get('memory_advances') or [] if wall - t < ADVANCE_WINDOW_S]
     incident_only = alerting['primary'] in INCIDENT_PRIMARY
