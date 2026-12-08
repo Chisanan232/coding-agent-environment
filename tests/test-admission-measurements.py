@@ -212,6 +212,31 @@ class Append(Base):
                             for g in summary['footprints']['groups']))
         self.assertGreaterEqual(summary['footprints']['skipped_lines'], 5)
 
+    def test_an_oversized_byte_count_cannot_reach_the_display_even_when_it_would_qualify(self):
+        for _ in range(3):
+            self.footprint(born=10 ** 400)
+        group = self.groups()[('m3', 'build-cold-isolated', 'cargo-isolated')]
+        self.assertEqual((group['runs'], group['qualifying_runs']), (3, 0))
+        da.format_measurements(da.measurements_summary(self.path))        # must not raise OverflowError
+
+    def test_a_boolean_or_float_version_is_never_version_one(self):
+        for bad in (True, 1.0):
+            for _ in range(3):
+                self.footprint(fp_v=bad)
+        self.assertEqual(self.groups(), {})
+        self.assertEqual(da.measurements_summary(self.path)['footprints']['skipped_lines'], 6)
+
+    def test_distinct_reasons_are_capped_and_still_add_up_to_the_runs(self):
+        for index in range(40):
+            self.footprint(attribution='unknown', reason='r%d' % index)
+        self.footprint(attribution='unknown', reason='x' * 500)
+        self.footprint(attribution='unknown', reason='bad\nreason')
+        group = self.groups()[('m3', 'build-cold-isolated', 'cargo-isolated')]
+        self.assertLessEqual(len(group['reasons']), 17)
+        self.assertEqual(sum(group['reasons'].values()), group['runs'])
+        self.assertEqual(group['reasons']['other'], 26)                   # 24 distinct past the cap + the oversized and non-printable ones
+        self.assertNotIn('x' * 500, json.dumps(group))
+
     def test_a_missing_walk_or_unproven_truncation_never_qualifies(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         for walk in (None, {}, {'truncated': None}, {'truncated': 0}):
