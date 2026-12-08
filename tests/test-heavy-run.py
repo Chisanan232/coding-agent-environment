@@ -162,7 +162,8 @@ class Wrapper(unittest.TestCase):
         patcher = unittest.mock.patch.object(hr, 'RECOVERY_LIB', str(self.dir / 'absent-recovery.py'))
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.env = {'PATH': os.environ['PATH'], 'FAKE_DIR': str(self.dir)}
+        # The fake runner is not an admission module and no test may append to the live measurement log.
+        self.env = {'PATH': os.environ['PATH'], 'FAKE_DIR': str(self.dir), hr.NO_FOOTPRINT_ENV: '1'}
         self.now = 0.0
         for sig in (hr.signal.SIGTERM, hr.signal.SIGHUP):
             self.addCleanup(hr.signal.signal, sig, hr.signal.getsignal(sig))   # main() installs handlers into this process
