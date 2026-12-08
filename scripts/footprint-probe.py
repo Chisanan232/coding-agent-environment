@@ -7,6 +7,10 @@ deltas. Metadata reads only; every walk is bounded by an entry budget and a time
 reported as `truncated`, which forces attribution `unknown`. Nothing here writes, deletes or follows symlinks.
 
   footprint-probe.py --path DIR --since EPOCH_OR_ISO [--until EPOCH_OR_ISO] [--max-entries N] [--max-seconds S]
+
+The root must already be a realpath: a root that is, or passes through, a symlink is refused (`root_error`), and on macOS /tmp,
+/var and /etc are symlinks, so callers pass os.path.realpath(dir). A directory on another device than the root (a mount point) is
+not entered and counts as an error, so the walk is never `exclusive` over a tree it did not fully cover.
 """
 import argparse
 import json
@@ -57,7 +61,7 @@ def walk(root, since, until=None, max_entries=DEFAULT_MAX_ENTRIES, max_seconds=D
     until = float("inf") if until is None else until
     started = clock()
     result = {"born_bytes": 0, "rewritten_bytes": 0, "entries": 0, "seconds": 0.0, "truncated": False,
-              "has_birthtime": hasattr(os.stat_result, "st_birthtime"), "errors": 0, "method": "birthtime-mtime-pruned"}
+              "has_birthtime": hasattr(os.stat_result, "st_birthtime"), "errors": 0, "root_error": None, "method": "birthtime-mtime-pruned"}
     seen_links = set()
 
     def over_budget():
@@ -73,9 +77,11 @@ def walk(root, since, until=None, max_entries=DEFAULT_MAX_ENTRIES, max_seconds=D
         if not stat.S_ISDIR(root_info.st_mode):
             raise OSError("root is not a plain directory")
         root_mtime = root_info.st_mtime
-    except OSError:
+        root_dev = root_info.st_dev
+    except OSError as exc:
         result["errors"] += 1
-        result["seconds"] = clock() - started
+        result["root_error"] = str(exc) or exc.__class__.__name__
+        result["seconds"] = round(clock() - started, 3)
         return result
     stack = [(root, root_mtime)]
     while stack and not over_budget():
@@ -96,7 +102,12 @@ def walk(root, since, until=None, max_entries=DEFAULT_MAX_ENTRIES, max_seconds=D
                         if entry.is_symlink():
                             continue
                         if entry.is_dir(follow_symlinks=False):
-                            stack.append((entry.path, entry.stat(follow_symlinks=False).st_mtime))
+                            info = entry.stat(follow_symlinks=False)
+                            if info.st_dev != root_dev:
+                                result["errors"] += 1  # a mount point: its contents are not this root's footprint, and are not covered
+                                result["device_boundary"] = result.get("device_boundary", 0) + 1
+                                continue
+                            stack.append((entry.path, info.st_mtime))
                             continue
                         if not touched:
                             continue
@@ -136,11 +147,12 @@ def attribute(kind, walk_result=None, clashing=0, keyless=0, error=False):
         return "shared", "shared-daemon"
     if kind not in EXCLUSIVE_KINDS:
         return "unknown", "no-key"
-    if walk_result is None or walk_result.get("errors"):
+    # A missing key is unproven, never a pass: a partial or hand-built walk result cannot be `exclusive`.
+    if walk_result is None or type(walk_result.get("errors")) is not int or walk_result["errors"]:
         return "unknown", "walk-error"
-    if walk_result.get("truncated"):
+    if walk_result.get("truncated", True):
         return "unknown", "truncated"
-    if not walk_result.get("has_birthtime", True):
+    if not walk_result.get("has_birthtime", False):
         return "unknown", "no-birthtime"
     if clashing:
         return "unknown", "clashing-holder"
