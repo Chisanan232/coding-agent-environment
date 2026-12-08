@@ -1466,6 +1466,7 @@ MERGE_METHOD_FLAGS = {"merge": "--merge"}  # same single source of truth as the 
 # reviewed head and base, and (3) its tree is exactly the tree that reviewed head produces on that parent. Tree equality is
 # exact (modes, deletions, renames, binaries); patch-id is not used because it ignores line positions and breaks when the base moved.
 JIRA_KEY_RE = re.compile(r"[A-Z][A-Z0-9]{1,9}-[1-9][0-9]{0,6}")
+BASE_REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
 TRAILER_RE = re.compile(r"^(Jira|PR|Reviewed-Head|Base): (.+)$", re.M)
 
 
@@ -1516,6 +1517,8 @@ def verify_squash(run, repo, pr, head, clone=None, git=_local_git):
         return {**out, "verdict": "NOT_MERGED", "state": p["state"]}
     squash, base = p["mergeCommit"]["oid"], p["baseRefName"]
     out.update(base=base, squash_commit=squash)
+    if not BASE_REF_RE.fullmatch(base) or ".." in base:  # the ref goes into an API path and a git argv: never an option or a path trick
+        return {**out, "verdict": "ERROR", "reasons": ["BAD_BASE_REF"]}
     reasons = []
     if p.get("headRefOid") != head:
         reasons.append("HEAD_DIFFERS: the PR's final head is not the reviewed head")

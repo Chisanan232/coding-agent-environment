@@ -26,6 +26,7 @@ error (audited, fail closed; if a merge had been attempted the record says it ma
 import argparse
 import calendar
 import hashlib
+import unicodedata
 import urllib.parse
 import hmac
 import json
@@ -115,6 +116,78 @@ def gh_error(err, stage):
 
 
 MERGE_METHOD_FLAGS = {"merge": "--merge"}  # the one place a merge method becomes a flag; every other method is refused for now
+
+
+# --- Squash method selection and message (SPE-213, pure; not wired into any merge yet) -------------------------------------
+JIRA_KEY_RE = re.compile(r"[A-Z][A-Z0-9]{1,9}-[1-9][0-9]{0,6}")
+SQUASH_BRANCH_RE = re.compile(r"[A-Za-z0-9._-]+/(" + JIRA_KEY_RE.pattern + r")/[a-z]+/[a-z0-9_]+")
+SQUASH_TITLE_RE = re.compile(r"\[(" + JIRA_KEY_RE.pattern + r")\] ([^\x00-\x7f]{1,12}) \(([a-z0-9._-]{1,40})\): (\S(?:.{0,97}\S)?)")
+HISTORY_HEAD_PREFIXES = ("fwdport/", "lineint/", "promote/")  # release-line.py heads: a squash would drop their provenance trailers
+BOT_HEAD_RE = re.compile(r"(dependabot|renovate)/")
+UNSAFE_TITLE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f`$\\\"'\u061c\u200b\u200c\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff]")  # U+200D is allowed only inside the gitmoji, see parse_squash_title
+
+
+def _gitmoji_ok(g):
+    """A gitmoji is symbols (emoji, regional indicators, skin tones) with optional variation selectors and joiners between two
+    symbols. Letters, marks on their own, whitespace, format and private-use characters are not a gitmoji."""
+    if not 1 <= len(g) <= 12 or g[0] in "\u200d" or g[-1] == "\u200d" or "\u200d\u200d" in g:
+        return False
+    for i, ch in enumerate(g):
+        cat = unicodedata.category(ch)
+        if ch == "\u200d":
+            if unicodedata.category(g[i - 1]) not in ("So", "Sk", "Mn") or i + 1 >= len(g) or unicodedata.category(g[i + 1]) not in ("So", "Sk"):
+                return False
+        elif ch in "\ufe0e\ufe0f":
+            if i == 0 or unicodedata.category(g[i - 1]) not in ("So", "Sk"):
+                return False
+        elif cat not in ("So", "Sk"):
+            return False
+    return True
+
+
+def parse_squash_title(title):
+    """(key, gitmoji, scope, summary) of a safe '[KEY] <gitmoji> (<scope>): <summary>' title, else None."""
+    if UNSAFE_TITLE_RE.search(title) or len(title) > 120:
+        return None
+    t = SQUASH_TITLE_RE.fullmatch(title)
+    if not t or not _gitmoji_ok(t.group(2)) or "\u200d" in t.group(4):
+        return None
+    return t.group(1), t.group(2), t.group(3), t.group(4)
+
+
+def merge_plan(cfg, head_ref, title, default_branch, version_branches=(), history_prefixes=HISTORY_HEAD_PREFIXES):
+    """(method, jira_key, reasons) for one PR. Only a repo that opted in with merge_method=squash is ever planned a squash,
+    and then only an ordinary ticketed PR; history-preserving PRs keep --merge; an ordinary PR without a consistent verified
+    Jira key is refused rather than merged some other way."""
+    if cfg.get("merge_method", "merge") != "squash":
+        return "merge", None, []
+    # The base is deliberately not an input: an ordinary ticketed PR is squashed into the default branch and into a version
+    # branch alike; what keeps history is the kind of head, not where it lands. history_prefixes lets a caller pass the release-line
+    # registry's configured prefixes; the default is the three heads release-line.py creates.
+    if (head_ref.startswith(tuple(history_prefixes)) or BOT_HEAD_RE.match(head_ref) or head_ref == default_branch
+            or head_ref in version_branches):
+        return "merge", None, []
+    reasons = []
+    if UNSAFE_TITLE_RE.search(title) or len(title) > 120:
+        return "refuse", None, ["SQUASH_TITLE_UNSAFE: the PR title has control characters, quotes, backticks, $ or is too long"]
+    b, t = SQUASH_BRANCH_RE.fullmatch(head_ref), parse_squash_title(title)
+    if not b or not t:
+        return "refuse", None, ["SQUASH_KEY_MISSING: branch must be <phase>/<KEY>/<type>/<summary> and title '[KEY] <gitmoji> (<scope>): <summary>'"]
+    key = b.group(1)
+    if t[0] != key:
+        reasons.append("SQUASH_KEY_MISMATCH: the branch and the title name different Jira keys")
+    if key.split("-")[0] not in (cfg.get("jira_projects") or []):
+        reasons.append("SQUASH_KEY_MISMATCH: the Jira project is not one this repo allows")
+    return ("refuse", None, reasons) if reasons else ("squash", key, [])
+
+
+def squash_message(key, title, pr, head, base):
+    """(subject, body) for the squash commit: the reviewed title plus the trailers verify checks. Built only from validated parts."""
+    t = parse_squash_title(title)
+    if not t or t[0] != key:
+        raise ValueError("title does not carry the verified key in a safe form")
+    subject = f"{t[1]} ({t[2]}): {t[3]} [{key}] (#{pr})"
+    return subject, f"Jira: {key}\nPR: #{pr}\nReviewed-Head: {head}\nBase: {base}\n"
 
 
 def merge_argv(repo, pr, sha, method="merge"):
