@@ -114,9 +114,12 @@ def gh_error(err, stage):
     return f"gh failure stage={stage} status={status or 'unknown'} category={category}"
 
 
-def merge_argv(repo, pr, sha):
+MERGE_METHOD_FLAGS = {"merge": "--merge"}  # the one place a merge method becomes a flag; every other method is refused for now
+
+
+def merge_argv(repo, pr, sha, method="merge"):
     """The only mutating command this program can run."""
-    return ["pr", "merge", pr, "--repo", repo, "--merge", "--match-head-commit", sha]
+    return ["pr", "merge", pr, "--repo", repo, MERGE_METHOD_FLAGS[method], "--match-head-commit", sha]
 
 
 def pr_view_argv(repo, pr, fields):
