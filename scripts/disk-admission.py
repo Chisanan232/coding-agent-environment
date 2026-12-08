@@ -1429,8 +1429,9 @@ def _footprint_summary(lines):
         attribution = line.get('attribution') if line.get('attribution') in ('exclusive', 'shared', 'unknown') else 'unknown'
         group['attribution'][attribution] = group['attribution'].get(attribution, 0) + 1
         reason = _footprint_text(line.get('reason')) or 'unknown'
-        if reason in group['reasons'] or len(group['reasons']) < 16:
-            group['reasons'][reason] = group['reasons'].get(reason, 0) + 1
+        if reason not in group['reasons'] and len(group['reasons']) >= 16:
+            reason = 'other'   # bounded: a hostile log cannot grow the report, and the counts still add up to `runs`
+        group['reasons'][reason] = group['reasons'].get(reason, 0) + 1
         if (attribution == 'exclusive' and walk.get('truncated') is False and type(born) is int and 0 <= born <= FOOTPRINT_MAX_BYTES):
             group['born'].append(born)
     out = []
