@@ -161,6 +161,15 @@ successors chained from a temporary successor. A line is never a target when it 
 base; those are listed under `excluded:<src12>`. A source that landed straight on a publication base targets every line published from it and
 every newer one. `--merge` takes a GitHub merge commit (the work is the second-parent range `M^1..M^2`, since GitHub merge commits carry no
 trailers) or a plain commit; `--pr` resolves the merge commit through `gh pr view`; `--range` accounts for every first-parent commit.
+A squash-merged PR (SPE-213, docs/OWNER-MERGE-WORKFLOW.md) is a plain one-parent commit, so it is accounted exactly like any other plain
+source: the port is a replay of its net change (a `merge-tree` prediction committed with `commit-tree`, never a `git cherry-pick`),
+and its message keeps the squash's full message including the `Jira`, `PR`, `Reviewed-Head` and `Base` trailers, then a
+`(cherry picked from commit <squash sha>)` line and the `Release-Line-*` trailers. A rerun is idempotent, and a merged port is never
+a source again. This is why forward-port, line-integration and promote PRs stay merge commits in a squash repository (`merge_plan`): a
+squash of one would drop the `Release-Line-Source` trailer that accounting reads, so the same change would be ported again and again.
+Carrying an independent squash commit to an older or newer line gives the same result, one commit per reviewed change, and the
+reviewed head and PR number in its trailers stay as the audit trail (they are copied unchanged, so they name the source PR, not the port). Cumulative synchronisation of long-lived lines and post-release
+merge-back stay ancestry-preserving merges.
 
 Each target ends in one state: `forward-port` (a port commit naming the source is on the target), `equivalent`, `not-applicable`, `pending`
 (`TO_PORT`, `HEAD_PUSHED_NO_PR`, `PR_OPEN`, `NOT_STARTED`) or `conflict` (`BLOCKED_CONFLICT`, `CONFLICT_EXISTING`, `STALE_HEAD_CONFLICT`,
