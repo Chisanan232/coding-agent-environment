@@ -42,12 +42,16 @@ class MergePlan(unittest.TestCase):
         self.assertEqual(plan(head="Fwdport/SPE-213/feat/x")[0], "squash")  # refs are case-sensitive; release-line emits lowercase
 
     def test_gitmoji_must_be_non_ascii_and_free_of_format_controls(self):
-        for bad in ("#", "-", ":", "@", "<", "|", ";", "%", "&", "\u202e", "\u200b", "\ufeff"):
+        for bad in ("#", "-", ":", "@", "<", "|", ";", "%", "&", "\u202e", "\u200b", "\ufeff", "\u2066", "\u061c",
+                    "é", "\u0301", "\ue000", "\u00a0", "\u3000", "\u3164", "\U000e0041", "\u200d", "✨\u200d", "\u200d✨",
+                    "✨\u200d\u200d🐛", "\u2728" * 13):
             title = f"[SPE-213] {bad} (merge): x"
             self.assertEqual(plan(title=title)[0], "refuse", repr(bad))
-        for good in ("✨", "🐛", "♻️", "🔒"):
+        for good in ("✨", "🐛", "♻️", "🔒", "📝", "🔧", "✅", "🚨", "⬆️", "🗑️", "👨\u200d💻", "👨\u200d👩\u200d👧", "🇹🇼", "👍🏽"):
             self.assertEqual(plan(title=f"[SPE-213] {good} (merge): x")[0], "squash", good)
         self.assertEqual(plan(title="[SPE-213] ✨ (merge): a\u202eb")[0], "refuse")
+        self.assertEqual(plan(title="[SPE-213] ✨ (merge): a\u2066b")[0], "refuse")
+        self.assertEqual(plan(title="[SPE-213] ✨ (merge): a\u200db")[0], "refuse")  # a joiner is only legitimate inside the gitmoji
         self.assertEqual(plan(title="[SPE-213] ✨ (merge): a\u2028b")[0], "refuse")
 
     def test_a_trailing_newline_or_altered_gitmoji_is_refused(self):
@@ -99,6 +103,12 @@ class SquashMessage(unittest.TestCase):
         self.assertEqual(subject, "✨ (merge): choose the merge method [SPE-213] (#369)")
         reasons, key = omg.check_squash_message(subject + "\n\n" + body, 369, HEAD, BASE)
         self.assertEqual((reasons, key), ([], "SPE-213"))
+
+    def test_the_owners_skills_emoji_with_a_joiner_round_trips_through_the_verifier(self):
+        title = "[SPE-213] 👨\u200d💻 (skills): tighten a skill"
+        self.assertEqual(plan(title=title), ("squash", "SPE-213", []))
+        subject, body = omr.squash_message("SPE-213", title, 5, HEAD, BASE)
+        self.assertEqual(omg.check_squash_message(subject + "\n\n" + body, 5, HEAD, BASE), ([], "SPE-213"))
 
     def test_message_refuses_a_key_or_title_it_cannot_vouch_for(self):
         with self.assertRaises(ValueError):
