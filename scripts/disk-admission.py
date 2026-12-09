@@ -753,7 +753,7 @@ _MAINTENANCE_DIR = Path(__file__).resolve().parent / 'maintenance'
 MAINTENANCE_ALLOWLIST = {
     'reclaim-shared-incremental': {
         'argv': ['/usr/bin/python3', '-I', str(_MAINTENANCE_DIR / 'reclaim-shared-incremental.py')],
-        'sha256': 'b5ccffda5817c47ef3f7f4e3b2e405dd19c5ebcc7c594894f3f25c7f3ba6e44a',
+        'sha256': '665e1cf9fd309e29e84d55538f1ce2a21bf35d423deff9b40a6b886a916f1ba4',
         'target': '.cargo/shared-target',          # relative to the account home
         'not_after': '2026-12-12T00:00:00Z',
         'max_ttl_s': 3600,

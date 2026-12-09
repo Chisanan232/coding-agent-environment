@@ -6,7 +6,7 @@ check) and never touches anything outside the one exact path. Always writes an e
 
 Test hooks (CAE_RECLAIM_TEST_ROOT, CAE_RECLAIM_TEST_LSOF) are honored only when the interpreter is NOT isolated. The allowlisted
 argv is `/usr/bin/python3 -I <this script>`, so it never honors them, whatever the environment says."""
-import json, os, pwd, shutil, signal, subprocess, sys, time
+import fcntl, json, os, pwd, shutil, signal, stat, subprocess, sys, time
 
 LSOF = '/usr/sbin/lsof'
 SETTLE_S = 5
@@ -35,10 +35,10 @@ def free_kb():
     return int(subprocess.run(['/bin/df', '-k', '/System/Volumes/Data'], capture_output=True, text=True, timeout=30).stdout.split('\n')[1].split()[3])
 
 
-def open_paths(target, lsof):
+def open_paths(target, lsof, own_pid=None):
     """[(path, process name)] for every path at or under `target` that some process has open. Raises Refused on any failure of the check:
     a missing binary, a timeout, an exception, or a non-zero exit (lsof's documented "nothing found" is exit 1 with empty stdout and empty
-    stderr). Only the process name (lsof's `c` field) is kept, never a command line."""
+    stderr). Paths this process (`own_pid`) holds are left out: they are our own lock. Only the process name (lsof's `c` field) is kept, never a command line."""
     if not os.path.isfile(lsof) or not os.access(lsof, os.X_OK):
         raise Refused('lsof binary missing')
     try:
@@ -49,13 +49,13 @@ def open_paths(target, lsof):
         raise Refused('lsof failed: %s' % type(exc).__name__)
     if done.returncode != 0 and not (done.returncode == 1 and not done.stdout.strip() and not done.stderr.strip()):
         raise Refused('lsof exit %d' % done.returncode)
-    found, comm = set(), '?'
+    found, comm, pid = set(), '?', None
     for line in done.stdout.splitlines():
         if line.startswith('p'):
-            comm = '?'
+            comm, pid = '?', line[1:]
         elif line.startswith('c'):
             comm = line[1:][:64]
-        elif line.startswith('n') and (line[1:] == target or line[1:].startswith(target + '/')):
+        elif line.startswith('n') and pid != str(own_pid) and (line[1:] == target or line[1:].startswith(target + '/')):
             found.add((line[1:], comm))
     return sorted(found)
 
@@ -79,6 +79,30 @@ def summarize(opened, target):
     return {'by_subdir': dict(sorted(counts.items())), 'process_names': sorted({comm for _, comm in opened})}
 
 
+def take_build_lock(target):
+    """Exclusive non-blocking flock on <target>/debug/.cargo-lock, the file every Cargo build holds while it runs. Opened WITHOUT
+    O_CREAT: a missing file means no build ever ran there, so there is nothing to wait for. Held until the caller closes the descriptor,
+    so a build started after this point blocks on the lock instead of racing the deletion. Returns the descriptor or None."""
+    lock = os.path.join(target, 'debug/.cargo-lock')
+    try:
+        fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise Refused('cannot open the cargo build lock: %s' % type(exc).__name__)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Refused('the cargo build lock is not a regular file')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Refused('cargo build in progress (the build lock is held)')
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _rmtree(path):
     shutil.rmtree(path)
 
@@ -92,6 +116,7 @@ def reclaim(environ=None, isolated=None):
     stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
     rec = {'path': path, 'started': time.strftime('%FT%TZ', time.gmtime()), 'result': 'FAILED', 'reason': 'not finished'}
     deleted_started = False
+    lock_fd = None
     try:
         try:
             for check in (target, path):
@@ -103,18 +128,20 @@ def reclaim(environ=None, isolated=None):
                     raise Refused('path is not the exact real directory: %s' % check)
                 if info.st_uid != os.getuid():
                     raise Refused('path is not owned by the current user: %s' % check)
-            opened = open_paths(target, lsof)
+            rec['free_before_kb'] = free_kb()
+            try:   # outside the critical window: du of a large tree can take minutes
+                rec['du_before_kb'] = int(subprocess.run(['/usr/bin/du', '-sk', path], capture_output=True, text=True, timeout=600).stdout.split()[0])
+            except Exception as exc:   # informational only: the deletion does not depend on it
+                rec['du_error'] = type(exc).__name__
+            lock_fd = take_build_lock(target)   # held through the deletion and the evidence write
+            rec['build_lock'] = 'held' if lock_fd is not None else 'absent'
+            opened = open_paths(target, lsof, os.getpid())   # checked after the lock, so nothing can have started in between
             rec['open_elsewhere'] = summarize([o for o in opened if not is_consumer(o[0], target)], target)
             consumers = [o for o in opened if is_consumer(o[0], target)]
             if consumers:
                 rec['consumer_sample'] = sorted({os.path.relpath(p, target) for p, _ in consumers})[:5]
                 rec['consumer_process_names'] = sorted({c for _, c in consumers})
                 raise Refused('%d open path(s) use the incremental cache or a running build' % len(consumers))
-            rec['free_before_kb'] = free_kb()
-            try:
-                rec['du_before_kb'] = int(subprocess.run(['/usr/bin/du', '-sk', path], capture_output=True, text=True, timeout=600).stdout.split()[0])
-            except Exception as exc:   # informational only: the deletion does not depend on it
-                rec['du_error'] = type(exc).__name__
             deleted_started = True
             _rmtree(path)
             rec.update(result='DONE', reason='deleted')
@@ -146,6 +173,8 @@ def reclaim(environ=None, isolated=None):
             json.dump(rec, handle, indent=1)
     except Exception as exc:
         rec['evidence_error'] = type(exc).__name__
+    if lock_fd is not None:
+        os.close(lock_fd)   # last: a build may start only once the evidence exists
     return EXIT[rec['result']], rec
 
 
