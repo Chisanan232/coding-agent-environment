@@ -603,8 +603,8 @@ WORKLOAD_CLASSES = {
     'build-cold-isolated': {'mem_base_mib': 4096, 'mem_per_job_mib': 1536, 'jobs': 8, 'min_jobs': 4, 'disk_gib': 60,
                             'excl': 'target'},
     'container-suite': {'mem_base_mib': 4096, 'mem_per_job_mib': 0, 'jobs': 4, 'min_jobs': 2, 'disk_gib': 20, 'excl': 'docker'},
-    # SPE-216 / ADR 0017 revision 18: a whole-suite pure-Python test or type gate. mem = 1024 + 512 x 2 = 2 GiB (measured peak 473 MB RSS,
-    # 4.3x); disk 4 GiB (measured 1.0 GB, 4x); jobs 2 (measured 1.09 cores peak). `excl` None: no Cargo-target or Docker key, so it
+    # SPE-216 / ADR 0017 revision 18: a whole-suite pure-Python test or type gate. mem = 1024 + 512 x 2 = 2 GiB (2147 MB / measured peak 473 MB RSS
+    # = 4.5x); disk 4 GiB (4295 MB / measured 1.0 GB = 4.3x); jobs 2 (measured 1.09 cores peak). `excl` None: no Cargo-target or Docker key, so it
     # never excludes a cargo job (it still takes a normal heavy lane, the byte floor and the resource budget). Not in GRANT_ENV
     # (no Cargo/libtest cap to export) and not in THIRD_LANE_CLASSES (a third lane stays build-crate/light only).
     'python-gate': {'mem_base_mib': 1024, 'mem_per_job_mib': 512, 'jobs': 2, 'min_jobs': 1, 'disk_gib': 4, 'excl': None},
