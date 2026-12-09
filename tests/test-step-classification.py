@@ -54,8 +54,8 @@ class Classifier(unittest.TestCase):
     def test_native_python_gate_is_build_crate_not_a_docker_suite(self):
         self.assertEqual(self.kind('uv', 'run', '--locked', '--all-extras', '--no-build', '--no-binary-package', 'circinus-runtime',
                                    'pytest', '--cov=circinus'), ('heavy', 'build-crate'))
-        self.assertEqual(self.kind('python3', '-m', 'mypy', 'src'), ('heavy', 'build-crate'))
-        self.assertEqual(self.kind('timeout', '600', 'pytest', '-q'), ('heavy', 'build-crate'))
+        self.assertEqual(self.kind('python3', '-m', 'mypy', '--config-file', 'x.ini', 'src'), ('heavy', 'build-crate'))   # a flag off the allow-list
+        self.assertEqual(self.kind('timeout', '600', 'pytest', '-q'), ('heavy', 'python-gate'))                         # SPE-216
 
     def test_containers_are_docker_exclusive_and_inspection_is_light(self):
         self.assertEqual(self.kind('docker', 'compose', 'up'), ('heavy', 'container-suite'))
@@ -241,7 +241,8 @@ class UnderContention(unittest.TestCase):
         self.assertEqual(code, hr.TIMEOUT_EXIT, err)           # not admitted within --max-wait-s
         self.assertFalse(self.ran('pytest'))
         enqueue = [a for a in self.runner_calls() if a[:2] == ['queue', 'enqueue']][0]
-        self.assertEqual(enqueue[enqueue.index('--class') + 1], 'build-crate')   # classified, not guessed
+        self.assertEqual(enqueue[enqueue.index('--class') + 1], 'python-gate')   # classified, not guessed (SPE-216)
+        self.assertNotIn('--cargo-target-dir', enqueue)
 
     def test_an_unrecognised_step_is_refused_before_it_queues(self):
         self.mode('held')
