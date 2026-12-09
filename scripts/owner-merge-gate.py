@@ -262,6 +262,10 @@ def log_slug(name):
 
 
 LOCAL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,63}")
+# Scheduling-only: the workload class a check may declare for itself so heavy-run/classify-step can charge the recorder (SPE-216). It is
+# validated here but not stored: classify-step.py reads it from the file, and it is not part of the recipe hash (what runs is unchanged); it may only raise what classify-step already derives. Pinned equal to
+# classify-step.py's LOCAL_CHECK_CLASSES by tests/test-python-gate.py.
+LOCAL_CHECK_CLASSES = ("python-gate", "build-crate", "build-workspace", "container-suite")
 ENV_KEY_RE = re.compile(r"[A-Z_][A-Z0-9_]{0,63}")
 # Known variables that redirect what git, an interpreter, a build tool or the dynamic loader runs, and the names the recorder passes
 # itself; an owner cannot fix these. A denylist of known redirect keys, not a proof that no other variable can matter.
@@ -288,8 +292,9 @@ def load_local_first(obj):
         if not isinstance(entry.get("checks"), list) or not entry["checks"]:
             raise ValueError(f"local-first checks for {repo} must be a non-empty list")
         for c in entry["checks"]:
-            ok = isinstance(c, dict) and set(c) == {"name", "argv"} and isinstance(c["name"], str) and LOCAL_NAME_RE.fullmatch(c["name"]) \
-                and isinstance(c["argv"], list) and c["argv"] and all(isinstance(a, str) and 0 < len(a) <= 500 for a in c["argv"])
+            ok = isinstance(c, dict) and set(c) in ({"name", "argv"}, {"name", "argv", "class"}) and isinstance(c["name"], str) and LOCAL_NAME_RE.fullmatch(c["name"]) \
+                and isinstance(c["argv"], list) and c["argv"] and all(isinstance(a, str) and 0 < len(a) <= 500 for a in c["argv"]) \
+                and c.get("class", LOCAL_CHECK_CLASSES[0]) in LOCAL_CHECK_CLASSES
             if not ok or log_slug(c["name"]) in names:   # two names with one log file would overwrite each other's evidence
                 raise ValueError(f"local-first check for {repo} is malformed or repeated")
             names.add(log_slug(c["name"]))

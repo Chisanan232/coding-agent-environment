@@ -804,6 +804,41 @@ A new class `maintenance` (declares `--bytes 1`, so every `bytes > 0` check and 
 - The same user can edit their own checkout. The hash pin makes a changed script fail closed in this runner; it does not defend against a user who also edits the runner.
 - The drain holds same-key builds for up to 2 h if the maintenance entry waits behind a long-running holder.
 
+## Revision 18: `python-gate` workload class and pytest/mypy classification (SPE-216)
+
+Status: **shipped in shadow-validation: the class takes effect for whole-suite pytest now, with a falsifiable review after five exclusive runs.**
+
+### Context
+
+`classify-step.py` sent every pytest and mypy, including a one-file run and a pinned `uvx` run, to `build-crate` (6 GiB memory, 4 CPU, 10 GiB disk, Cargo-target key).
+The Engineering Supervisor (ES) measured what these steps use and the local-CI recorder (`owner-merge-local-ci.py record` with the ES trust file) was classless, so it
+was charged the whole host budget: its checks are `/usr/bin/python3 -c` wrappers, which the classifier cannot read.
+
+### Evidence (ES measurement, n = 1 run per row, host load average 14 to 26, one M3 Max; not repeated)
+
+| Step | Wall | Peak memory | Peak CPU | Tmp |
+|---|---|---|---|---|
+| full suite, 9429 tests | 681 s | 473 MB RSS (7 processes) | 1.09 cores (0.44 average) | 1.0 GB |
+| focused pytest (cards) | 20 s | 113 MB | | |
+| mypy | 2.7 s | 228 MB | | |
+| telegram/native batch | | 136 MB | | |
+
+n is one per row and the host was loaded, so the figures are neither a distribution nor a worst case. They are used only with a wide margin and are re-checked (below).
+
+### Decision
+
+1. New class `python-gate`: memory 1 GiB + 0.5 GiB x 2 jobs = 2 GiB (2147 MB / 473 MB = 4.5x the peak RSS), jobs 2 (min 1; 1.8x the 1.09-core peak, 4.5x the average), default disk 4 GiB (4295 MB / 1.0 GB = 4.3x the tmp), exclusion key none. It is a normal heavy class: it takes a lane, the 100 GiB floor plus its 4 GiB, and the resource budget. The existing `light` mechanism (no lane at all) was rejected for a full suite because 681 s and 9429 tests are not "short" and the evidence is a single loaded run; light is reserved for the focused and type-check shapes whose measured cost is 20 s or less. It is not in `THIRD_LANE_CLASSES` (a third lane keeps admitting only `light` and `build-crate`, so this class adds no lane-3 or lane-4 concurrency) and not in `GRANT_ENV` (nothing to cap).
+2. `classify-step.py` (argv shape only, exact allow-lists, no shell parsing): whole-suite pytest (no positional or a directory) is `python-gate`; pytest whose positionals are all explicit `.py` files or node ids, and mypy on plain paths, are light; every other flag or word keeps the previous `build-crate`, including `-p` plugins, `--`, `-c`, `-o`, `--rootdir`, `--pyargs`, `-n`, `--cov`, `..` paths and `uv run`. An env assignment before pytest or mypy also keeps `build-crate` (it can set `PYTEST_ADDOPTS`). Chains inside `bash -c` still take the heaviest segment.
+3. Recorder: a trust-file check may carry `"class"` (`python-gate`, `build-crate`, `build-workspace`, `container-suite`). `classify-step.py` raises, never lowers, a check's own classification to it, and uses it for a check it cannot read; an invalid value refuses the step. `load_local_first` validates the field, stores it beside the checks, and keeps it out of `local_first_recipe_sha256`, so the evidence and every integrity check are unchanged.
+
+### Validation plan and rollback
+
+After at least five exclusive `python-gate` runs, `disk-admission.py measurements` and the SPE-216 `footprint` lines must show, per host, peak memory below 2 GiB, born bytes below 4 GiB and at most 2 cores; anything else is a defect to fix by raising the class, not by tuning a caller. Rollback is reverting the PR: pytest and mypy then return to `build-crate`, and a trust-file `class` entry stops being read (a gate that no longer knows the field refuses the file, so the owner removes the field first).
+
+### What this does not change
+
+No `build-crate`, `build-workspace`, `build-cold-isolated` or `container-suite` value; the 100 GiB heavy floor, the lane caps and ceilings, the margins, backfill, the exclusion-key logic and the hysteresis; the owner-merge evidence format and hash. A pinned `uvx` run carrying any `--with` stays `build-crate` (never light, never `python-gate`): an extra package without a host wheel builds from source, possibly Rust, and light skips admission entirely; only `uvx --from pytest==X pytest <files>` with no `--with` is light. Residual risk, accepted for the lane-taking `python-gate` step only: argv cannot show a pytest suite or `conftest.py` that runs cargo, so such a repo must declare its own class; the trust file is read by `classify-step.py` without the gate's ownership checks, as before.
+
 ## Version history
 
 | Rev | Change |
@@ -829,3 +864,4 @@ A new class `maintenance` (declares `--bytes 1`, so every `bytes > 0` check and 
 | 15 | Cumulative free-space-loss cap for floor-only backfill (owner decision 2026-11-24, SPE-188): behind a head that waits for free space alone, backfilled jobs may take at most `BACKFILL_LOSS_CAP` (20 GiB) of usable space, counted from a persisted per-head baseline (`queue/backfill-baseline.json`: head id, free - reserved at the first floor-blocked pass, first-seen time); loss is measured against current free space with a candidate's declared bytes counted as kept, so cleaning jobs are unaffected and reclaimed space restores headroom; the floor, the 4 GiB hysteresis, `BACKFILL_MAX` and the exclusion-key path are unchanged; claim time applies the same cap; new decision reason `cumulative-loss-cap`; only tightens; rollback is reverting the pull request. Measured before the decision: with a 40 GiB head 5 GiB short, retained-output streams widened its shortfall to 25-36 GiB while the floor was never breached (SPE-188) |
 | 16 | Adaptive heavy-work admission in shadow (`ADMISSION_ENFORCE = "old"`): modes normal/constrained/high-pressure/critical, level-4 run qualifier, load early guard, swap I/O informational only, `concurrency_hint`, one-mode-at-a-time hysteresis, `shadow.jsonl`; hard protections, lane caps and disk gate unchanged; enforcement is an owner decision; rollback unsets the variable or reverts one commit |
 | 17 | Allowlisted `maintenance` workload class (SPE-217): pre-pass grant without a lane or the byte floor for an exact argv with a pinned script sha256 before `not_after`, only while no reservation, GRANTED or CLAIMED entry (classless counts) shares its fixed exclusion key; same-key ordinary entries held back with `maintenance-drain` while it waits (2 h cap) or runs, strict FIFO otherwise; floor, lane caps, backfill and the memory gate unchanged; direct `run`/`reserve` refuse it; one entry, ends 2026-12-12; rollback is reverting the pull request |
+| 18 | `python-gate` class (2 GiB, 2 jobs, 4 GiB, no exclusion key); whole-suite pytest to it, focused pytest and plain mypy light, every other shape unchanged; optional trust-file `class` for the local-CI recorder; no existing class value, floor or lane cap changed (SPE-216) |

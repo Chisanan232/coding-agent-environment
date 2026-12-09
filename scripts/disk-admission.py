@@ -603,6 +603,11 @@ WORKLOAD_CLASSES = {
     'build-cold-isolated': {'mem_base_mib': 4096, 'mem_per_job_mib': 1536, 'jobs': 8, 'min_jobs': 4, 'disk_gib': 60,
                             'excl': 'target'},
     'container-suite': {'mem_base_mib': 4096, 'mem_per_job_mib': 0, 'jobs': 4, 'min_jobs': 2, 'disk_gib': 20, 'excl': 'docker'},
+    # SPE-216 / ADR 0017 revision 18: a whole-suite pure-Python test or type gate. mem = 1024 + 512 x 2 = 2 GiB (2147 MB / measured peak 473 MB RSS
+    # = 4.5x); disk 4 GiB (4295 MB / measured 1.0 GB = 4.3x); jobs 2 (measured 1.09 cores peak). `excl` None: no Cargo-target or Docker key, so it
+    # never excludes a cargo job (it still takes a normal heavy lane, the byte floor and the resource budget). Not in GRANT_ENV
+    # (no Cargo/libtest cap to export) and not in THIRD_LANE_CLASSES (a third lane stays build-crate/light only).
+    'python-gate': {'mem_base_mib': 1024, 'mem_per_job_mib': 512, 'jobs': 2, 'min_jobs': 1, 'disk_gib': 4, 'excl': None},
     # SPE-217 / ADR 0017 revision 17: an allowlisted job that only FREES space (see MAINTENANCE_ALLOWLIST). It declares --bytes 1 (every
     # `bytes > 0` check, and older checkouts reading the entry, stay valid), takes no heavy lane and is exempt from the byte floor.
     'maintenance': {'mem_base_mib': 512, 'mem_per_job_mib': 0, 'jobs': 1, 'min_jobs': 1, 'disk_gib': 0, 'excl': 'allowlist'},
