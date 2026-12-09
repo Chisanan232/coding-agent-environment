@@ -92,12 +92,52 @@ class Refusals(Base):
         self.assertIn('owned', rec['reason'])
         self.assertTrue(Path(self.path, 'crate-abc/data').exists())
 
-    def test_an_open_path_is_refused(self):
-        self.lsof('echo p1; echo n%s/debug/incremental/crate-abc/data' % self.target)
+    def opened(self, *entries):
+        """A fake lsof that reports `(comm, relative path)` pairs, one process each, in lsof's -Fcn format."""
+        self.lsof('; '.join('echo p%d; echo c%s; echo n%s/%s' % (100 + i, comm, self.target, rel) for i, (comm, rel) in enumerate(entries)))
+
+    def test_open_paths_under_the_incremental_directory_refuse(self):
+        for rel in ('debug/incremental', 'debug/incremental/crate-abc/data'):
+            self.opened(('rustc', rel))
+            code, rec = self.run_it()
+            self.assertEqual((code, rec['result']), (2, 'REFUSED'), rel)
+            self.assertIn('incremental cache', rec['reason'])
+            self.assertEqual(rec['consumer_process_names'], ['rustc'])
+            self.assertTrue(Path(self.path, 'crate-abc/data').exists())
+            for f in Path(self.home, '.cache').rglob('evidence-*.json'):
+                f.unlink()
+
+    def test_an_open_cargo_lock_anywhere_under_the_target_refuses(self):
+        for rel in ('debug/.cargo-lock', '.cargo-lock', 'release/.cargo-lock'):
+            self.opened(('cargo', rel))
+            self.assertEqual(self.run_it()[1]['result'], 'REFUSED', rel)
+            self.assertTrue(Path(self.path, 'crate-abc/data').exists())
+            for f in Path(self.home, '.cache').rglob('evidence-*.json'):
+                f.unlink()
+
+    def test_open_fingerprint_or_build_paths_refuse(self):
+        for rel in ('debug/.fingerprint/x/lib-x', 'debug/build/y/out'):
+            self.opened(('rustc', rel))
+            self.assertEqual(self.run_it()[1]['result'], 'REFUSED', rel)
+            for f in Path(self.home, '.cache').rglob('evidence-*.json'):
+                f.unlink()
+
+    def test_mmapped_deps_and_other_paths_do_not_block_and_are_summarized(self):
+        self.opened(('rust-analyzer-proc-macro-srv', 'debug/deps/libfoo.dylib'), ('rust-analyzer-proc-macro-srv', 'debug/deps/libbar.dylib'),
+                    ('libra-governor', 'debug/libra-governor/state'))
+        code, rec = self.run_it()
+        self.assertEqual((code, rec['result']), (0, 'DONE'))
+        self.assertEqual(os.listdir(self.path), [])
+        expected = {'by_subdir': {'debug/deps': 2, 'debug/libra-governor': 1}, 'process_names': ['libra-governor', 'rust-analyzer-proc-macro-srv']}
+        self.assertEqual(rec['open_elsewhere'], expected)
+        self.assertEqual(self.evidence()['open_elsewhere'], expected)
+        self.assertNotIn(self.home, json.dumps(rec['open_elsewhere']), 'counts and names only, no paths')
+
+    def test_a_consumer_among_non_blocking_paths_still_refuses_and_names_the_others(self):
+        self.opened(('rust-analyzer-proc-macro-srv', 'debug/deps/libfoo.dylib'), ('rustc', 'debug/incremental/crate-abc/data'))
         code, rec = self.run_it()
         self.assertEqual((code, rec['result']), (2, 'REFUSED'))
-        self.assertIn('open path', rec['reason'])
-        self.assertTrue(Path(self.path, 'crate-abc/data').exists())
+        self.assertEqual(rec['open_elsewhere']['by_subdir'], {'debug/deps': 1})
 
     def test_every_lsof_failure_is_refused(self):
         for body in ('exit 2', 'echo boom >&2; exit 1', 'echo noise; exit 1', 'kill -9 $$'):
