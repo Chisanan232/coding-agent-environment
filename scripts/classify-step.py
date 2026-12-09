@@ -479,7 +479,7 @@ def _uvx(args, trust_file, depth):
     tool, so `uvx cat` never means /bin/cat and an unpinned package never runs. `--python` is a version or an absolute path in a system
     tool directory. A pinned pytest/mypy/pyright takes no Cargo-target exclusion (the pinned environment holds no Rust build); any other
     tool is classified as itself and keeps it."""
-    i, source = 0, None
+    i, source, extra = 0, None, False
     while i < len(args) and args[i].startswith("-"):
         flag = args[i]
         value = args[i + 1] if i + 1 < len(args) else ""
@@ -489,7 +489,7 @@ def _uvx(args, trust_file, depth):
         elif flag == "--from" and PINNED.fullmatch(value):
             source, i = value.split("==")[0], i + 2
         elif flag == "--with" and PINNED.fullmatch(value):
-            i += 2
+            extra, i = True, i + 2
         else:
             return _unknown(f"uvx flag {flag} is not a pinned form")
     if i >= len(args) or source is None:
@@ -497,6 +497,10 @@ def _uvx(args, trust_file, depth):
     if args[i] != source:
         return _unknown("uvx tool differs from its --from package")
     inner = classify(args[i:], trust_file, depth + 1)
+    if extra and inner["class"] in (LIGHT, PYTHON_GATE):
+        # An extra pinned package with no host wheel builds from source (possibly Rust) before the tool runs, which light would skip
+        # admission for and python-gate would undercharge: stay on the conservative class.
+        return _result(BUILD_CRATE, f"uvx with --with: the extra package may build from source; {inner['reason']}")
     if inner["weight"] == "heavy" and inner["class"] == BUILD_CRATE and args[i] in PURE_PYTHON_TOOLS:
         inner = dict(inner, cargo=False, reason=inner["reason"] + "; pinned uvx environment")
     return inner
