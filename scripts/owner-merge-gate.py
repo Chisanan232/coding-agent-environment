@@ -262,6 +262,10 @@ def log_slug(name):
 
 
 LOCAL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,63}")
+# Scheduling-only: the workload class a check may declare for itself so heavy-run/classify-step can charge the recorder (SPE-216). It is
+# not part of the recipe hash (what runs is unchanged) and may only raise what classify-step already derives. Pinned equal to
+# classify-step.py's LOCAL_CHECK_CLASSES by tests/test-python-gate.py.
+LOCAL_CHECK_CLASSES = ("python-gate", "build-crate", "build-workspace", "container-suite")
 ENV_KEY_RE = re.compile(r"[A-Z_][A-Z0-9_]{0,63}")
 # Known variables that redirect what git, an interpreter, a build tool or the dynamic loader runs, and the names the recorder passes
 # itself; an owner cannot fix these. A denylist of known redirect keys, not a proof that no other variable can matter.
@@ -284,16 +288,19 @@ def load_local_first(obj):
                 or set(entry) - {"checks", "max_age_hours", "pinned_paths", "not_covered", "env", "controlled_script_paths",
                                  "controlled_package_scripts", "standing_admin_targets", "public_ok"}:
             raise ValueError(f"local-first config repo {repo!r} is malformed")
-        checks, names = [], set()
+        checks, names, check_classes = [], set(), {}
         if not isinstance(entry.get("checks"), list) or not entry["checks"]:
             raise ValueError(f"local-first checks for {repo} must be a non-empty list")
         for c in entry["checks"]:
-            ok = isinstance(c, dict) and set(c) == {"name", "argv"} and isinstance(c["name"], str) and LOCAL_NAME_RE.fullmatch(c["name"]) \
-                and isinstance(c["argv"], list) and c["argv"] and all(isinstance(a, str) and 0 < len(a) <= 500 for a in c["argv"])
+            ok = isinstance(c, dict) and set(c) in ({"name", "argv"}, {"name", "argv", "class"}) and isinstance(c["name"], str) and LOCAL_NAME_RE.fullmatch(c["name"]) \
+                and isinstance(c["argv"], list) and c["argv"] and all(isinstance(a, str) and 0 < len(a) <= 500 for a in c["argv"]) \
+                and c.get("class", LOCAL_CHECK_CLASSES[0]) in LOCAL_CHECK_CLASSES
             if not ok or log_slug(c["name"]) in names:   # two names with one log file would overwrite each other's evidence
                 raise ValueError(f"local-first check for {repo} is malformed or repeated")
             names.add(log_slug(c["name"]))
             checks.append((c["name"], tuple(c["argv"])))
+            if "class" in c:
+                check_classes[c["name"]] = c["class"]
         hours = entry.get("max_age_hours", 24)
         if type(hours) is not int or not 1 <= hours <= 168:
             raise ValueError(f"local-first max_age_hours for {repo} must be an integer from 1 to 168")
@@ -315,6 +322,8 @@ def load_local_first(obj):
             raise ValueError(f"local-first config lists {repo} more than once (repository names are case-insensitive)")
         out[repo.lower()] = {"checks": checks, "max_age_hours": hours, "pinned_paths": tuple(lists["pinned_paths"]),
                              "not_covered": list(lists["not_covered"]), "env": dict(env)}
+        if check_classes:
+            out[repo.lower()]["check_classes"] = check_classes
         if "controlled_script_paths" in entry:
             out[repo.lower()]["controlled_script_paths"] = tuple(controlled)
         package_scripts = entry.get("controlled_package_scripts", {})
