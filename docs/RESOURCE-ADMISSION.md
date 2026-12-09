@@ -632,7 +632,7 @@ its wrapper points at: check `grep '^HEAVY_LANES' <checkout>/scripts/disk-admiss
 
 When free space is a little under the floor of the entries at the head of the queue, nothing is granted and a job that would free space waits behind them. The
 `maintenance` class lets one allowlisted job through: it takes no lane and no byte floor, but only runs while no reservation, granted or claimed entry (or classless
-reservation) can use its exclusion key. Ordinary entries on that key are held back (`maintenance-drain`, at most 2 h) while it waits or runs; all other entries keep strict FIFO.
+reservation) can use its exclusion key. Ordinary entries on that key are held back (`maintenance-drain`, at most 2 h) while it waits or runs; entries on other keys keep strict FIFO.
 
 Only entries of `MAINTENANCE_ALLOWLIST` in `scripts/disk-admission.py` qualify: the exact argv, the script's pinned sha256, a `not_after` deadline. A direct `run` or `reserve`
 refuses the class, as does `--class auto`. The reclaim of `~/.cargo/shared-target/debug/incremental` (expires 2026-12-12) is submitted with:

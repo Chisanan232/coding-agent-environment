@@ -788,7 +788,8 @@ A new class `maintenance` (declares `--bytes 1`, so every `bytes > 0` check and 
   shares its key, a reservation or entry with no declared class counts as a clash (its use of the target is unknown), and no other maintenance entry is GRANTED or CLAIMED.
   The claim repeats the check and refuses `maintenance-busy`; an ordinary claim on the same key is refused `maintenance-hold` while a maintenance entry is GRANTED or CLAIMED.
 - **Bounded drain exception to FIFO.** While a maintenance entry waits (its wait is capped at 2 h, `MAINTENANCE_WAIT_S`) or runs, ordinary entries that share its key are held
-  back with reason `maintenance-drain` and nothing backfills past them. Every other ordinary entry keeps strict FIFO. The floor, lane caps, `BACKFILL_MAX`, the grant
+  back with reason `maintenance-drain`: each is skipped (never a pivot) and no later entry on that key overtakes it, while entries on other keys keep being granted in
+  strict FIFO order, a free lane permitting. The floor, lane caps, `BACKFILL_MAX`, the grant
   hysteresis and loss cap, the memory gate and the step classifier are unchanged; `classify-step` can never yield the class, and a direct `run` or `reserve` refuses it.
 - **Governance.** Each new allowlist entry is a separate reviewed pull request with owner authorization. Rollback is reverting the pull request; the entry also lapses by itself at `not_after`.
 
