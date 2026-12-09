@@ -306,6 +306,61 @@ class Progress(MonitorBase):
         self.assertNotEqual(out['primary'], 'stalled-running')
 
 
+    def claim_tree(self, ticket):
+        self.mem['latched'] = False
+        self.enqueue(ticket)
+        self.enqueue(ticket + '-b')
+        entries = da._queue_entries(self.state_path)[0]
+        entries[0].update(state='CLAIMED', holder={'pid': 4242, 'start_token': 't'})
+        da._write_queue_entry(self.state_path, entries[0])
+
+    def set_tree(self, child=None, start='a'):
+        self.table = {4242: (1, 10.0, 's0')}
+        if child:
+            self.table[child] = (4242, 0.0, start)
+
+    def test_churning_members_with_flat_cpu_are_not_stalled(self):
+        """q001729: cargo-nextest spawns thousands of short test processes; the tree CPU looked flat while its members kept changing."""
+        self.claim_tree('HORO-3007')
+        self.set_tree()
+        self.tick()
+        for i in range(40):
+            self.set_tree(child=5000 + i)
+            out = self.tick()
+        self.assertNotEqual(out['primary'], 'stalled-running')
+
+    def test_a_recycled_pid_with_a_new_start_time_is_a_new_member(self):
+        self.claim_tree('HORO-3008')
+        self.set_tree(child=5000, start='a')
+        self.tick()
+        for i in range(40):
+            self.set_tree(child=5000, start='b%d' % i)
+            out = self.tick()
+        self.assertNotEqual(out['primary'], 'stalled-running')
+
+    def test_a_fixed_member_set_with_flat_cpu_is_stalled_and_says_what_was_checked(self):
+        self.claim_tree('HORO-3009')
+        self.set_tree(child=5000)
+        out = self.run_ticks(20)
+        self.assertEqual(out['primary'], 'stalled-running')
+        text = out['causes']['stalled-running']
+        self.assertIn('CPU flat', text)
+        self.assertIn('member set unchanged', text)
+        self.assertIn('deadline', text)
+
+    def test_churn_then_freeze_stalls_fifteen_minutes_after_the_last_change(self):
+        self.claim_tree('HORO-3010')
+        self.set_tree()
+        self.tick()
+        for i in range(10):
+            self.set_tree(child=5000 + i)
+            self.tick()
+        self.set_tree(child=5009)      # the last change was the previous tick; the set is now frozen
+        outs = [self.tick()['primary'] for _ in range(16)]
+        self.assertNotIn('stalled-running', outs[:13])
+        self.assertEqual(outs[-1], 'stalled-running')
+
+
 class Recovery(MonitorBase):
     def setUp(self):
         super().setUp()
