@@ -73,6 +73,8 @@ FIRST_NOTICES_PER_TICK = 3    # incident notices handed to session-notify for th
 GAP_LEDGER_MAX = 32           # observation gaps remembered for discounting wait and run ages
 OUTBOX_NAME = 'owner-outbox.jsonl'
 CPU_STALL_S = 900             # a claimed, alive workload with no CPU growth this long is reported, never touched
+CHURN_MIN_NEW = 3             # new non-root members between two ticks that count as a busy tree: one respawning heartbeat child is not work
+SEEN_MAX = 256                # member hashes kept per anchor
 CPU_PROGRESS_MIN_S = 5.0      # CPU seconds of change against the anchored reading that count as work; a hung tree still polls (q001708: ~2 ms/s for 9 h) and must not restart the clock
 CONFIRM_SPACING_S = 30        # confirmations are counted at least this far apart
 CLEAR_AFTER_TICKS = 3         # clean ticks in a row before the alert channel is told the blockage ended
@@ -234,8 +236,8 @@ def tree_cpu(table, root):
 
 
 def tree_members(table, root):
-    """(count, digest) of the (pid, start token) members of a process tree. A fixed-size digest keeps the per-claim anchor bounded however many
-    short-lived processes the workload spawns (cargo-nextest runs thousands)."""
+    """(count, sample): the size of a process tree and the SEEN_MAX smallest short hashes of its (pid, start token) members other than the root.
+    The sample keeps the per-claim anchor bounded however many short-lived processes the workload spawns (cargo-nextest runs thousands)."""
     kids = {}
     for pid, row in table.items():
         kids.setdefault(row[0], []).append(pid)
@@ -246,8 +248,8 @@ def tree_members(table, root):
             continue
         members.add(pid)
         stack.extend(kids.get(pid, ()))
-    token = '\n'.join('%d %s' % (pid, table[pid][2] if len(table[pid]) > 2 else '') for pid in sorted(members))
-    return len(members), hashlib.sha256(token.encode()).hexdigest()[:16]
+    hashes = {hashlib.sha256(('%d %s' % (pid, table[pid][2] if len(table[pid]) > 2 else '')).encode()).hexdigest()[:8] for pid in members if pid != root}
+    return len(members), sorted(hashes)[:SEEN_MAX]
 
 
 def ps_table():
@@ -551,9 +553,9 @@ def classify(snap, limits):
         elif claim.get('status') == 'alive' and claim.get('idle_s', 0) >= CPU_STALL_S:
             deadline_s, deadline_src = run_deadline(entry)
             elapsed_s = run_elapsed_s(entry, snap['now'], snap.get('gaps', ()))
-            found['stalled-running'] = ('%s alive but stalled for %d min: tree CPU flat (<%gs change) AND member set unchanged (%s processes, none appeared or exited); '
+            found['stalled-running'] = ('%s alive but stalled for %d min: tree CPU flat (<%gs change) AND no sustained member churn (%s processes, <%d new per tick); '
                                         'running %s of %d min %s deadline (report only)' % (
-                                            entry['id'], claim['idle_s'] // 60, CPU_PROGRESS_MIN_S, claim.get('members', '?'),
+                                            entry['id'], claim['idle_s'] // 60, CPU_PROGRESS_MIN_S, claim.get('members', '?'), CHURN_MIN_NEW,
                                             '%d min' % (elapsed_s // 60) if elapsed_s is not None else 'unknown time', deadline_s // 60, deadline_src))
     oldest, notices, unclaimed, escalated, stall_s = 0, [], [], False, None
     for entry in granted:
@@ -916,7 +918,7 @@ def sanitize_state(state):
     alerts = state.get('alerts')
     alerts = {k: v for k, v in alerts.items() if isinstance(v, dict) and finite(v.get('sent_at')) and finite(v.get('next_try', 0)) and type(v.get('attempts', 0)) is int} if isinstance(alerts, dict) else {}
     cpu = state.get('cpu')
-    cpu = {k: {'cpu': v['cpu'], 'at': v['at'], **({'members': v['members'][:32]} if isinstance(v.get('members'), str) else {}),
+    cpu = {k: {'cpu': v['cpu'], 'at': v['at'], **({'seen': [h for h in v['seen'][:SEEN_MAX] if isinstance(h, str) and len(h) <= 16]} if isinstance(v.get('seen'), list) else {}),
                **({'n': v['n']} if type(v.get('n')) is int else {})}
            for k, v in cpu.items() if isinstance(v, dict) and finite(v.get('cpu')) and finite(v.get('at'))} if isinstance(cpu, dict) else {}
     states = state.get('states')
@@ -1287,15 +1289,20 @@ def _tick_locked(env, directory, act, if_due, advance_only=False):
         holder = entry['holder']
         status = env.da.holder_status(holder['pid'], holder['start_token'], holder.get('workload'), None, None)
         cpu = tree_cpu(table, holder['pid']) if table else 0.0
-        n_members, members = tree_members(table, holder['pid']) if table else (0, '')
         before = cpu_prev.get(entry['id'])
-        cpu_moved = before is None or abs(cpu - before['cpu']) >= CPU_PROGRESS_MIN_S      # a reaped child makes the total fall as well as rise; drift under the minimum accumulates against the anchor instead of resetting it
-        churned = before is not None and isinstance(before.get('members'), str) and before['members'] != members and bool(table)    # a tree of many short processes (cargo-nextest, q001729) shows flat CPU yet a changing member set; an anchor from before this signal existed adopts the set silently
-        if cpu_moved or churned:
-            cpu_now[entry['id']] = {'cpu': cpu, 'at': wall, 'members': members, 'n': n_members}
-            progress = progress or (before is not None)
+        if not table:      # a failed or empty process table says nothing: it neither moves nor resets an anchor
+            cpu_now[entry['id']] = before or {'cpu': 0.0, 'at': wall}
         else:
-            cpu_now[entry['id']] = dict(before, members=members, n=n_members) if table else before
+            n_members, seen = tree_members(table, holder['pid'])
+            cpu_moved = before is None or abs(cpu - before['cpu']) >= CPU_PROGRESS_MIN_S      # a reaped child makes the total fall as well as rise; drift under the minimum accumulates against the anchor instead of resetting it
+            # A tree of many short processes (cargo-nextest, q001729) shows flat CPU yet keeps gaining members; one respawning child does not. Churn resets only this
+            # claim's stalled-running anchor, never the global progress clock that frozen-queue reads. An anchor from before this signal existed adopts the set silently.
+            churned = isinstance(before, dict) and isinstance(before.get('seen'), list) and len(set(seen) - set(before['seen'])) >= CHURN_MIN_NEW
+            if cpu_moved or churned:
+                cpu_now[entry['id']] = {'cpu': cpu, 'at': wall, 'seen': seen, 'n': n_members}
+            else:
+                cpu_now[entry['id']] = dict(before, seen=seen, n=n_members)
+            progress = progress or (cpu_moved and before is not None)
         claims[entry['id']] = {'status': status.state, 'idle_s': int(wall - cpu_now[entry['id']]['at']), 'members': cpu_now[entry['id']].get('n'),
                                'unwitnessed': status.state == 'unresolved' and str(status.reason).startswith(env.da.NOT_WITNESSED)}
     states_now = {e['id']: e['state'] for e in entries if e['state'] in LIVE}      # terminal entries never accumulate in the state file
