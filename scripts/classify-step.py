@@ -189,7 +189,7 @@ def _trusted_checks(repo, trust_file):
             if not (isinstance(c, dict) and isinstance(c.get("argv"), list)):
                 continue
             declared = c.get("class")
-            if declared is not None and declared not in LOCAL_CHECK_CLASSES:
+            if "class" in c and declared not in LOCAL_CHECK_CLASSES:
                 return None       # an unknown declared class refuses the whole recorder step rather than being ignored
             out.append((c["argv"], declared))
         return out
