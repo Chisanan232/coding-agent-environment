@@ -41,8 +41,13 @@ Add `scripts/admission-monitor.py`: a stdlib-only, deterministic, single-shot `t
   `memory-hysteresis`, `stale-claim` (holder exited, claim unreleased), `frozen-queue` (waiting work, nothing blocks it, nothing is being granted),
   `unclaimed-handoff` (a grant with no `waiter` unclaimed for 15 minutes, 75% of its 20 minute window; see below),
   `failed-continuation` (a grant with a waiter unclaimed for 45 minutes, 75% of its 60 minute window, or unclaimed grants whose reservation breaks the floor), `outdated-caller`
-  (a grant without the runner stamp of the current protocol), `stalled-running` (a claimed workload whose tree CPU time has not moved by at least 5 CPU-seconds against its anchored reading for
-  15 minutes: reported, never touched; millisecond polling drift does not restart the clock, SPE-176 after the 9 h q001708 hang) and `unobservable` (memory metrics unreadable). A grant that lapsed unclaimed is a note in the
+  (a grant without the runner stamp of the current protocol), `stalled-running` (a claimed workload whose tree CPU time has not moved by at least 5 CPU-seconds against its anchored reading AND whose
+  member set (the `(pid, start time)` pairs of its process tree, kept as a 16-hex digest and a count, never a list) has not changed, for
+  15 minutes: reported, never touched; millisecond polling drift does not restart the clock, SPE-176 after the 9 h q001708 hang, while a tree that
+  keeps spawning and reaping short processes with trivial CPU each, such as cargo-nextest in q001729, counts every membership change as progress
+  and resets the anchor. A fixed member set with creeping CPU is still stalled. The message names both signals checked and the elapsed time against
+  the run deadline. The newest-child age is not a separate signal: a change in the set already covers it. Processes that start and exit between two
+  ticks are invisible, so the signal is bounded by the tick interval) and `unobservable` (memory metrics unreadable). A grant that lapsed unclaimed is a note in the
   status, not a trigger. Only `stale-claim`, `frozen-queue`, `failed-continuation` and the two hysteresis causes can start an advance.
 - **Backfilled grants (ADR 0017 revision 9).** With bounded backfill on, a GRANTED or CLAIMED entry can have a higher seq than the QUEUED
   head it overtook. That is not a stall or an ordering fault: the monitor still takes the oldest waiting entry as the head, a backfilled
