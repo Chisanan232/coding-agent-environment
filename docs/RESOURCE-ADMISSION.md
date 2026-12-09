@@ -240,6 +240,7 @@ to be lowered only by a reviewed constants change backed by `disk-admission.py m
 | `build-workspace` | 2 GiB + 0.75 GiB per job | 8 / 4 | 40 GiB | Cargo target dir |
 | `build-cold-isolated` | 4 GiB + 1.5 GiB per job | 8 / 4 | 60 GiB | Cargo target dir (its own) |
 | `container-suite` | 4 GiB | 4 / 2 | 20 GiB | `docker` |
+| `python-gate` | 1 GiB + 0.5 GiB per job (2 GiB) | 2 / 1 | 4 GiB | none (never a Cargo-target or docker key) |
 | none (legacy) | whole budget | all cores | as given | none |
 
 ### Step classification (which step is heavy)
@@ -255,9 +256,13 @@ A step waits only for a queued step whose result it needs (`heavy-run` returns t
 |---|---|---|
 | `cargo build/test/clippy/check --workspace`, or any cargo step with no package selector | `build-workspace` | |
 | `cargo ... -p crate`, `--lib`, `--bin`, `--test` | `build-crate` | |
-| pytest, mypy, `uv build`, npm/pnpm test or build, `go test`, `make test` | `build-crate` | native gate: no docker; keeps the cargo-target key because argv alone cannot rule out a Rust build (maturin, tauri, napi) |
-| `uvx --from pytest==X pytest ...` (also mypy, pyright) | `build-crate` | the pinned environment holds no Rust build: `--no-cargo-target`, no exclusion key |
-| `owner-merge-local-ci.py record` | heaviest class among the checks pinned for that repo | a Python repo is `build-crate`; it is not a container suite unless a pinned check runs containers |
+| whole-suite pytest: no positional, or a directory (`pytest`, `pytest tests`, `python -m pytest`, pinned `uvx --from pytest==X pytest`) with only the plain flags below | `python-gate` | pure-Python test gate, ADR 0017 revision 18; takes a normal heavy lane, the 100 GiB floor and the resource budget, but no exclusion key (`--no-cargo-target` under `--class auto`) |
+| pytest with every positional an explicit test file or node id (`tests/a.py`, `tests/a.py::T::t[1]`), plain flags only | light | a focused run: measured 20 s and 113 MB; runs at once, outside any lane |
+| mypy on named paths or `-p/-m` dotted names with plain flags (also `ruff`, `gitleaks`, read-only `gh`) | light | measured 2.7 s and 228 MB |
+| any other pytest or mypy shape (a plugin `-p`, `-c`, `-o`, `--rootdir`, `--pyargs`, `-n`, `--cov`, `--`, `--config-file`, `--python-executable`, `..` paths, an unmodelled word), `uv run pytest`, an env assignment before pytest/mypy | `build-crate` | unchanged conservative class; the `--` form, `-p` plugins and env wrappers can name any program |
+| pyright, tox, nox, coverage, `uv build`, npm/pnpm test or build, `go test`, `make test` | `build-crate` | native gate: no docker; keeps the cargo-target key because argv alone cannot rule out a Rust build (maturin, tauri, napi) |
+| pinned `uvx --from mypy/pyright==X ...` | as the tool itself | a pinned pyright stays `build-crate` with `--no-cargo-target`: the pinned environment holds no Rust build |
+| `owner-merge-local-ci.py record` | heaviest class among the checks pinned for that repo, each raised (never lowered) to the check's own trust-file `class` | a Python repo is `build-crate`; it is not a container suite unless a pinned check runs containers. A check the classifier cannot read (a `/usr/bin/python3 -c` wrapper) is unknown unless its trust-file entry declares `"class"`: `python-gate`, `build-crate`, `build-workspace` or `container-suite`; any other value (also `light`) refuses the whole recorder step. The field is scheduling-only metadata owned by the trust file (same file, same integrity checks), outside the recipe hash |
 | docker, podman, compose that run containers | `container-suite` | takes the `docker` key, serialising behind real container suites |
 | git, gh, jq, grep/rg, ruff, formatters, docs and link checks, review, ticket work, narrow reads | light | do not queue |
 
@@ -275,6 +280,7 @@ class left pytest gates charged the whole host):
   directories (or the shared target) do not. A `--target-dir` in the command itself is refused together with it.
 - A script (`bash|sh|zsh FILE`) whose own text builds or tests with `--workspace`/`--all` may not be declared `build-crate`; declare
   `build-workspace` with `--bytes` of at least its default. Only the top-level file is read; a nested script is the owner's declaration.
+- Argv-shape rules for pytest and mypy (SPE-216) are an exact allow-list: `-q -v -x -s -l -r?`, `--tb=`, `--maxfail=N`, `--durations=N`, `--color=`, `--lf/--ff/--nf`, `--co`, `-k EXPR`, `-m EXPR` for pytest; `--strict`, `--ignore-missing-imports`, a few reporting flags and `-p/-m DOTTED` for mypy. No abbreviation, `=` variant or attached value outside it is guessed. Test config the argv does not show (`pytest.ini` `addopts`, `conftest.py`, `PYTEST_ADDOPTS`, `mypy.ini` plugins) is out of scope like any tool config; a repo whose tests build Rust must not rely on `python-gate` and declares `--class build-crate --cargo-target-dir DIR`.
 - A pinned `uvx --from pytest==X pytest` (or mypy, pyright) run takes `--no-cargo-target` under `--class auto`: memory, CPU and disk are
   charged, but no exclusion key is taken and the job is not serialised behind cargo jobs. `uvx` without `--from NAME==VERSION` is
   unknown. Residual risk, accepted: argv cannot show that a pinned `--with` package or a pytest plugin/suite calls cargo; a pure-Python
