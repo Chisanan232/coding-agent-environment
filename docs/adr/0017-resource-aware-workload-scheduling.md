@@ -763,6 +763,42 @@ timeouts only at the default worker count (load 135 on 12 cores, sustained L4), 
 - Open: peak RSS of child processes, Playwright chromium, vitest at 6/8 workers and build + vitest combined were not measured; "no concurrent playwright + build" is a rule, not a measurement.
   Revision numbering assumes 16 is next; renumber on merge if another revision lands first.
 
+## Revision 17: allowlisted `maintenance` workload class (SPE-217)
+
+Status: **founder-approved design (HORO-2679); shipped enabled for exactly one allowlist entry that expires 2026-12-12.**
+
+### Context
+
+Free disk was 109 GiB. A `build-crate` entry needs the 100 GiB floor plus its 10 GiB, so every queued build was about 1 GiB short and, because the queue is
+strict FIFO, the whole queue was frozen. The founder-approved one-shot reclaim of `~/.cargo/shared-target/debug/incremental` (87 GiB) must run while no job can use
+that target, but as an ordinary entry it would sit at the queue tail behind the floor-blocked builds it exists to unblock.
+
+### Decision
+
+A new class `maintenance` (declares `--bytes 1`, so every `bytes > 0` check and older checkouts reading the entry stay valid) is granted ahead of the floor, with these limits:
+
+- **Only frees space.** It is usable only for an entry of `MAINTENANCE_ALLOWLIST`: the exact argv (`/usr/bin/python3 -I <script in this checkout's scripts/maintenance/>`),
+  the script's pinned sha256, a `not_after` deadline and `max_ttl_s` (1 h). Argv, hash and deadline are checked at enqueue, at the claim before the memory gate and again
+  under the lock after it. The exclusion key is fixed by the entry (`cargo-target:` plus the realpath of the account home's `.cargo/shared-target`), never derived from the
+  working directory, the environment or Cargo configuration.
+- **No lane, no floor.** It takes no heavy lane (so it is not counted against the tier cap) and is exempt from the 100 GiB byte floor, the lane refusal and head
+  protection. It still needs the disk latch clear (the light tier rules), a passing memory gate, the owner uid, and the label and fingerprint checks. Its 512 MiB estimate and
+  one byte are still charged to the budget and the reserved bytes of every other decision.
+- **Granted only when nothing can use the key.** The oldest waiting maintenance entry is granted when no live reservation, GRANTED entry or CLAIMED entry (orphans included)
+  shares its key, a reservation or entry with no declared class counts as a clash (its use of the target is unknown), and no other maintenance entry is GRANTED or CLAIMED.
+  The claim repeats the check and refuses `maintenance-busy`; an ordinary claim on the same key is refused `maintenance-hold` while a maintenance entry is GRANTED or CLAIMED.
+- **Bounded drain exception to FIFO.** While a maintenance entry waits (its wait is capped at 2 h, `MAINTENANCE_WAIT_S`) or runs, ordinary entries that share its key are held
+  back with reason `maintenance-drain` and nothing backfills past them. Every other ordinary entry keeps strict FIFO. The floor, lane caps, `BACKFILL_MAX`, the grant
+  hysteresis and loss cap, the memory gate and the step classifier are unchanged; `classify-step` can never yield the class, and a direct `run` or `reserve` refuses it.
+- **Governance.** Each new allowlist entry is a separate reviewed pull request with owner authorization. Rollback is reverting the pull request; the entry also lapses by itself at `not_after`.
+
+### Residual risks
+
+- A Cargo process started outside the queue (a direct `cargo` in a terminal) is invisible to the scheduler. The reclaim script therefore refuses when any open path exists under
+  the target (lsof), a symlink or any path that is not exactly the real directory.
+- The same user can edit their own checkout. The hash pin makes a changed script fail closed in this runner; it does not defend against a user who also edits the runner.
+- The drain holds same-key builds for up to 2 h if the maintenance entry waits behind a long-running holder.
+
 ## Version history
 
 | Rev | Change |
@@ -787,3 +823,4 @@ timeouts only at the default worker count (load 135 on 12 cores, sustained L4), 
 | 14 | Fourth lane enabled as a monitored, reversible pilot on the owner's instruction (2026-11-23): `FOURTH_LANE_ENABLED = True`. The wide tier gains lane 4 only when the lane-4 gates pass: `FOURTH_LANE_MARGIN` (200 GiB) free after all reservations and the request, the 100 GiB heavy floor, exclusion keys, memory and CPU limits, `FOUR_LANE_CEILING` 4; stable stays at 3; `THIRD_LANE_ENABLED` stays the base switch; the head-protection prerequisite of revisions 11 and 12 is closed by revision 13a; rollback is reverting the one-line PR (SPE-176) |
 | 15 | Cumulative free-space-loss cap for floor-only backfill (owner decision 2026-11-24, SPE-188): behind a head that waits for free space alone, backfilled jobs may take at most `BACKFILL_LOSS_CAP` (20 GiB) of usable space, counted from a persisted per-head baseline (`queue/backfill-baseline.json`: head id, free - reserved at the first floor-blocked pass, first-seen time); loss is measured against current free space with a candidate's declared bytes counted as kept, so cleaning jobs are unaffected and reclaimed space restores headroom; the floor, the 4 GiB hysteresis, `BACKFILL_MAX` and the exclusion-key path are unchanged; claim time applies the same cap; new decision reason `cumulative-loss-cap`; only tightens; rollback is reverting the pull request. Measured before the decision: with a 40 GiB head 5 GiB short, retained-output streams widened its shortfall to 25-36 GiB while the floor was never breached (SPE-188) |
 | 16 | Adaptive heavy-work admission in shadow (`ADMISSION_ENFORCE = "old"`): modes normal/constrained/high-pressure/critical, level-4 run qualifier, load early guard, swap I/O informational only, `concurrency_hint`, one-mode-at-a-time hysteresis, `shadow.jsonl`; hard protections, lane caps and disk gate unchanged; enforcement is an owner decision; rollback unsets the variable or reverts one commit |
+| 17 | Allowlisted `maintenance` workload class (SPE-217): pre-pass grant without a lane or the byte floor for an exact argv with a pinned script sha256 before `not_after`, only while no reservation, GRANTED or CLAIMED entry (classless counts) shares its fixed exclusion key; same-key ordinary entries held back with `maintenance-drain` while it waits (2 h cap) or runs, strict FIFO otherwise; floor, lane caps, backfill and the memory gate unchanged; direct `run`/`reserve` refuse it; one entry, ends 2026-12-12; rollback is reverting the pull request |

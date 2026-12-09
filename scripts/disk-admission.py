@@ -603,7 +603,7 @@ WORKLOAD_CLASSES = {
     'build-cold-isolated': {'mem_base_mib': 4096, 'mem_per_job_mib': 1536, 'jobs': 8, 'min_jobs': 4, 'disk_gib': 60,
                             'excl': 'target'},
     'container-suite': {'mem_base_mib': 4096, 'mem_per_job_mib': 0, 'jobs': 4, 'min_jobs': 2, 'disk_gib': 20, 'excl': 'docker'},
-    # SPE-217 / ADR 0017 revision 16: an allowlisted job that only FREES space (see MAINTENANCE_ALLOWLIST). It declares --bytes 1 (every
+    # SPE-217 / ADR 0017 revision 17: an allowlisted job that only FREES space (see MAINTENANCE_ALLOWLIST). It declares --bytes 1 (every
     # `bytes > 0` check, and older checkouts reading the entry, stay valid), takes no heavy lane and is exempt from the byte floor.
     'maintenance': {'mem_base_mib': 512, 'mem_per_job_mib': 0, 'jobs': 1, 'min_jobs': 1, 'disk_gib': 0, 'excl': 'allowlist'},
 }
@@ -741,7 +741,7 @@ def excl_keys_clash(a, b):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Maintenance class (SPE-217, ADR 0017 revision 16). A floor-blocked head freezes the whole FIFO queue, and the only job that can
+# Maintenance class (SPE-217, ADR 0017 revision 17). A floor-blocked head freezes the whole FIFO queue, and the only job that can
 # unfreeze it (reclaiming space) would wait behind it. A `maintenance` job may therefore be granted without a lane or the byte floor,
 # but only when it is exactly one of the entries below: this exact argv, whose script still has the pinned sha256, before its
 # deadline, on the one exclusion key fixed here (never derived from cwd or Cargo configuration). Each new entry is its own reviewed PR

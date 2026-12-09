@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The allowlisted `maintenance` workload class (SPE-217, ADR 0017 revision 16).
+"""The allowlisted `maintenance` workload class (SPE-217, ADR 0017 revision 17).
 
 A job that only frees space is granted without a lane or the byte floor, only for an allowlisted exact argv with a pinned script hash
 before its deadline, and only while nothing else can use its exclusion key."""
