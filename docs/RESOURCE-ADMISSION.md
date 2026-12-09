@@ -628,6 +628,24 @@ every core), and it cannot see queued entries, so it starts ahead of jobs that a
 conservatively; declare `build-workspace` for a Cargo workspace test or clippy run. The runner version a session uses is the checkout
 its wrapper points at: check `grep '^HEAVY_LANES' <checkout>/scripts/disk-admission.py` (the cap is 1 before revision 2).
 
+## Maintenance class: freeing space behind a floor-blocked queue (SPE-217, ADR 0017 revision 17)
+
+When free space is a little under the floor of the entries at the head of the queue, nothing is granted and a job that would free space waits behind them. The
+`maintenance` class lets one allowlisted job through: it takes no lane and no byte floor, but only runs while no reservation, granted or claimed entry (or classless
+reservation) can use its exclusion key. Ordinary entries on that key are held back (`maintenance-drain`, at most 2 h) while it waits or runs; entries on other keys keep strict FIFO.
+
+Only entries of `MAINTENANCE_ALLOWLIST` in `scripts/disk-admission.py` qualify: the exact argv, the script's pinned sha256, a `not_after` deadline. A direct `run` or `reserve`
+refuses the class, as does `--class auto`. The reclaim of `~/.cargo/shared-target/debug/incremental` (expires 2026-12-12) is submitted with:
+
+```bash
+scripts/heavy-run --label ncc-reclaim-maint --class maintenance --bytes 1 --cargo-target-dir ~/.cargo/shared-target --ticket SPE-217 -- /usr/bin/python3 -I <checkout>/scripts/maintenance/reclaim-shared-incremental.py
+```
+
+`<checkout>` is the checkout whose `heavy-run` you run (the allowlist path comes from that checkout's own runner). `heavy-run` defaults `--ttl-s` to 3600 for this class, the
+allowlist limit; pass `--max-wait-s 7200` to wait the whole 2 h cap. The script refuses on any open file under the target, a symlink or a non-exact path and writes an
+evidence JSON (`~/.cache/coding-agent-environment/reclaim/evidence-*.json`) with free space before and after. Adding another allowlist entry is its own reviewed pull request
+with owner authorization; reverting it is the rollback.
+
 ## Local Agent builds through the queue: `la-cargo` (SPE-174)
 
 `scripts/la-cargo` is the tracked source of the wrapper installed at `~/.local/bin/la-cargo` (before SPE-174 it existed only as the
