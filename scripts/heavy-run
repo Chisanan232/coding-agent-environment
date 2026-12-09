@@ -8,7 +8,8 @@ the checkout's own version). A free lane runs it at once; when the runner refuse
 the job is enqueued with the same declared class and argv, advanced and polled until granted, then claimed with `run --queue-id`.
 The lane is released when COMMAND exits. The command is never started outside a lane.
 
---class declares the workload (build-workspace for a Cargo workspace gate). Without it the runner records no class and charges the
+--class declares the workload (build-workspace for a Cargo workspace gate; maintenance only for an allowlisted space-freeing job,
+docs/RESOURCE-ADMISSION.md). Without it the runner records no class and charges the
 reservation as an unknown workload (the host's whole resource budget), which is the conservative accounting and blocks every other
 lane, so a missing class is warned about, not guessed.
 
@@ -46,6 +47,7 @@ NOTICE_EVERY_S = 300
 # BACKFILL_REQUEUE_MAX caps the chain too). One poll iteration stays well under the runner's 600 s backfill claim window: the 15 s sleep,
 # advance and status capped at 120 s each, and a refused claim bounded by the runner's own memory-gate (120 s) and lock (5 s) timeouts.
 REQUEUE_MAX = 3
+MAINTENANCE_TTL_S = 3600   # the runner's allowlist refuses a longer maintenance hold (SPE-217)
 # A poll whose status query failed, was unparseable, or could not read the entry says nothing about the entry. It is retried; only
 # UNKNOWN_MAX such polls in a row (about two minutes) end the wait, and only a readable answer that lacks the entry on ABSENT_CONFIRMS
 # polls in a row counts as gone. A healthy entry is never cancelled for one failed read (HORO-2679, 2026-12-05).
@@ -266,8 +268,8 @@ def _record_footprint(args, env, job, t0, t1, queue_id=None):
     400k entries). The line holds numbers, the label, queue id, class, the exclusion key and a boolean for RUSTC_WRAPPER; never argv,
     environment values or secrets."""
     try:
-        if env.get(NO_FOOTPRINT_ENV) == "1":
-            return
+        if env.get(NO_FOOTPRINT_ENV) == "1" or args.workload_class == "maintenance":
+            return   # a maintenance job frees space; there is no build footprint to attribute
         admission, probe = _footprint_libs()
         fields, error = admission.resolve_workload(args.workload_class, None, None, args.bytes, env=env, cwd=os.getcwd(), argv=job,
                                                    cargo_target=not args.no_cargo_target)
@@ -506,7 +508,8 @@ def parse(argv):
     parser.add_argument("--class", dest="workload_class", help="declared workload class (see disk-admission.py run --help), or 'auto' to let scripts/classify-step.py decide: "
                         "a light step runs at once outside any lane, a heavy one takes the class it names, an unrecognised one is refused (64)")
     parser.add_argument("--bytes", type=int, required=True, help="disk bytes to reserve (at least the class default)")
-    parser.add_argument("--ttl-s", type=int, default=4 * 3600)
+    parser.add_argument("--ttl-s", type=int, default=None, help="reservation time limit; default 4 h, and 1 h for --class maintenance "
+                        "(the allowlist's own limit)")
     parser.add_argument("--max-wait-s", type=int, default=3600)
     parser.add_argument("--cargo-target-dir", default="", help="the Cargo target directory this job really builds into (a script that exports "
                         "CARGO_TARGET_DIR itself hides it from the wrapper). Exported to the command and used for the exclusion key: jobs on the "
@@ -522,6 +525,8 @@ def parse(argv):
         args.command = args.command[1:]
     if not args.command:
         parser.error("empty command: pass it after --")
+    if args.ttl_s is None:
+        args.ttl_s = MAINTENANCE_TTL_S if args.workload_class == "maintenance" else 4 * 3600
     if not 1 <= args.ttl_s <= 14400:
         parser.error("--ttl-s must be 1..14400 (the runner refuses a longer hold without --max-hold)")
     return args

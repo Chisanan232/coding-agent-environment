@@ -603,6 +603,9 @@ WORKLOAD_CLASSES = {
     'build-cold-isolated': {'mem_base_mib': 4096, 'mem_per_job_mib': 1536, 'jobs': 8, 'min_jobs': 4, 'disk_gib': 60,
                             'excl': 'target'},
     'container-suite': {'mem_base_mib': 4096, 'mem_per_job_mib': 0, 'jobs': 4, 'min_jobs': 2, 'disk_gib': 20, 'excl': 'docker'},
+    # SPE-217 / ADR 0017 revision 16: an allowlisted job that only FREES space (see MAINTENANCE_ALLOWLIST). It declares --bytes 1 (every
+    # `bytes > 0` check, and older checkouts reading the entry, stay valid), takes no heavy lane and is exempt from the byte floor.
+    'maintenance': {'mem_base_mib': 512, 'mem_per_job_mib': 0, 'jobs': 1, 'min_jobs': 1, 'disk_gib': 0, 'excl': 'allowlist'},
 }
 CLASS_RE = re.compile(r'[a-z][a-z0-9-]{0,31}')
 MAX_MEM_BYTES = 2 ** 44      # 16 TiB: far above any real host, small enough to reject absurd or hostile values
@@ -737,6 +740,93 @@ def excl_keys_clash(a, b):
     return bool(set(excl_identity(a)) & set(excl_identity(b)))
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Maintenance class (SPE-217, ADR 0017 revision 16). A floor-blocked head freezes the whole FIFO queue, and the only job that can
+# unfreeze it (reclaiming space) would wait behind it. A `maintenance` job may therefore be granted without a lane or the byte floor,
+# but only when it is exactly one of the entries below: this exact argv, whose script still has the pinned sha256, before its
+# deadline, on the one exclusion key fixed here (never derived from cwd or Cargo configuration). Each new entry is its own reviewed PR
+# with owner authorization; reverting that PR is the rollback. The script lives in this checkout, so the pin is exact for the runner
+# that reads it.
+MAINTENANCE_CLASS = 'maintenance'
+MAINTENANCE_WAIT_S = 2 * 3600       # the longest an ordinary same-key entry can be held back by one waiting maintenance entry
+_MAINTENANCE_DIR = Path(__file__).resolve().parent / 'maintenance'
+MAINTENANCE_ALLOWLIST = {
+    'reclaim-shared-incremental': {
+        'argv': ['/usr/bin/python3', '-I', str(_MAINTENANCE_DIR / 'reclaim-shared-incremental.py')],
+        'sha256': 'ea7b683291d2fbee4cd67fdf95c9f473549b6beded217d6451c4343fadffbd8d',
+        'target': '.cargo/shared-target',          # relative to the account home
+        'not_after': '2026-12-12T00:00:00Z',
+        'max_ttl_s': 3600,
+    },
+}
+# scripts/heavy-run starts every job as `/bin/sh -c 'touch "$1" && shift && exec "$@"' heavy-run <proof> JOB...`, which execs JOB
+# itself: that exact shape, with a proof file named `started`, is accepted around an allowlisted argv.
+HEAVY_RUN_PROOF_PREFIX = ('/bin/sh', '-c', 'touch "$1" && shift && exec "$@"', 'heavy-run')
+
+
+def _maintenance_inner_argv(argv):
+    argv = list(argv or [])
+    if (len(argv) > 5 and tuple(argv[:4]) == HEAVY_RUN_PROOF_PREFIX and isinstance(argv[4], str) and os.path.isabs(argv[4])
+            and os.path.basename(argv[4]) == 'started'):
+        return argv[5:]
+    return argv
+
+
+def _file_sha256(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, 'rb') as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError('not a regular file')
+        data = handle.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        raise ValueError('too large')
+    return hashlib.sha256(data).hexdigest()
+
+
+def maintenance_match(argv, now=None):
+    """(id, spec, None) when `argv` is exactly an allowlisted maintenance job whose script hash matches and whose deadline has not
+    passed, else (None, None, reason). Reads the script (a few KiB); executes nothing."""
+    inner = _maintenance_inner_argv(argv)
+    for ident, spec in MAINTENANCE_ALLOWLIST.items():
+        if inner != spec['argv']:
+            continue
+        try:
+            digest = _file_sha256(spec['argv'][-1])
+        except (OSError, ValueError) as exc:
+            return None, None, 'the %s script cannot be read (%s)' % (ident, exc.__class__.__name__)
+        if not hmac.compare_digest(digest, spec['sha256']):
+            return None, None, 'the %s script does not match its pinned sha256' % ident
+        if (now or datetime.now(timezone.utc)) >= _parse_time(spec['not_after']):
+            return None, None, 'the %s allowlist entry ended at %s' % (ident, spec['not_after'])
+        return ident, spec, None
+    return None, None, 'the command is not on the maintenance allowlist'
+
+
+def maintenance_key(spec, home=None):
+    """The exclusion key the allowlist entry fixes: the Cargo target it reclaims inside, under the account home."""
+    return CARGO_KEY + os.path.realpath(os.path.join(str(home if home is not None else account_home()), spec['target']))
+
+
+def _is_maintenance(record):
+    return isinstance(record, dict) and record.get('class') == MAINTENANCE_CLASS
+
+
+def _maintenance_entry_ok(entry, now):
+    """True when a queue entry of class maintenance still names an allowlisted key before that entry's deadline. The argv is not
+    stored (the claim re-verifies it); this keeps a forged entry from ever being granted."""
+    keys = entry.get('excl_keys') or []
+    return entry.get('bytes') == 1 and len(keys) == 1 and any(
+        keys[0] == maintenance_key(spec) and now < _parse_time(spec['not_after']) for spec in MAINTENANCE_ALLOWLIST.values())
+
+
+def _maintenance_clash(key_ids, record):
+    """True when a live reservation or queue entry uses, or may use, the maintenance key. A record that declared no class is a legacy
+    whole-budget job whose use of the target is unknown, so it counts as a clash."""
+    if 'class' not in record:
+        return True
+    return bool({token for key in record.get('excl_keys') or [] for token in excl_identity(key)} & key_ids)
+
+
 def resolve_workload(name, mem_gib, cpus, nbytes, env=None, home=None, cwd=None, session_id=None, ticket=None, now=None, argv=None,
                      cargo_target=True):
     """(fields, error). fields is {} when nothing was declared (the legacy meaning), else the optional record fields.
@@ -751,6 +841,8 @@ def resolve_workload(name, mem_gib, cpus, nbytes, env=None, home=None, cwd=None,
         if not (isinstance(name, str) and name in WORKLOAD_CLASSES):
             return None, 'invalid-request: unknown workload class (known: %s)' % ', '.join(sorted(WORKLOAD_CLASSES))
         spec = WORKLOAD_CLASSES[name]
+        if name == MAINTENANCE_CLASS and nbytes != 1:
+            return None, 'invalid-request: a maintenance job declares --bytes 1'
     if mem_gib is not None and not (type(mem_gib) in (int, float) and 0 < mem_gib <= MAX_MEM_BYTES / GIB and mem_gib == mem_gib):
         return None, 'invalid-request: --mem-gib is out of range'
     if cpus is not None and not (type(cpus) is int and 0 < cpus <= MAX_CPU_SLOTS):
@@ -781,8 +873,14 @@ def resolve_workload(name, mem_gib, cpus, nbytes, env=None, home=None, cwd=None,
         fields['test_threads'] = slots
     if spec:
         env = os.environ if env is None else env
-        if spec['excl'] == 'target' and not cargo_target:
-            key = None      # a job declared not to use a Cargo target (a pure-Python gate) takes no target exclusion
+        if spec['excl'] == 'allowlist':
+            # The key comes from the allowlist entry, never from cwd, the environment or Cargo configuration.
+            _, matched, why = maintenance_match(argv, now)
+            if why:
+                return None, 'invalid-request: maintenance: ' + why
+            key = maintenance_key(matched, home)
+        elif spec['excl'] == 'target' and not cargo_target:
+            key = None    # a job declared not to use a Cargo target (a pure-Python gate) takes no target exclusion
         elif spec['excl'] == 'target':
             key = CARGO_KEY + _cargo_target_dir(env, home if home is not None else account_home(), cwd or os.getcwd(), argv)
         else:
@@ -1039,6 +1137,9 @@ def reserve(label, nbytes, pid, state_path, free_fn=measure_free_bytes, now=None
     grant_environ (the environment the job will run with, when this process is about to exec it) lets the reservation record the
     Cargo job limit the job will actually get."""
     now = now or datetime.now(timezone.utc)
+    if _is_maintenance(declared):
+        # A maintenance job has no lane and no floor, which is safe only through the queue's exclusivity checks (_queue_claim).
+        return _refusal('maintenance-queue-only: the maintenance class runs only through a queue grant, never a direct reservation')
     result = _reserve(label, nbytes, pid, state_path, free_fn, now, token_fn, ttl, owner_fn, allow_long, table_fn, declared,
                       _host_or_error(host_fn), grant_environ)
     if result.get('admit') and str(result.get('reason', '')).startswith('reserved '):
@@ -1840,6 +1941,13 @@ def queue_enqueue(state_path, label, tickets, repo, worktree, harness, session_i
         bad = 'requeue-of (a queue id, with --again)'
     if bad:
         return {'ok': False, 'reason': 'invalid-request: %s is missing or out of range' % bad}
+    if _is_maintenance(declared):
+        _, matched, why = maintenance_match(argv, now)
+        if why:
+            return {'ok': False, 'reason': 'invalid-request: maintenance: ' + why}
+        if nbytes != 1 or declared.get('excl_keys') != [maintenance_key(matched)]:
+            return {'ok': False, 'reason': 'invalid-request: maintenance: --bytes 1 and the allowlisted exclusion key are required'}
+        wait_s = min(wait_s, MAINTENANCE_WAIT_S)   # a waiting maintenance entry holds same-key entries back, so its wait is bounded
     waiter = None
     if waiter_pid is not None:
         waiter, why = _waiter_identity(waiter_pid, token_fn or waiter_token, owner_fn, ancestor_fn)
@@ -2097,30 +2205,26 @@ def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, h
                     _drop_marker(state_path, entry['id'])
                     _queue_receipt(state_path, 'cancelled', entry, now, was=was, evidence='waiter-exited')
                     out['cancelled'].append(entry['id'])
-            waiting = [e for e in entries if e['state'] in ('QUEUED', 'ELIGIBLE')]
+            # SPE-217: maintenance entries never enter the ordinary FIFO: they are granted by the pre-pass below, take no lane, and only
+            # their same-key ordinary entries are held back while they wait or run.
+            maintenance = [e for e in entries if _is_maintenance(e)]
+            waiting = [e for e in entries if e['state'] in ('QUEUED', 'ELIGIBLE') and not _is_maintenance(e)]
             granted = [e for e in entries if e['state'] == 'GRANTED']
-            if not waiting:
+            maintenance_waiting = [e for e in maintenance if e['state'] in ('QUEUED', 'ELIGIBLE')]
+            if not waiting and not maintenance_waiting:
                 _drop_loss_baseline(state_path)   # no waiting head: the baseline of the last one is finished
                 return out
-            lanes = heavy_lane_cap(result['tier'], result['latch'])
-            first = waiting[0]
-            if lanes == 0:
-                if first['state'] != 'ELIGIBLE':
-                    first['state'] = 'ELIGIBLE'
-                    _write_queue_entry(state_path, first)
-                    _queue_receipt(state_path, 'eligible', first, now, tier=result['tier'])
-                out['eligible'].append(first['id'])
-                out['reason'] = 'no heavy lane at tier %s' % result['tier']
-                return out
             orphans = _claimed_orphans(entries, live, token_fn, table_fn, state_path)
-            in_use = len(live) + len(granted) + len(orphans)
+            # Maintenance holders are charged to the memory budget and the reserved bytes, but occupy no heavy lane.
+            in_use = sum(1 for record in live + granted + orphans if not _is_maintenance(record))
             reserved = sum(r['bytes'] for r in live) + sum(e['bytes'] for e in orphans) + sum(e['bytes'] for e in granted)
             backfill = None   # set at the pivot when bounded backfill applies (ADR 0017 revision 9)
+            maintenance_granted = set()
 
-            def grant(nxt, backfilled=False):
+            def grant(nxt, backfilled=False, maintenance_job=False):
                 nonlocal in_use, reserved
                 window = min(grant_s, QUEUE_MAX_GRANT_S if 'waiter' in nxt else HANDOFF_GRANT_S)   # once per entry: grant, marker, receipt
-                if backfilled:
+                if backfilled or maintenance_job:
                     window = min(window, BACKFILL_GRANT_S)
                 nxt['state'] = 'GRANTED'
                 # The grant object is exactly {at, expires}: a hand-off consumer validates it as a closed key set (the HORO-2139 executor
@@ -2133,17 +2237,62 @@ def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, h
                 write_json_atomic(marker, {'id': nxt['id'], 'label': nxt['label'], 'tickets': nxt['tickets'],
                                            'expires': nxt['grant']['expires']})
                 _queue_receipt(state_path, 'granted', nxt, now, expires=nxt['grant']['expires'], tier=result['tier'],
-                               runner=stamp['runner'], memory_gate=stamp['memory_gate'])
+                               runner=stamp['runner'], memory_gate=stamp['memory_gate'], **({'maintenance': True} if maintenance_job else {}))
                 out['granted'].append(nxt['id'])
                 granted.append(nxt)
-                in_use += 1
+                if not maintenance_job:
+                    in_use += 1
                 reserved += nxt['bytes']
+
+            # SPE-217: grant the oldest waiting maintenance entry when it cannot touch anything that is running or about to run. Only
+            # its own exclusion key matters (no lane, no byte floor), plus the disk latch and the memory gate every grant needs.
+            oldest = min((e for e in maintenance_waiting), key=_queue_order, default=None)
+            if (oldest is not None and not result['latch'] and _maintenance_entry_ok(oldest, now)
+                    and not any(e['state'] in ('GRANTED', 'CLAIMED') for e in maintenance)):
+                key_ids = _excl_id_set(oldest)
+                clash = (any(_maintenance_clash(key_ids, record) for record in live)
+                         or any(_maintenance_clash(key_ids, e) for e in entries if e['state'] in ('GRANTED', 'CLAIMED')))
+                if not clash:
+                    if memory == 'probe':
+                        out['grant_pending'] = True   # the memory gate runs outside the lock, then the final pass re-derives everything
+                        return out
+                    if type(memory) is tuple and not memory[0]:
+                        out['reason'] = 'memory-gate: %s' % memory[1]
+                    else:
+                        grant(oldest, maintenance_job=True)
+                        maintenance_granted.add(oldest['id'])
+            # Ordinary entries that share a key with a waiting or running maintenance entry are held back (bounded: a waiting
+            # maintenance entry lapses after MAINTENANCE_WAIT_S). Everything else keeps strict FIFO.
+            drain_keys = set()
+            for e in maintenance:
+                if e['state'] in ('GRANTED', 'CLAIMED') or (e['state'] in ('QUEUED', 'ELIGIBLE') and _maintenance_entry_ok(e, now)):
+                    drain_keys |= _excl_id_set(e)
+            if not waiting:
+                _drop_loss_baseline(state_path)
+                return out
+            lanes = heavy_lane_cap(result['tier'], result['latch'])
+            first = waiting[0]
+            if lanes == 0:
+                if first['state'] != 'ELIGIBLE':
+                    first['state'] = 'ELIGIBLE'
+                    _write_queue_entry(state_path, first)
+                    _queue_receipt(state_path, 'eligible', first, now, tier=result['tier'])
+                out['eligible'].append(first['id'])
+                out['reason'] = 'no heavy lane at tier %s' % result['tier']
+                return out
+            ordinary_granted = lambda: [qid for qid in out['granted'] if qid not in maintenance_granted]
 
             # First in, first out: grant the head, then try the next with the budget recomputed beside the new grant, and stop at the
             # first entry that does not fit (the pivot). A later entry overtakes it only through bounded backfill: the pivot is blocked
             # solely by an exclusion key a claimed running job holds, the candidate shares no key with the pivot or any skipped entry,
             # passes every lane check and leaves room for the pivot once its blocker releases (_backfill_candidate).
             for nxt in waiting:
+                if drain_keys and _excl_id_set(nxt) & drain_keys:
+                    if backfill is None:
+                        out['reason'] = 'maintenance-drain: %s waits for the maintenance job on its exclusion key' % nxt['id']
+                        return out
+                    backfill['keys'] |= _excl_id_set(nxt)   # never overtaken on its key either
+                    continue
                 if backfill is not None:
                     verdict = _backfill_candidate(state_path, nxt, backfill, host, result, live, orphans, granted, entries, now, in_use,
                                                   reserved, lanes, waiter_fn)
@@ -2192,7 +2341,7 @@ def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, h
                     if memory != 'probe':   # the probe pass repeats in the final pass: one receipt per decision, not two
                         _budget_receipt(state_path, nxt, now, budget)
                 if in_use >= lanes or not floor_ok or budget_why:
-                    if out['granted']:
+                    if ordinary_granted():
                         return out   # a pass that granted in order never also backfills: the pivot is always the oldest waiting entry
                     out['reason'] = ('lane occupied' if in_use >= lanes else
                                      'over-capacity: %.1f GiB free, %.1f GiB reserved, %.1f GiB requested for %s, floor 100 GiB' % (
@@ -2209,7 +2358,7 @@ def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, h
                     # Overtakers already in flight, from durable states alone: a GRANTED or CLAIMED entry queued after the oldest waiting
                     # one got its lane by backfill. Read under the lock, so concurrent pollers can never exceed BACKFILL_MAX together.
                     in_flight = sum(1 for e in entries if e['state'] in ('GRANTED', 'CLAIMED') and _queue_order(e) > _queue_order(nxt)
-                                    and not _queued_after_grant(nxt, e))
+                                    and not _queued_after_grant(nxt, e) and not _is_maintenance(e))
                     out.update(head_reason=out['reason'], backfilled=[], backfill_shadow=[])
                     backfill = {'pivot': nxt['id'], 'head': nxt, 'blockers': blockers, 'keys': _excl_id_set(nxt),
                                 'in_flight': in_flight, 'taken': 0, 'floor_only': floor_only, 'loss_baseline': loss_baseline}
@@ -2223,7 +2372,7 @@ def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, h
                 if memory == 'probe':
                     out['grant_pending'] = True   # the head fits: the caller asks the memory gate outside the lock, then calls again
                     return out
-                if type(memory) is tuple and not memory[0] and not out['granted']:
+                if type(memory) is tuple and not memory[0] and not ordinary_granted():
                     out['reason'] = 'memory-gate: %s' % memory[1]
                     return out
                 grant(nxt)
@@ -2254,7 +2403,8 @@ def _memory_precondition():
 
 CLAIM_REFUSED_WINDOW_S = 600
 CLAIM_REFUSED_KINDS = (('memory-gate', 'memory-gate'), ('over-capacity', 'floor'), ('lane-cap', 'lane'), ('budget', 'budget'),
-                       ('backfill-revoked', 'backfill-revoked'), ('backfill-unverifiable', 'backfill-unverifiable'))
+                       ('backfill-revoked', 'backfill-revoked'), ('backfill-unverifiable', 'backfill-unverifiable'),
+                       ('maintenance', 'maintenance'))
 
 
 def _claim_refusal_kind(reason):
@@ -2335,6 +2485,16 @@ def _queue_claim(state_path, qid, label, nbytes, argv, cwd, free_fn, pid, now, t
             and type(nbytes) is int and nbytes > 0 and type(ttl) is int and 0 < ttl <= (MAX_TTL if allow_long else DEFAULT_TTL)
             and isinstance(argv, list) and argv and all(isinstance(a, str) and '\0' not in a for a in argv) and argv[0]):
         return refuse('invalid-request: queue id, label, bytes, ttl or command is out of range')
+    is_maintenance = _is_maintenance(declared)
+    maintenance_spec = None
+    if is_maintenance:
+        # SPE-217: the exact allowlisted argv, its pinned script hash and its deadline are judged again here (and once more under the
+        # lock, after the memory gate), whatever the entry says.
+        _, maintenance_spec, why = maintenance_match(argv, now)
+        if why:
+            return refuse('maintenance-not-allowed: ' + why)
+        if ttl > maintenance_spec['max_ttl_s']:
+            return refuse('maintenance-not-allowed: --ttl-s %d is above the allowlist limit of %d' % (ttl, maintenance_spec['max_ttl_s']))
 
     def check_entry(entry):
         if entry is None:
@@ -2353,6 +2513,8 @@ def _queue_claim(state_path, qid, label, nbytes, argv, cwd, free_fn, pid, now, t
         if _declared(entry) != _declared(declared or {}):
             return '%s was queued with a different workload class or estimate (class %s, mem_bytes %s, cpu_slots %s)' % (
                 qid, entry.get('class'), entry.get('mem_bytes'), entry.get('cpu_slots'))
+        if is_maintenance and entry.get('excl_keys') != [maintenance_key(maintenance_spec)]:
+            return 'maintenance-not-allowed: %s does not name the allowlisted exclusion key' % qid
         if os.path.realpath(cwd) != entry['worktree']:
             return '%s was granted for worktree %s' % (qid, entry['worktree'])
         try:
@@ -2388,7 +2550,12 @@ def _queue_claim(state_path, qid, label, nbytes, argv, cwd, free_fn, pid, now, t
             why = check_entry(entry)
             if why:
                 return refuse(why)
-            result = _evaluate_locked('heavy', state_path, free_fn, now)
+            if is_maintenance:
+                _, maintenance_spec, why = maintenance_match(argv, now)   # after the memory gate: the deadline and hash at the real time
+                if why:
+                    return refuse('maintenance-not-allowed: ' + why)
+            # A maintenance job takes no heavy lane: only the latch (and so the light tier rules) applies to it.
+            result = _evaluate_locked('light' if is_maintenance else 'heavy', state_path, free_fn, now)
             if not result['admit']:
                 return refuse(result['reason'])
             try:
@@ -2409,15 +2576,27 @@ def _queue_claim(state_path, qid, label, nbytes, argv, cwd, free_fn, pid, now, t
             if any(r['label'] == label for r in live):
                 return refuse('label-in-use: %s already holds a reservation' % label)
             orphans = _claimed_orphans(entries, live, token_fn, table_fn, state_path)
+            key_ids = _excl_id_set(entry)
+            if is_maintenance:
+                busy = ([r['label'] for r in live if _maintenance_clash(key_ids, r)]
+                        + [e['label'] for e in entries if e['id'] != qid and e['state'] in ('GRANTED', 'CLAIMED')
+                           and (_is_maintenance(e) or _maintenance_clash(key_ids, e))])
+                if busy:
+                    return refuse('maintenance-busy: %s may still use the exclusion key; the grant is kept, retry' % ', '.join(sorted(set(busy))))
+            else:
+                held_by = next((e for e in entries if _is_maintenance(e) and e['id'] != qid and e['state'] in ('GRANTED', 'CLAIMED')
+                                and _excl_id_set(e) & key_ids), None)
+                if held_by is not None:
+                    return refuse('maintenance-hold: %s runs a maintenance job on this exclusion key; the grant is kept, retry' % held_by['id'])
             lanes = heavy_lane_cap(result['tier'], result['latch'])
             reserved = sum(r['bytes'] for r in live) + sum(e['bytes'] for e in orphans)
-            in_use = len(live) + len(orphans)
-            lane_full = in_use >= lanes
-            floor_ok = result['free_bytes'] - reserved - nbytes >= HEAVY_FLOOR
-            if host is not None:
+            in_use = sum(1 for record in list(live) + list(orphans) if not _is_maintenance(record))   # maintenance occupies no lane
+            lane_full = in_use >= lanes and not is_maintenance
+            floor_ok = is_maintenance or result['free_bytes'] - reserved - nbytes >= HEAVY_FLOOR   # a job that only frees space has no floor
+            if host is not None and not is_maintenance:
                 budget = _shadow_site(host, 'claim', label, lambda: (budget_holders(live, orphans, entries, now, skip_id=qid),
                                                           budget_request(entry, nbytes, label)), result['tier'], result['free_bytes'], reserved, True)
-            budget_why = _lane_refusal(budget, in_use, result['free_bytes'], reserved, nbytes, entry)   # re-checked now: what fitted at grant time may not fit any more
+            budget_why = None if is_maintenance else _lane_refusal(budget, in_use, result['free_bytes'], reserved, nbytes, entry)   # re-checked now: what fitted at grant time may not fit any more
             _mark_enforced(budget, not lane_full and floor_ok and not budget_why)
             if budget is not None:
                 _budget_receipt(state_path, entry, now, budget)
@@ -2431,7 +2610,8 @@ def _queue_claim(state_path, qid, label, nbytes, argv, cwd, free_fn, pid, now, t
                     result['free_bytes'] / GIB, reserved / GIB, nbytes / GIB)), budget)
             if budget_why:
                 return _with_budget(refuse(budget_why), budget)   # the grant is kept: a later claim may fit
-            lost = _backfill_protection_lost(host, entry, entries, live, orphans, now, result, reserved, in_use, lanes, state_path)
+            lost = None if is_maintenance else _backfill_protection_lost(host, entry, entries, live, orphans, now, result, reserved, in_use,
+                                                                         lanes, state_path)
             if lost and lost[0] == 'no-host-sample':
                 # Unknown, not disproved: refuse and keep the grant (its BACKFILL_GRANT_S window bounds the hold).
                 return _with_budget(refuse('backfill-unverifiable: no host sample, so %s cannot show it still protects the oldest waiting '
@@ -3805,7 +3985,7 @@ def _overtaken_head(entries, entry, now):
     pass grants the head first and stops at the first entry that does not fit (the same durable rule the in-flight count uses, so a
     rotated receipt log cannot hide it)."""
     earlier = [e for e in entries if e['state'] in ('QUEUED', 'ELIGIBLE') and _queue_order(e) < _queue_order(entry)
-               and not _entry_lapsed(e, now) and not _queued_after_grant(e, entry)]
+               and not _entry_lapsed(e, now) and not _queued_after_grant(e, entry) and not _is_maintenance(e)]
     return min(earlier, key=_queue_order) if earlier else None
 
 
@@ -3820,7 +4000,7 @@ def _backfill_protection_lost(host, entry, entries, live, orphans, now, result, 
         return ('no-host-sample', head['id'])
     others = [e for e in entries if e['id'] != entry['id']]
     granted = [e for e in others if e['state'] == 'GRANTED' and not _entry_lapsed(e, now)]
-    held = in_use + len(granted)
+    held = in_use + sum(1 for e in granted if not _is_maintenance(e))
     reserved_all = reserved + sum(e['bytes'] for e in granted)
     free = result['free_bytes']
     floor_ok = free - reserved_all - head['bytes'] >= HEAVY_FLOOR
@@ -4399,7 +4579,7 @@ def _queue_cli(args, state_path, free_fn, host_fn=None):
     elif command == 'advance':
         out = queue_advance(state_path, free_fn, grant_s=args.grant_s, host_fn=host_fn, memory_fn=_memory_precondition)
         out['ok'] = out['reason'] in ('ok',) or bool(out['granted'] or out['expired'] or out['eligible']) or out['reason'] in (
-            'lane occupied',) or out['reason'].startswith(('no heavy lane', 'budget:', 'memory-gate:'))
+            'lane occupied',) or out['reason'].startswith(('no heavy lane', 'budget:', 'memory-gate:', 'maintenance-drain:'))
     elif command == 'claim':
         if args.pid <= 0 or not _is_strict_ancestor(args.pid):
             print(json.dumps({'ok': False, 'reason': 'invalid-request: --pid must be a live ancestor of this command '
@@ -4408,7 +4588,7 @@ def _queue_cli(args, state_path, free_fn, host_fn=None):
         if args.job[:1] != ['--']:
             print(json.dumps({'ok': False, 'reason': 'invalid-request: put -- between the options and the command'}))
             return REFUSED_EXIT
-        declared, error = _declared_from_args(args, args.nbytes)
+        declared, error = _declared_from_args(args, args.nbytes, argv=args.job[1:])
         if error:
             print(json.dumps({'ok': False, 'reason': error}))
             return REFUSED_EXIT
