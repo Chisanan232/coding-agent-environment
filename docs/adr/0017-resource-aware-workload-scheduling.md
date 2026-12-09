@@ -799,7 +799,7 @@ A new class `maintenance` (declares `--bytes 1`, so every `bytes > 0` check and 
   the incremental cache's real consumers (lsof): any open path under `debug/incremental` (the deletion target), any `.cargo-lock` under the target (a build is running) and any
   open path under `debug/.fingerprint` or `debug/build` (a build in progress); it also refuses a symlink, a foreign owner, any path that is not exactly the real directory and any
   failure of the lsof check. Other open paths, such as the proc-macro dylibs a language server maps from `debug/deps`, do not read the incremental directory and are unaffected
-  by deleting it, so they do not block; the evidence JSON summarizes them as counts per two-level subdirectory plus process names (never paths or command lines).
+  by deleting it, so they do not block; the script also holds an exclusive non-blocking flock on `debug/.cargo-lock` (opened without creating it) from before the lsof check until the evidence is written, which closes the window in which a build could start between the check and the deletion; the evidence JSON summarizes them as counts per two-level subdirectory plus process names (never paths or command lines).
   The first two live attempts (2026-12-08) were refused because the guard counted every open path under the whole target, 214 of them mmapped dylibs in `debug/deps`.
 - The same user can edit their own checkout. The hash pin makes a changed script fail closed in this runner; it does not defend against a user who also edits the runner.
 - The drain holds same-key builds for up to 2 h if the maintenance entry waits behind a long-running holder.
