@@ -40,6 +40,10 @@ class Base(unittest.TestCase):
     def run_it(self):
         return rc.reclaim(self.env, False)
 
+    def opened(self, *entries):
+        """A fake lsof that reports `(comm, relative path)` pairs, one process each, in lsof's -Fcn format."""
+        self.lsof('; '.join('echo p%d; echo c%s; echo n%s/%s' % (100 + i, comm, self.target, rel) for i, (comm, rel) in enumerate(entries)))
+
     def evidence(self):
         files = sorted(Path(self.home, '.cache/coding-agent-environment/reclaim').glob('evidence-*.json'))
         self.assertEqual(len(files), 1)
@@ -92,12 +96,48 @@ class Refusals(Base):
         self.assertIn('owned', rec['reason'])
         self.assertTrue(Path(self.path, 'crate-abc/data').exists())
 
-    def test_an_open_path_is_refused(self):
-        self.lsof('echo p1; echo n%s/debug/incremental/crate-abc/data' % self.target)
+    def test_open_paths_under_the_incremental_directory_refuse(self):
+        for rel in ('debug/incremental', 'debug/incremental/crate-abc/data'):
+            self.opened(('rustc', rel))
+            code, rec = self.run_it()
+            self.assertEqual((code, rec['result']), (2, 'REFUSED'), rel)
+            self.assertIn('incremental cache', rec['reason'])
+            self.assertEqual(rec['consumer_process_names'], ['rustc'])
+            self.assertTrue(Path(self.path, 'crate-abc/data').exists())
+            for f in Path(self.home, '.cache').rglob('evidence-*.json'):
+                f.unlink()
+
+    def test_an_open_cargo_lock_anywhere_under_the_target_refuses(self):
+        for rel in ('debug/.cargo-lock', '.cargo-lock', 'release/.cargo-lock'):
+            self.opened(('cargo', rel))
+            self.assertEqual(self.run_it()[1]['result'], 'REFUSED', rel)
+            self.assertTrue(Path(self.path, 'crate-abc/data').exists())
+            for f in Path(self.home, '.cache').rglob('evidence-*.json'):
+                f.unlink()
+
+    def test_open_fingerprint_or_build_paths_refuse(self):
+        for rel in ('debug/.fingerprint/x/lib-x', 'debug/build/y/out'):
+            self.opened(('rustc', rel))
+            self.assertEqual(self.run_it()[1]['result'], 'REFUSED', rel)
+            for f in Path(self.home, '.cache').rglob('evidence-*.json'):
+                f.unlink()
+
+    def test_mmapped_deps_and_other_paths_do_not_block_and_are_summarized(self):
+        self.opened(('rust-analyzer-proc-macro-srv', 'debug/deps/libfoo.dylib'), ('rust-analyzer-proc-macro-srv', 'debug/deps/libbar.dylib'),
+                    ('libra-governor', 'debug/libra-governor/state'))
+        code, rec = self.run_it()
+        self.assertEqual((code, rec['result']), (0, 'DONE'))
+        self.assertEqual(os.listdir(self.path), [])
+        expected = {'by_subdir': {'debug/deps': 2, 'debug/libra-governor': 1}, 'process_names': ['libra-governor', 'rust-analyzer-proc-macro-srv']}
+        self.assertEqual(rec['open_elsewhere'], expected)
+        self.assertEqual(self.evidence()['open_elsewhere'], expected)
+        self.assertNotIn(self.home, json.dumps(rec['open_elsewhere']), 'counts and names only, no paths')
+
+    def test_a_consumer_among_non_blocking_paths_still_refuses_and_names_the_others(self):
+        self.opened(('rust-analyzer-proc-macro-srv', 'debug/deps/libfoo.dylib'), ('rustc', 'debug/incremental/crate-abc/data'))
         code, rec = self.run_it()
         self.assertEqual((code, rec['result']), (2, 'REFUSED'))
-        self.assertIn('open path', rec['reason'])
-        self.assertTrue(Path(self.path, 'crate-abc/data').exists())
+        self.assertEqual(rec['open_elsewhere']['by_subdir'], {'debug/deps': 1})
 
     def test_every_lsof_failure_is_refused(self):
         for body in ('exit 2', 'echo boom >&2; exit 1', 'echo noise; exit 1', 'kill -9 $$'):
@@ -115,17 +155,113 @@ class Refusals(Base):
         self.assertEqual((code, rec['result']), (2, 'REFUSED'))
         self.assertIn('missing', rec['reason'])
 
+    def only_lsof(self, error):
+        real = rc.subprocess.run
+
+        def run(cmd, *a, **kw):
+            if cmd[0] == str(self.fake):
+                raise error
+            return real(cmd, *a, **kw)
+        return run
+
     def test_an_lsof_timeout_is_refused(self):
-        with unittest.mock.patch.object(rc.subprocess, 'run', side_effect=rc.subprocess.TimeoutExpired('lsof', 240)):
+        with unittest.mock.patch.object(rc.subprocess, 'run', self.only_lsof(rc.subprocess.TimeoutExpired('lsof', 240))):
             code, rec = self.run_it()
         self.assertEqual((code, rec['result']), (2, 'REFUSED'))
         self.assertIn('timed out', rec['reason'])
 
     def test_an_lsof_exception_is_refused(self):
-        with unittest.mock.patch.object(rc.subprocess, 'run', side_effect=OSError('nope')):
+        with unittest.mock.patch.object(rc.subprocess, 'run', self.only_lsof(OSError('nope'))):
             code, rec = self.run_it()
         self.assertEqual((code, rec['result']), (2, 'REFUSED'))
         self.assertTrue(Path(self.path, 'crate-abc/data').exists())
+
+
+class BuildLock(Base):
+    def make_lock(self):
+        lock = Path(self.target, 'debug/.cargo-lock')
+        lock.write_text('')
+        return lock
+
+    def try_flock(self, lock):
+        """What a cargo started now would do: a non-blocking exclusive flock from another process."""
+        code = ('import fcntl,os,sys\nfd=os.open(sys.argv[1],os.O_RDONLY)\n'
+                'try:\n fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)\nexcept OSError:\n print("blocked")\nelse:\n print("acquired")\n')
+        return subprocess.run(['/usr/bin/python3', '-I', '-c', code, str(lock)], capture_output=True, text=True).stdout.strip()
+
+    def test_a_lock_held_by_another_process_refuses_and_deletes_nothing(self):
+        import fcntl
+        lock = self.make_lock()
+        fd = os.open(str(lock), os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        code, rec = self.run_it()
+        self.assertEqual((code, rec['result']), (2, 'REFUSED'))
+        self.assertIn('cargo build in progress', rec['reason'])
+        self.assertTrue(Path(self.path, 'crate-abc/data').exists())
+        self.assertEqual(self.evidence()['result'], 'REFUSED')
+
+    def test_the_lock_is_held_through_the_deletion_and_released_after(self):
+        lock = self.make_lock()
+        seen = {}
+
+        def fake_rmtree(path):
+            seen['during'] = self.try_flock(lock)
+            shutil_rmtree(path)
+        shutil_rmtree = __import__('shutil').rmtree
+        with unittest.mock.patch.object(rc, '_rmtree', fake_rmtree):
+            code, rec = self.run_it()
+        self.assertEqual((code, rec['result'], rec['build_lock']), (0, 'DONE', 'held'))
+        self.assertEqual(seen['during'], 'blocked')
+        self.assertEqual(self.try_flock(lock), 'acquired', 'released once the evidence is written')
+
+    def test_the_lock_is_held_while_the_evidence_is_written(self):
+        lock = self.make_lock()
+        seen = {}
+        real_open = open
+
+        def spy(path, *a, **kw):
+            if 'evidence-' in str(path):
+                seen['during'] = self.try_flock(lock)
+            return real_open(path, *a, **kw)
+        with unittest.mock.patch('builtins.open', spy):
+            self.assertEqual(self.run_it()[0], 0)
+        self.assertEqual(seen['during'], 'blocked')
+
+    def test_a_missing_lock_file_proceeds_and_is_not_created(self):
+        code, rec = self.run_it()
+        self.assertEqual((code, rec['build_lock']), (0, 'absent'))
+        self.assertFalse(Path(self.target, 'debug/.cargo-lock').exists())
+
+    def test_the_lock_is_released_after_a_refusal(self):
+        lock = self.make_lock()
+        self.opened(('rustc', 'debug/incremental/crate-abc/data'))
+        self.assertEqual(self.run_it()[1]['result'], 'REFUSED')
+        self.assertEqual(self.try_flock(lock), 'acquired')
+
+    def test_our_own_pid_is_filtered_from_the_consumer_check(self):
+        self.make_lock()
+        self.lsof('echo p%d; echo cpython3; echo n%s/debug/.cargo-lock' % (os.getpid(), self.target))
+        code, rec = self.run_it()
+        self.assertEqual((code, rec['result']), (0, 'DONE'))
+        self.lsof('echo p%d; echo ccargo; echo n%s/debug/.cargo-lock' % (os.getpid() + 1, self.target))
+        for f in Path(self.home, '.cache').rglob('evidence-*.json'):
+            f.unlink()
+        os.makedirs(os.path.join(self.path, 'again'))
+        self.assertEqual(self.run_it()[1]['result'], 'REFUSED', 'another pid on the lock still refuses')
+
+    def test_du_runs_before_the_lock_is_taken(self):
+        lock = self.make_lock()
+        seen = {}
+        real = rc.subprocess.run
+
+        def run(cmd, *a, **kw):
+            if cmd[0] == '/usr/bin/du':
+                seen['du'] = self.try_flock(lock)
+            return real(cmd, *a, **kw)
+        with unittest.mock.patch.object(rc.subprocess, 'run', run):
+            self.assertEqual(self.run_it()[0], 0)
+        self.assertEqual(seen['du'], 'acquired')
 
 
 class Interruption(Base):
