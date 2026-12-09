@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One-shot, founder-authorized (HORO-2679, 2026-12-08) reclaim of ~/.cargo/shared-target/debug/incremental.
 Runs as the allowlisted `maintenance` class of scripts/disk-admission.py (SPE-217): it is granted only while no queued job can use the
-target. Refuses on any doubt (symlink, non-exact path, foreign owner, an open file under the target, any failure of the open-file
+target. Refuses on any doubt (symlink, non-exact path, foreign owner, an open file that a build uses, any failure of the open-file
 check) and never touches anything outside the one exact path. Always writes an evidence JSON (REFUSED, FAILED, INTERRUPTED or DONE).
 
 Test hooks (CAE_RECLAIM_TEST_ROOT, CAE_RECLAIM_TEST_LSOF) are honored only when the interpreter is NOT isolated. The allowlisted
@@ -36,19 +36,47 @@ def free_kb():
 
 
 def open_paths(target, lsof):
-    """Paths at or under `target` that some process has open. Raises Refused on any failure of the check: a missing binary, a timeout,
-    an exception, or a non-zero exit (lsof's documented "nothing found" is exit 1 with empty stdout and empty stderr)."""
+    """[(path, process name)] for every path at or under `target` that some process has open. Raises Refused on any failure of the check:
+    a missing binary, a timeout, an exception, or a non-zero exit (lsof's documented "nothing found" is exit 1 with empty stdout and empty
+    stderr). Only the process name (lsof's `c` field) is kept, never a command line."""
     if not os.path.isfile(lsof) or not os.access(lsof, os.X_OK):
         raise Refused('lsof binary missing')
     try:
-        done = subprocess.run([lsof, '-nP', '-Fn'], capture_output=True, text=True, timeout=240, stdin=subprocess.DEVNULL)
+        done = subprocess.run([lsof, '-nP', '-Fcn'], capture_output=True, text=True, timeout=240, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         raise Refused('lsof timed out')
     except Exception as exc:
         raise Refused('lsof failed: %s' % type(exc).__name__)
     if done.returncode != 0 and not (done.returncode == 1 and not done.stdout.strip() and not done.stderr.strip()):
         raise Refused('lsof exit %d' % done.returncode)
-    return sorted({l[1:] for l in done.stdout.splitlines() if l.startswith('n') and (l[1:] == target or l[1:].startswith(target + '/'))})
+    found, comm = set(), '?'
+    for line in done.stdout.splitlines():
+        if line.startswith('p'):
+            comm = '?'
+        elif line.startswith('c'):
+            comm = line[1:][:64]
+        elif line.startswith('n') and (line[1:] == target or line[1:].startswith(target + '/')):
+            found.add((line[1:], comm))
+    return sorted(found)
+
+
+def is_consumer(path, target):
+    """True when an open `path` can be using the incremental cache: the deletion target itself, a Cargo build lock anywhere under the
+    target (a build is running), or the build bookkeeping a running build writes (debug/.fingerprint, debug/build). Other open paths, such
+    as the proc-macro dylibs a language server maps from debug/deps, do not read the incremental directory, and deleting it leaves them
+    untouched, so they do not block."""
+    rel = os.path.relpath(path, target)
+    parts = rel.split(os.sep)
+    return (os.path.basename(path) == '.cargo-lock' or parts[:2] in (['debug', 'incremental'], ['debug', '.fingerprint'], ['debug', 'build']))
+
+
+def summarize(opened, target):
+    """{'by_subdir': {first two path components: count}, 'process_names': sorted names}: counts and names only, no paths or command lines."""
+    counts = {}
+    for path, _ in opened:
+        key = '/'.join(os.path.relpath(path, target).split(os.sep)[:2])
+        counts[key] = counts.get(key, 0) + 1
+    return {'by_subdir': dict(sorted(counts.items())), 'process_names': sorted({comm for _, comm in opened})}
 
 
 def _rmtree(path):
@@ -75,10 +103,13 @@ def reclaim(environ=None, isolated=None):
                     raise Refused('path is not the exact real directory: %s' % check)
                 if info.st_uid != os.getuid():
                     raise Refused('path is not owned by the current user: %s' % check)
-            holders = open_paths(target, lsof)
-            if holders:
-                rec['open_paths_sample'] = holders[:5]
-                raise Refused('%d open path(s) under the target' % len(holders))
+            opened = open_paths(target, lsof)
+            rec['open_elsewhere'] = summarize([o for o in opened if not is_consumer(o[0], target)], target)
+            consumers = [o for o in opened if is_consumer(o[0], target)]
+            if consumers:
+                rec['consumer_sample'] = sorted({os.path.relpath(p, target) for p, _ in consumers})[:5]
+                rec['consumer_process_names'] = sorted({c for _, c in consumers})
+                raise Refused('%d open path(s) use the incremental cache or a running build' % len(consumers))
             rec['free_before_kb'] = free_kb()
             try:
                 rec['du_before_kb'] = int(subprocess.run(['/usr/bin/du', '-sk', path], capture_output=True, text=True, timeout=600).stdout.split()[0])
