@@ -753,7 +753,7 @@ _MAINTENANCE_DIR = Path(__file__).resolve().parent / 'maintenance'
 MAINTENANCE_ALLOWLIST = {
     'reclaim-shared-incremental': {
         'argv': ['/usr/bin/python3', '-I', str(_MAINTENANCE_DIR / 'reclaim-shared-incremental.py')],
-        'sha256': 'ea7b683291d2fbee4cd67fdf95c9f473549b6beded217d6451c4343fadffbd8d',
+        'sha256': '60803b945714b8d5a752d09647cbadb34b361787d6af89754e4332ac15ed900b',
         'target': '.cargo/shared-target',          # relative to the account home
         'not_after': '2026-12-12T00:00:00Z',
         'max_ttl_s': 3600,
@@ -2246,7 +2246,7 @@ def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, h
 
             # SPE-217: grant the oldest waiting maintenance entry when it cannot touch anything that is running or about to run. Only
             # its own exclusion key matters (no lane, no byte floor), plus the disk latch and the memory gate every grant needs.
-            oldest = min((e for e in maintenance_waiting), key=_queue_order, default=None)
+            oldest = min((e for e in maintenance_waiting if _maintenance_entry_ok(e, now)), key=_queue_order, default=None)   # a stale entry never blocks a valid one
             if (oldest is not None and not result['latch'] and _maintenance_entry_ok(oldest, now)
                     and not any(e['state'] in ('GRANTED', 'CLAIMED') for e in maintenance)):
                 key_ids = _excl_id_set(oldest)
@@ -2280,6 +2280,7 @@ def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, h
                 out['eligible'].append(first['id'])
                 out['reason'] = 'no heavy lane at tier %s' % result['tier']
                 return out
+            drained_keys = set()
             ordinary_granted = lambda: [qid for qid in out['granted'] if qid not in maintenance_granted]
 
             # First in, first out: grant the head, then try the next with the budget recomputed beside the new grant, and stop at the
@@ -2287,11 +2288,14 @@ def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, h
             # solely by an exclusion key a claimed running job holds, the candidate shares no key with the pivot or any skipped entry,
             # passes every lane check and leaves room for the pivot once its blocker releases (_backfill_candidate).
             for nxt in waiting:
-                if drain_keys and _excl_id_set(nxt) & drain_keys:
-                    if backfill is None:
+                if (drain_keys | drained_keys) & _excl_id_set(nxt):
+                    # Held back, but only this key: the entry is skipped (it is never a pivot) and later entries on the same key cannot
+                    # overtake it; entries on other keys keep being granted in order.
+                    drained_keys |= _excl_id_set(nxt)
+                    if backfill is not None:
+                        backfill['keys'] |= _excl_id_set(nxt)
+                    if out['reason'] == 'ok':
                         out['reason'] = 'maintenance-drain: %s waits for the maintenance job on its exclusion key' % nxt['id']
-                        return out
-                    backfill['keys'] |= _excl_id_set(nxt)   # never overtaken on its key either
                     continue
                 if backfill is not None:
                     verdict = _backfill_candidate(state_path, nxt, backfill, host, result, live, orphans, granted, entries, now, in_use,
