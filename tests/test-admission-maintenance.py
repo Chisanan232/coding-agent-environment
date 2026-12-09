@@ -274,6 +274,28 @@ class Drain(MaintBase):
         self.assertEqual(set(out['granted']), {ahead, maint})
         self.assertEqual(out['granted'][0], maint, 'the pre-pass runs first; the ordinary entry still gets its lane in order')
 
+    def test_a_drained_entry_does_not_freeze_other_keys_behind_it(self):
+        other = self.home / 'other-target'
+        other.mkdir()
+        running = self.maint()['id']
+        self.advance(free=400 * GIB)
+        self.assertTrue(self.claim_maint(running)['ok'])   # maintenance runs: no lane, same-key entries drain
+        held = self.build(1)
+        free_key = self.build(2, target=other)
+        later_same_key = self.build(3)
+        out = self.advance(free=400 * GIB)
+        self.assertEqual(out['granted'], [free_key])
+        self.assertEqual((self.state(held), self.state(later_same_key)), ('QUEUED', 'QUEUED'))
+
+    def test_later_same_key_entries_cannot_overtake_a_drained_one(self):
+        self.reserve_build('holder')
+        self.maint()
+        first, second = self.build(1), self.build(2)
+        out = self.advance(free=400 * GIB)
+        self.assertEqual(out['granted'], [])
+        self.assertEqual((self.state(first), self.state(second)), ('QUEUED', 'QUEUED'))
+
+
 class Lanes(MaintBase):
     def test_takes_no_heavy_lane_but_is_charged_to_the_memory_budget(self):
         busy = self.home / 'busy-target'
@@ -311,6 +333,17 @@ class Lanes(MaintBase):
         build = self.build(1, target=self.home)
         entry = self.entries()[build]
         self.assertIsNone(da._overtaken_head(list(self.entries().values()), entry, self.now))
+
+
+class StaleEntry(MaintBase):
+    def test_a_stale_older_entry_does_not_block_a_valid_one(self):
+        stale = self.maint(label='maint-stale', ticket='SPE-216')['id']
+        entry = self.entries()[stale]
+        entry['excl_keys'] = [da.CARGO_KEY + '/stale']
+        da._write_queue_entry(self.path, entry)
+        valid = self.maint(label='maint-valid', ticket='SPE-217')['id']
+        self.assertEqual(self.advance()['granted'], [valid])
+        self.assertEqual(self.state(stale), 'QUEUED')
 
 
 class Claim(MaintBase):
