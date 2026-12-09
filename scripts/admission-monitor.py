@@ -196,11 +196,12 @@ def host_uptime():
 
 
 def cpu_seconds(table_text):
-    """{pid: (ppid, cpu seconds)} from `ps -axo pid=,ppid=,time=`; command lines are never read."""
+    """{pid: (ppid, cpu seconds, start token)} from `ps -axo pid=,ppid=,time=,lstart=`; command lines are never read. The start token is the five-word
+    `lstart` text, so a recycled pid is a different member; a three-column line (no start time) yields an empty token."""
     out = {}
     for line in table_text.splitlines():
         fields = line.split()
-        if len(fields) != 3 or not (fields[0].isdigit() and fields[1].isdigit()):
+        if len(fields) not in (3, 8) or not (fields[0].isdigit() and fields[1].isdigit()):
             continue
         clock = fields[2].replace('-', ':').split(':')
         try:
@@ -212,15 +213,15 @@ def cpu_seconds(table_text):
             seconds = seconds * 60 + part
         if len(parts) == 4:   # d-hh:mm:ss
             seconds = ((parts[0] * 24 + parts[1]) * 60 + parts[2]) * 60 + parts[3]
-        out[int(fields[0])] = (int(fields[1]), seconds)
+        out[int(fields[0])] = (int(fields[1]), seconds, ' '.join(fields[3:]))
     return out
 
 
 def tree_cpu(table, root):
     """CPU seconds of a process and all its descendants."""
     kids = {}
-    for pid, (ppid, _) in table.items():
-        kids.setdefault(ppid, []).append(pid)
+    for pid, row in table.items():
+        kids.setdefault(row[0], []).append(pid)
     total, stack, seen = 0.0, [root], set()
     while stack:
         pid = stack.pop()
@@ -232,8 +233,25 @@ def tree_cpu(table, root):
     return total
 
 
+def tree_members(table, root):
+    """(count, digest) of the (pid, start token) members of a process tree. A fixed-size digest keeps the per-claim anchor bounded however many
+    short-lived processes the workload spawns (cargo-nextest runs thousands)."""
+    kids = {}
+    for pid, row in table.items():
+        kids.setdefault(row[0], []).append(pid)
+    members, stack = set(), [root]
+    while stack:
+        pid = stack.pop()
+        if pid in members or pid not in table:
+            continue
+        members.add(pid)
+        stack.extend(kids.get(pid, ()))
+    token = '\n'.join('%d %s' % (pid, table[pid][2] if len(table[pid]) > 2 else '') for pid in sorted(members))
+    return len(members), hashlib.sha256(token.encode()).hexdigest()[:16]
+
+
 def ps_table():
-    done = subprocess.run(['/bin/ps', '-axo', 'pid=,ppid=,time='], capture_output=True, text=True, timeout=20,
+    done = subprocess.run(['/bin/ps', '-axo', 'pid=,ppid=,time=,lstart='], capture_output=True, text=True, timeout=20,
                           stdin=subprocess.DEVNULL)
     return cpu_seconds(done.stdout) if done.returncode == 0 else {}
 
@@ -531,7 +549,12 @@ def classify(snap, limits):
             found['stale-claim'] = '%s holder exited, claim not released' % entry['id']
             exited.append(entry['id'])
         elif claim.get('status') == 'alive' and claim.get('idle_s', 0) >= CPU_STALL_S:
-            found['stalled-running'] = '%s alive but its CPU time has not changed for %d min (report only)' % (entry['id'], claim['idle_s'] // 60)
+            deadline_s, deadline_src = run_deadline(entry)
+            elapsed_s = run_elapsed_s(entry, snap['now'], snap.get('gaps', ()))
+            found['stalled-running'] = ('%s alive but stalled for %d min: tree CPU flat (<%gs change) AND member set unchanged (%s processes, none appeared or exited); '
+                                        'running %s of %d min %s deadline (report only)' % (
+                                            entry['id'], claim['idle_s'] // 60, CPU_PROGRESS_MIN_S, claim.get('members', '?'),
+                                            '%d min' % (elapsed_s // 60) if elapsed_s is not None else 'unknown time', deadline_s // 60, deadline_src))
     oldest, notices, unclaimed, escalated, stall_s = 0, [], [], False, None
     for entry in granted:
         age = int((now - safe_time(entry['grant']['at'])).total_seconds())
@@ -893,7 +916,9 @@ def sanitize_state(state):
     alerts = state.get('alerts')
     alerts = {k: v for k, v in alerts.items() if isinstance(v, dict) and finite(v.get('sent_at')) and finite(v.get('next_try', 0)) and type(v.get('attempts', 0)) is int} if isinstance(alerts, dict) else {}
     cpu = state.get('cpu')
-    cpu = {k: v for k, v in cpu.items() if isinstance(v, dict) and finite(v.get('cpu')) and finite(v.get('at'))} if isinstance(cpu, dict) else {}
+    cpu = {k: {'cpu': v['cpu'], 'at': v['at'], **({'members': v['members'][:32]} if isinstance(v.get('members'), str) else {}),
+               **({'n': v['n']} if type(v.get('n')) is int else {})}
+           for k, v in cpu.items() if isinstance(v, dict) and finite(v.get('cpu')) and finite(v.get('at'))} if isinstance(cpu, dict) else {}
     states = state.get('states')
     states = {k: v for k, v in states.items() if isinstance(v, str)} if isinstance(states, dict) else {}
     window = [[float(w), float(r)] for w, r in (x for x in (state.get('window') or []) if isinstance(x, list) and len(x) == 2
@@ -1239,7 +1264,7 @@ def _tick_locked(env, directory, act, if_due, advance_only=False):
             state['gaps'] = (state['gaps'] + [[last['wall'], wall, min(GAP_MAX_S, max(0.0, wall - last['wall'] - INTERVAL_S))]])[-GAP_LEDGER_MAX:]
         state['progress_at'] = wall
         state['window'] = []
-        state['cpu'] = {k: {'cpu': v['cpu'], 'at': wall} for k, v in state['cpu'].items()}
+        state['cpu'] = {k: dict(v, at=wall) for k, v in state['cpu'].items()}
         state['blocker'] = None
         if rebooted:
             state['cpu'], state['states'] = {}, {}
@@ -1262,13 +1287,16 @@ def _tick_locked(env, directory, act, if_due, advance_only=False):
         holder = entry['holder']
         status = env.da.holder_status(holder['pid'], holder['start_token'], holder.get('workload'), None, None)
         cpu = tree_cpu(table, holder['pid']) if table else 0.0
+        n_members, members = tree_members(table, holder['pid']) if table else (0, '')
         before = cpu_prev.get(entry['id'])
-        if before is None or abs(cpu - before['cpu']) >= CPU_PROGRESS_MIN_S:      # a reaped child makes the total fall as well as rise; drift under the minimum accumulates against the anchor instead of resetting it
-            cpu_now[entry['id']] = {'cpu': cpu, 'at': wall}
+        cpu_moved = before is None or abs(cpu - before['cpu']) >= CPU_PROGRESS_MIN_S      # a reaped child makes the total fall as well as rise; drift under the minimum accumulates against the anchor instead of resetting it
+        churned = before is not None and isinstance(before.get('members'), str) and before['members'] != members and bool(table)    # a tree of many short processes (cargo-nextest, q001729) shows flat CPU yet a changing member set; an anchor from before this signal existed adopts the set silently
+        if cpu_moved or churned:
+            cpu_now[entry['id']] = {'cpu': cpu, 'at': wall, 'members': members, 'n': n_members}
             progress = progress or (before is not None)
         else:
-            cpu_now[entry['id']] = before
-        claims[entry['id']] = {'status': status.state, 'idle_s': int(wall - cpu_now[entry['id']]['at']),
+            cpu_now[entry['id']] = dict(before, members=members, n=n_members) if table else before
+        claims[entry['id']] = {'status': status.state, 'idle_s': int(wall - cpu_now[entry['id']]['at']), 'members': cpu_now[entry['id']].get('n'),
                                'unwitnessed': status.state == 'unresolved' and str(status.reason).startswith(env.da.NOT_WITNESSED)}
     states_now = {e['id']: e['state'] for e in entries if e['state'] in LIVE}      # terminal entries never accumulate in the state file
     if not gap:
@@ -1286,7 +1314,7 @@ def _tick_locked(env, directory, act, if_due, advance_only=False):
     if ratio is not None:
         window = (window + [[wall, ratio]])[-WINDOW_MAX:]
     abandoned = track_dead_claims(state, entries, claims, now, wall)
-    snap = {'now': now, 'wall': wall, 'abandoned': abandoned, 'entries': entries, 'problems': problems, 'free_bytes': env.free(), 'mem': mem,
+    snap = {'now': now, 'wall': wall, 'gaps': state['gaps'], 'abandoned': abandoned, 'entries': entries, 'problems': problems, 'free_bytes': env.free(), 'mem': mem,
             'window': window, 'claims': claims, 'protocol': env.da.RUNNER_PROTOCOL, 'reservations': env.reservations(),
             'stamps': env.stamps([e for e in entries if e['state'] == 'GRANTED'])}
     verdict = classify(snap, env.limits)
