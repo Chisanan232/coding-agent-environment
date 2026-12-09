@@ -24,8 +24,10 @@ import os
 import re
 import sys
 
-LIGHT, BUILD_CRATE, BUILD_WORKSPACE, CONTAINER = "light", "build-crate", "build-workspace", "container-suite"
-ORDER = {LIGHT: 0, BUILD_CRATE: 1, BUILD_WORKSPACE: 2, CONTAINER: 3}
+LIGHT, PYTHON_GATE, BUILD_CRATE, BUILD_WORKSPACE, CONTAINER = "light", "python-gate", "build-crate", "build-workspace", "container-suite"
+ORDER = {LIGHT: 0, PYTHON_GATE: 1, BUILD_CRATE: 2, BUILD_WORKSPACE: 3, CONTAINER: 4}
+# Classes a trust-file check may declare for itself (SPE-216). Must equal LOCAL_CHECK_CLASSES in owner-merge-gate.py (a test pins it).
+LOCAL_CHECK_CLASSES = (PYTHON_GATE, BUILD_CRATE, BUILD_WORKSPACE, CONTAINER)
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 LOCAL_DIR = os.path.expanduser("~/.config/coding-agent-environment/local")
 DEFAULT_TRUST = os.path.join(LOCAL_DIR, "local-first-ci.json")
@@ -84,7 +86,7 @@ def _is_assignment(token):
 
 def _result(klass, reason, cargo=None):
     out = {"weight": "light" if klass == LIGHT else "heavy", "class": klass, "reason": reason}
-    if cargo is False:
+    if cargo is False or klass == PYTHON_GATE:
         out["cargo"] = False      # a pinned pure-Python tool run: heavy-run declares --no-cargo-target (no Cargo-target exclusion)
     return out
 
@@ -182,9 +184,27 @@ def _trusted_checks(repo, trust_file):
     try:
         with open(trust_file) as handle:
             checks = json.load(handle)["repos"][repo]["checks"]
-        return [c["argv"] for c in checks if isinstance(c, dict) and isinstance(c.get("argv"), list)]
+        out = []
+        for c in checks:
+            if not (isinstance(c, dict) and isinstance(c.get("argv"), list)):
+                continue
+            declared = c.get("class")
+            if declared is not None and declared not in LOCAL_CHECK_CLASSES:
+                return None       # an unknown declared class refuses the whole recorder step rather than being ignored
+            out.append((c["argv"], declared))
+        return out
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def _with_declared(own, declared):
+    """A trust-file check's own classification, raised (never lowered) to the class the owner declared for it. An unrecognised check
+    (a `python3 -c` wrapper) takes the declared class; a recognised one keeps the heavier of the two. No declaration changes nothing."""
+    if declared is None:
+        return own
+    if own["weight"] != "unknown" and ORDER[own["class"]] >= ORDER[declared]:
+        return own
+    return _result(declared, f"trust-file declared class {declared}" + ("" if own["weight"] == "unknown" else f" (above its own {own['class']})"))
 
 
 def _git(args):
@@ -233,12 +253,86 @@ def _recorder_repo(args):
     return seen.get("--repo") if {"--repo", "--pr", "--base", "--worktree"} <= set(seen) else None
 
 
+PATH_WORD = re.compile(r"/?[A-Za-z0-9_][A-Za-z0-9_./-]*")
+NODE_SUFFIX = re.compile(r"(::[A-Za-z0-9_\[\].,:=+@%-]+)*")
+PYTEST_BOOL = {"-q", "-qq", "-v", "-vv", "-vvv", "-x", "--exitfirst", "-s", "-l", "--showlocals", "-ra", "-rA", "-rf", "-rE", "-rs", "-rx", "-rX",
+               "-rp", "-rP", "--no-header", "--no-summary", "--disable-warnings", "--strict-markers", "--strict-config", "--lf", "--last-failed",
+               "--ff", "--failed-first", "--nf", "--new-first", "--co", "--collect-only"}
+PYTEST_EQ = re.compile(r"--(tb=(auto|long|short|line|native|no)|maxfail=[0-9]{1,4}|durations=[0-9]{1,4}|color=(yes|no|auto))")
+PYTEST_VALUE = {"-k", "-m"}                         # one expression value each; pytest evaluates it with its own parser, no import
+MYPY_BOOL = {"--strict", "--ignore-missing-imports", "--no-error-summary", "--pretty", "--show-error-codes", "--show-column-numbers",
+             "--check-untyped-defs", "--disallow-untyped-defs", "--warn-unused-ignores", "--explicit-package-bases", "--namespace-packages"}
+MYPY_VALUE = {"-p": "package", "--package": "package", "-m": "module", "--module": "module"}
+DOTTED = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*")
+MYPY_EQ = re.compile(r"--python-version=3\.[0-9]{1,2}")
+
+
+def _path_ok(word):
+    return bool(PATH_WORD.fullmatch(word)) and ".." not in word.split("/")
+
+
+def _scan(args, kind):
+    """(positionals, ok) for a pytest/mypy argv, from an exact allow-list of flags (no abbreviation, `=` form or attached value is
+    guessed). `--`, `-p`/`-c`/`-o`/`--rootdir`/`--pyargs`, a plugin, a config file, an interpreter path, `-n` or `--cov` are not on the list,
+    so they are not ok and the caller keeps the existing conservative class."""
+    positionals, i = [], 0
+    while i < len(args):
+        tok = args[i]
+        if not tok.startswith("-"):
+            positionals.append(tok)
+        elif kind == "pytest" and (tok in PYTEST_BOOL or PYTEST_EQ.fullmatch(tok) or re.fullmatch(r"-[qvxsl]+", tok)):
+            pass
+        elif kind == "pytest" and tok in PYTEST_VALUE and i + 1 < len(args) and not args[i + 1].startswith("-") and len(args[i + 1]) <= 500:
+            i += 1
+        elif kind == "mypy" and (tok in MYPY_BOOL or MYPY_EQ.fullmatch(tok)):
+            pass
+        elif kind == "mypy" and tok in MYPY_VALUE and i + 1 < len(args) and DOTTED.fullmatch(args[i + 1]):
+            positionals.append(args[i + 1])        # a module/package name stands for its files, like a path
+            positionals[-1] = "m:" + positionals[-1]
+            i += 1
+        else:
+            return positionals, False
+        i += 1
+    return positionals, True
+
+
+def _pytest(args):
+    """Whole-suite pytest (no positional, or a directory) -> python-gate; every positional an explicit test file or node id -> light;
+    any flag or word outside the exact shapes above -> the existing conservative build-crate. Argv shape only: a repo's pytest.ini,
+    conftest or PYTEST_ADDOPTS can still name a plugin, which is out of scope like any tool config (the module docstring)."""
+    positionals, ok = _scan(args, "pytest")
+    if not ok:
+        return _result(BUILD_CRATE, "pytest with a flag or word outside the known-safe shapes: charged conservatively")
+    kinds = []
+    for word in positionals:
+        path = word.split("::", 1)[0]
+        if not _path_ok(path) or not NODE_SUFFIX.fullmatch(word[len(path):]):
+            return _result(BUILD_CRATE, "pytest with a positional that is not a plain path or node id: charged conservatively")
+        kinds.append("file" if path.endswith(".py") else "dir" if "::" not in word else "bad")
+    if "bad" in kinds:
+        return _result(BUILD_CRATE, "pytest node id on a non-.py path: charged conservatively")
+    if kinds and all(k == "file" for k in kinds):
+        return _result(LIGHT, "pytest on explicit test files or node ids is a short focused run")
+    return _result(PYTHON_GATE, "whole-suite pytest (no explicit test file, or a directory): pure-Python gate")
+
+
+def _mypy(args):
+    positionals, ok = _scan(args, "mypy")
+    if not ok or not positionals or not all(w.startswith("m:") or _path_ok(w) for w in positionals):
+        return _result(BUILD_CRATE, "mypy with a flag or word outside the known-safe shapes: charged conservatively")
+    return _result(LIGHT, "mypy on named paths with plain flags is a short type check")
+
+
 def _classify_core(tokens, notes, trust_file, depth):
     base, args = os.path.basename(tokens[0]), tokens[1:]
     if "/" in tokens[0] and tokens[0] != "<module>" and os.path.dirname(tokens[0]) not in TRUSTED_BIN_DIRS:
         return _unknown(f"{tokens[0]} is a path outside the system tool directories; a repo-local script can share a tool's name")
     if base == "<module>":
         name = args[0]
+        if name == "pytest":
+            return _pytest(args[1:])
+        if name == "mypy":
+            return _mypy(args[1:])
         if name in NATIVE_GATE:
             return _result(BUILD_CRATE, f"python -m {name} is a native test/type gate")
         return _result(LIGHT, f"python -m {name} is a formatter") if name in MODULE_LIGHT else _unknown(f"python -m {name} is not in the table")
@@ -250,7 +344,7 @@ def _classify_core(tokens, notes, trust_file, depth):
         checks = _trusted_checks(repo, trust_file) if repo else None
         if not checks:
             return _unknown("owner-merge-local-ci.py: not the exact `record --repo ... --pr ... --base ... --worktree ...` form, or no pinned checks for that repo; declare the class yourself")
-        parts = [classify(c, trust_file, depth + 1) for c in checks]
+        parts = [_with_declared(classify(argv, trust_file, depth + 1), declared) for argv, declared in checks]
         if any(p["weight"] == "unknown" for p in parts):
             return _unknown("a pinned check is not recognised: " + "; ".join(p["reason"] for p in parts if p["weight"] == "unknown")[:200])
         top = max(parts, key=lambda p: ORDER[p["class"]])
@@ -266,6 +360,10 @@ def _classify_core(tokens, notes, trust_file, depth):
         return _result(CONTAINER, f"{base} runs containers (docker-exclusive)")
     if base in ("cargo", "cargo-nextest"):
         return _cargo(args if base == "cargo" else ["nextest"] + args)
+    if base in ("pytest", "py.test"):
+        return _pytest(args)
+    if base == "mypy":
+        return _mypy(args)
     if base in NATIVE_GATE:
         return _result(BUILD_CRATE, f"{base} is a native test/type gate (no docker, no cargo target)")
     if base in ("npm", "pnpm", "yarn", "bun"):
@@ -411,6 +509,9 @@ def classify(argv, trust_file=DEFAULT_TRUST, depth=0):
     if tokens == ["<?>"]:
         return _unknown("a wrapper form this classifier does not model (flag after a launcher, unknown uv flag, rtk/timeout form)")
     out = _classify_core(tokens, notes, trust_file, depth)
+    gate_tool = any(os.path.basename(t) in ("pytest", "py.test", "mypy") for t in tokens)
+    if gate_tool and out["class"] in (LIGHT, PYTHON_GATE) and notes & {"env", "uv"}:
+        return _result(BUILD_CRATE, "an env assignment or `uv run` precedes pytest/mypy: it can name a plugin or sync/build the project first")
     if out["weight"] == "light" and "env" in notes:
         return _unknown("an environment assignment precedes the command: it can name a program to run")
     if out["weight"] == "light" and "uv" in notes:
