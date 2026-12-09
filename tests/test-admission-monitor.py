@@ -306,6 +306,138 @@ class Progress(MonitorBase):
         self.assertNotEqual(out['primary'], 'stalled-running')
 
 
+    def claim_tree(self, ticket):
+        self.mem['latched'] = False
+        self.enqueue(ticket)
+        self.enqueue(ticket + '-b')
+        entries = da._queue_entries(self.state_path)[0]
+        entries[0].update(state='CLAIMED', holder={'pid': 4242, 'start_token': 't'})
+        da._write_queue_entry(self.state_path, entries[0])
+
+    def set_tree(self, children=(), start='a', cpu=10.0):
+        self.table = {4242: (1, cpu, 's0')}
+        for child in children:
+            self.table[child] = (4242, 0.0, '%s%d' % (start, child))
+
+    def burst(self, i, width=4):
+        return range(5000 + i * width, 5000 + (i + 1) * width)      # a nextest-like tick: several test processes the previous tick did not have
+
+    def test_a_busy_tree_of_many_short_children_with_flat_cpu_is_not_stalled(self):
+        """q001729: cargo-nextest spawns thousands of short test processes; the tree CPU looked flat while its members kept changing."""
+        self.claim_tree('HORO-3007')
+        self.set_tree()
+        self.tick()
+        for i in range(40):
+            self.set_tree(self.burst(i))
+            out = self.tick()
+        self.assertNotEqual(out['primary'], 'stalled-running')
+
+    def test_one_respawning_heartbeat_child_with_flat_cpu_is_still_stalled(self):
+        self.claim_tree('HORO-3008')
+        self.set_tree()
+        self.tick()
+        for i in range(20):
+            self.set_tree([5000 + i])
+            out = self.tick()
+        self.assertEqual(out['primary'], 'stalled-running')
+
+    def test_a_fixed_member_set_with_flat_cpu_is_stalled_and_says_what_was_checked(self):
+        self.claim_tree('HORO-3009')
+        self.set_tree([5000])
+        out = self.run_ticks(20)
+        self.assertEqual(out['primary'], 'stalled-running')
+        text = out['causes']['stalled-running']
+        self.assertIn('CPU flat', text)
+        self.assertIn('member churn', text)
+        self.assertIn('deadline', text)
+
+    def test_a_fixed_member_set_with_creeping_cpu_is_stalled(self):
+        self.claim_tree('HORO-3011')
+        cpu = 10.0
+        for _ in range(20):
+            cpu += 0.2
+            self.set_tree([5000], cpu=cpu)
+            out = self.tick()
+        self.assertEqual(out['primary'], 'stalled-running')
+
+    def test_churn_then_freeze_stalls_fifteen_minutes_after_the_last_change(self):
+        self.claim_tree('HORO-3010')
+        self.set_tree()
+        self.tick()
+        for i in range(10):
+            self.set_tree(self.burst(i))
+            self.tick()
+        last = self.burst(9)
+        outs = []
+        for _ in range(16):
+            self.set_tree(last)
+            outs.append(self.tick()['primary'])
+        self.assertNotIn('stalled-running', outs[:13])
+        self.assertEqual(outs[-1], 'stalled-running')
+
+    def test_an_anchor_from_before_membership_tracking_adopts_the_set_without_resetting(self):
+        self.claim_tree('HORO-3012')
+        self.set_tree([5000])
+        self.tick()
+        state_file = mon.monitor_dir(self.state_path) / 'state.json'
+        state = json.loads(state_file.read_text())
+        for anchor in state['cpu'].values():
+            anchor.pop('seen', None)
+            anchor.pop('n', None)
+            anchor['at'] -= 1000          # an old anchor already past the stall limit
+        state_file.write_text(json.dumps(state))
+        self.set_tree(self.burst(3))      # a different set on the first tick after the upgrade
+        out = self.tick()
+        self.assertEqual(out['primary'], 'stalled-running')
+
+    def test_churn_does_not_move_the_global_progress_clock(self):
+        """Churn may only reset a claim's stalled-running anchor: frozen-queue must behave exactly as without it."""
+        self.mem['latched'] = False
+        self.claim_tree('HORO-3013')
+        self.set_tree()
+        self.tick()
+        for i in range(6):
+            self.set_tree(self.burst(i))
+            self.tick()
+        state = json.loads((mon.monitor_dir(self.state_path) / 'state.json').read_text())
+        self.assertLess(state['progress_at'], self.clock.now.timestamp() - 5 * 60)
+
+    def test_an_empty_process_table_neither_resets_nor_creates_progress(self):
+        self.claim_tree('HORO-3014')
+        self.set_tree([5000])
+        self.run_ticks(10)
+        before = json.loads((mon.monitor_dir(self.state_path) / 'state.json').read_text())['cpu']
+        self.table = {}
+        self.tick()
+        after = json.loads((mon.monitor_dir(self.state_path) / 'state.json').read_text())['cpu']
+        self.assertEqual(before, after)
+
+
+class PsParser(unittest.TestCase):
+    ROWS = ('    1     0 316:34.52 Fri 20 Nov 06:42:56 2026\n'
+            '  266 16352 8642:57.10 Tue 24 Nov 10:22:48 2026\n'
+            '  267 16352   1:29.03 Tue 24 Nov 10:22:48 2026\n')
+
+    def test_real_ps_rows_carry_a_five_word_start_token(self):
+        table = mon.cpu_seconds(self.ROWS)
+        self.assertEqual(table[1], (0, 316 * 60 + 34.52, 'Fri 20 Nov 06:42:56 2026'))
+        self.assertEqual(table[267][0], 16352)
+        self.assertEqual(table[267][2], 'Tue 24 Nov 10:22:48 2026')
+
+    def test_a_three_column_line_still_parses_with_an_empty_token(self):
+        self.assertEqual(mon.cpu_seconds('10 1 0:01.50\n'), {10: (1, 1.5, '')})
+
+    def test_malformed_lines_and_an_empty_table_are_skipped(self):
+        self.assertEqual(mon.cpu_seconds(''), {})
+        self.assertEqual(mon.cpu_seconds('abc 1 0:01.50 Fri 20 Nov 06:42:56 2026\n10 1 0:01.50 Fri 20 Nov\nx\n'), {})
+
+    def test_a_recycled_pid_changes_the_member_sample(self):
+        a = mon.tree_members({1: (0, 0.0, 't'), 2: (1, 0.0, 'Fri 20 Nov 06:42:56 2026')}, 1)
+        b = mon.tree_members({1: (0, 0.0, 't'), 2: (1, 0.0, 'Fri 20 Nov 06:42:57 2026')}, 1)
+        self.assertEqual(a[0], b[0])
+        self.assertNotEqual(a[1], b[1])
+
+
 class Recovery(MonitorBase):
     def setUp(self):
         super().setUp()
