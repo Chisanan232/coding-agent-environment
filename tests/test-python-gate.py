@@ -74,7 +74,7 @@ class Shapes(unittest.TestCase):
 
     def test_whole_suite_pytest_is_python_gate(self):
         for argv in (['pytest'], ['pytest', '-q'], ['pytest', 'tests'], ['pytest', 'tests/', '-x', '--tb=short'], ['python3', '-m', 'pytest'],
-                     ['uvx', '--from', 'pytest==8.0.0', 'pytest'], ['uvx', '--python', '3.12', '--from', 'pytest==8.0.0', '--with', 'pyyaml==6.0', 'pytest', 'tests'],
+                     ['uvx', '--from', 'pytest==8.0.0', 'pytest'], ['uvx', '--python', '3.12', '--from', 'pytest==8.0.0', 'pytest', 'tests'],
                      ['timeout', '600', 'pytest', '-q'], ['pytest', '-k', 'a and b'], ['pytest', 'tests', 'scripts/x.py']):
             self.assertEqual(self.kind(*argv), ('heavy', 'python-gate'), argv)
         self.assertIs(cs.classify(['pytest'], NO_TRUST)['cargo'], False)       # heavy-run then declares --no-cargo-target
@@ -98,6 +98,20 @@ class Shapes(unittest.TestCase):
                      ['pytest', 'a.py;cargo build'], ['pytest', '$(cargo build)'], ['pytest', 'tests/a.py::t', '-k', '-pcargo'],
                      ['python3', '-m', 'pytest', '-p', 'cargo'], ['uvx', '--from', 'pytest==8.0.0', 'pytest', '-p', 'cargo']):
             self.assertEqual(self.kind(*argv), ('heavy', 'build-crate'), argv)
+
+    def test_mid_path_dotdot_and_hostile_node_ids_fall_to_build_crate(self):
+        for argv in (['pytest', 'tests/../../x.py'], ['pytest', 'a/../b.py'], ['mypy', 'src/../../x'],
+                     ['pytest', 'a.py::t[$(x)]'], ['pytest', 'a.py::t[`x`]'], ['pytest', 'a.py::t[a b]'], ['pytest', 'a.py::t;x'],
+                     ['pytest', 'a.py::t|x'], ['pytest', 'a.py::t>x'], ['pytest', 'a.py::t[a\'b]']):
+            self.assertEqual(self.kind(*argv), ('heavy', 'build-crate'), argv)
+        self.assertEqual(self.kind('pytest', 'a.py::t[p-1,x.y]'), ('light', 'light'))
+
+    def test_uvx_with_extra_package_is_never_light_or_python_gate(self):
+        base = ['uvx', '--from', 'pytest==8.0.0', '--with', 'maturin==1.0.0', 'pytest']
+        for tail in ([], ['a.py'], ['tests'], ['a.py::t']):
+            self.assertEqual(self.kind(*base, *tail), ('heavy', 'build-crate'), tail)
+        self.assertEqual(self.kind('uvx', '--from', 'mypy==1.10.0', '--with', 'x==1', 'mypy', 'src'), ('heavy', 'build-crate'))
+        self.assertEqual(self.kind('uvx', '--from', 'pytest==8.0.0', 'pytest', 'a.py'), ('light', 'light'))
 
     def test_hostile_or_odd_mypy_stays_build_crate(self):
         for argv in (['mypy', '--config-file', 'x.ini', 'src'], ['mypy', '--python-executable', '/x/py', 'src'], ['mypy', '--install-types', 'src'],
@@ -176,8 +190,6 @@ class RecorderClass(unittest.TestCase):
         declared = json.loads(json.dumps(plain))
         declared['repos']['Chisanan232/r']['checks'][0]['class'] = 'python-gate'
         a, b = omg.load_local_first(plain)['chisanan232/r'], omg.load_local_first(declared)['chisanan232/r']
-        self.assertEqual(b['check_classes'], {'py': 'python-gate'})
-        self.assertNotIn('check_classes', a)
         self.assertEqual(a['checks'], b['checks'])
         self.assertEqual(omg.local_first_recipe_sha256(a), omg.local_first_recipe_sha256(b))   # the class is scheduling-only, not evidence
         for bad in ('light', 'x', None, 3):

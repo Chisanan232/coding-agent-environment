@@ -263,7 +263,7 @@ def log_slug(name):
 
 LOCAL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,63}")
 # Scheduling-only: the workload class a check may declare for itself so heavy-run/classify-step can charge the recorder (SPE-216). It is
-# not part of the recipe hash (what runs is unchanged) and may only raise what classify-step already derives. Pinned equal to
+# validated here but not stored: classify-step.py reads it from the file, and it is not part of the recipe hash (what runs is unchanged); it may only raise what classify-step already derives. Pinned equal to
 # classify-step.py's LOCAL_CHECK_CLASSES by tests/test-python-gate.py.
 LOCAL_CHECK_CLASSES = ("python-gate", "build-crate", "build-workspace", "container-suite")
 ENV_KEY_RE = re.compile(r"[A-Z_][A-Z0-9_]{0,63}")
@@ -288,7 +288,7 @@ def load_local_first(obj):
                 or set(entry) - {"checks", "max_age_hours", "pinned_paths", "not_covered", "env", "controlled_script_paths",
                                  "controlled_package_scripts", "standing_admin_targets", "public_ok"}:
             raise ValueError(f"local-first config repo {repo!r} is malformed")
-        checks, names, check_classes = [], set(), {}
+        checks, names = [], set()
         if not isinstance(entry.get("checks"), list) or not entry["checks"]:
             raise ValueError(f"local-first checks for {repo} must be a non-empty list")
         for c in entry["checks"]:
@@ -299,8 +299,6 @@ def load_local_first(obj):
                 raise ValueError(f"local-first check for {repo} is malformed or repeated")
             names.add(log_slug(c["name"]))
             checks.append((c["name"], tuple(c["argv"])))
-            if "class" in c:
-                check_classes[c["name"]] = c["class"]
         hours = entry.get("max_age_hours", 24)
         if type(hours) is not int or not 1 <= hours <= 168:
             raise ValueError(f"local-first max_age_hours for {repo} must be an integer from 1 to 168")
@@ -322,8 +320,6 @@ def load_local_first(obj):
             raise ValueError(f"local-first config lists {repo} more than once (repository names are case-insensitive)")
         out[repo.lower()] = {"checks": checks, "max_age_hours": hours, "pinned_paths": tuple(lists["pinned_paths"]),
                              "not_covered": list(lists["not_covered"]), "env": dict(env)}
-        if check_classes:
-            out[repo.lower()]["check_classes"] = check_classes
         if "controlled_script_paths" in entry:
             out[repo.lower()]["controlled_script_paths"] = tuple(controlled)
         package_scripts = entry.get("controlled_package_scripts", {})
