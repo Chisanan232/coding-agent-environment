@@ -551,6 +551,39 @@ class NoRecordedRootTests(unittest.TestCase):
         self.fx.apply(execute=True, min_age_hours=72.0)
         self.assertTrue((self.fx.deps / ('noroot-%s.rlib' % H)).exists())
 
+    def test_lib_prefixed_artifacts_pair_with_the_lib_stripped_dep_info(self):
+        self.fx.crate('libfoo', H, None, files=('rlib', 'rmeta'))
+        self.fx.crate('foo', H, None, files=('d', 'x.cgu.0.rcgu.o'))
+        self.classify()
+        self.assertEqual(self.plan(), {'libfoo-%s.rlib' % H, 'libfoo-%s.rmeta' % H, 'foo-%s.x.cgu.0.rcgu.o' % H})
+
+    def test_a_lib_artifact_without_a_readable_dep_info_is_kept(self):
+        self.fx.crate('libbar', H, None, files=('rlib', 'rmeta'))
+        self.classify()
+        self.assertEqual(self.plan(), set())
+
+    def test_a_lib_artifact_whose_stripped_dep_info_records_a_root_is_kept(self):
+        self.fx.crate('libbaz', H, None, files=('rlib',))
+        self.fx.crate('baz', H, gone_root(self.fx), files=('d',))
+        self.classify()
+        self.assertEqual(self.plan(), set())
+
+    def test_a_same_stem_dep_info_does_not_vouch_for_a_lib_artifact(self):
+        self.fx.crate('libqux', H, None, files=('rlib', 'd'))        # libqux-H.d is not where rustc writes a library's dep-info
+        self.classify()
+        self.assertEqual(self.plan(), set())
+
+    def test_apply_rechecks_the_lib_stripped_dep_info(self):
+        self.fx.crate('libfoo', H, None, files=('rlib',))
+        self.fx.crate('foo', H, None, files=('d',))
+        self.classify()
+        (self.fx.deps / ('foo-%s.d' % H)).write_text('# env-dep:CARGO_MANIFEST_DIR=%s\n' % self.fx.live)
+        self.fx.apply(execute=True)
+        self.assertTrue((self.fx.deps / ('libfoo-%s.rlib' % H)).exists())
+        (self.fx.deps / ('foo-%s.d' % H)).write_text('x: y.rs\n')
+        self.fx.apply(execute=True)
+        self.assertFalse((self.fx.deps / ('libfoo-%s.rlib' % H)).exists(), 'deleted once the dep-info records no root again')
+
     def test_the_default_verdict_never_plans_rootless_groups(self):
         self.fx.crate('noroot', H, None)
         with contextlib.redirect_stdout(io.StringIO()):

@@ -34,6 +34,9 @@ class Base(unittest.TestCase):
         self.lsof('exit 1')
         self.env = {'CAE_RECLAIM_TEST_ROOT': self.home, 'CAE_RECLAIM_TEST_LSOF': str(self.fake)}
         self.crate('rootless', H, None)
+        patcher = unittest.mock.patch.object(rd, 'MIN_PRODUCTIVE_GIB', 0.0)     # the fixtures are a few KiB
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def lsof(self, body):
         self.fake.write_text('#!/bin/sh\n' + body + '\n')
@@ -309,6 +312,53 @@ class OneShot(Base):
         with unittest.mock.patch.object(rd, 'load_machinery', lambda: cdr):
             self.run_it()
         self.assertTrue(seen['marker'])
+
+
+class Productive(Base):
+    def setUp(self):
+        super().setUp()
+        unittest.mock.patch.stopall()
+        for p in self.deps.iterdir():
+            os.utime(p, (OLD, OLD))
+
+    def marker(self):
+        return Path(self.home, '.cache/coding-agent-environment/reclaim/deps-consumed-%s.json' % rd.AUTHORIZATION_ID)
+
+    def test_a_plan_under_one_gib_refuses_without_spending_the_allowance(self):
+        before = self.names()
+        code, rec = self.run_it()
+        self.assertEqual((code, rec['result']), (2, 'REFUSED'))
+        self.assertIn('unproductive', rec['reason'])
+        self.assertIn('planned_gib', self.evidence())
+        self.assertFalse(self.marker().exists())
+        self.assertEqual(self.names(), before)
+
+    def test_a_dry_run_reports_the_plan_even_when_it_is_small(self):
+        code, rec = self.run_it(dry_run=True)
+        self.assertEqual((code, rec['result']), (0, 'DONE'))
+        self.assertIn('planned_gib', rec)
+
+    def test_a_plan_over_the_threshold_runs(self):
+        with unittest.mock.patch.object(rd, 'MIN_PRODUCTIVE_GIB', 0.00001):
+            self.assertEqual(self.run_it()[1]['result'], 'DONE')
+        self.assertTrue(self.marker().exists())
+
+    def test_the_marker_directory_is_synced(self):
+        synced = []
+        real = os.fsync
+        with unittest.mock.patch.object(rd, 'MIN_PRODUCTIVE_GIB', 0.0), \
+                unittest.mock.patch.object(rd.os, 'fsync', lambda fd: (synced.append(os.fstat(fd).st_mode), real(fd))[1]):
+            self.assertEqual(self.run_it()[1]['result'], 'DONE')
+        import stat
+        self.assertTrue(any(stat.S_ISDIR(m) for m in synced))
+
+    def test_lib_prefixed_artifacts_are_reclaimed_end_to_end(self):
+        self.crate('libreal', 'c' * 16, None, files=('rlib', 'rmeta'))
+        self.crate('real', 'c' * 16, None, files=('d',))
+        with unittest.mock.patch.object(rd, 'MIN_PRODUCTIVE_GIB', 0.0):
+            self.assertEqual(self.run_it()[1]['result'], 'DONE')
+        self.assertFalse(any(n.startswith('libreal-') for n in self.names()))
+        self.assertIn('real-%s.d' % ('c' * 16), self.names())
 
 
 if __name__ == '__main__':
