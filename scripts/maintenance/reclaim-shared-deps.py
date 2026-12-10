@@ -9,10 +9,14 @@ root), only rlib/rmeta/o/rcgu.o files (never .d files, executables, shared libra
 debug/deps), only files not modified for 72 hours, never a target whose path names a protected target, never while a Cargo build holds
 its lock or any process has a path under debug/deps open (checked before classification and again before deletion). The deletion itself
 is cargo-deps-reclaim.py `apply`, whose sha256 is pinned below: the allowlist pins only this script, so this script pins what it runs.
-The 60 GiB is a total, not a per-run limit: before any deletion an execute run creates a durable O_EXCL marker bound to the authorization
-id below and refuses when it already exists or cannot be created or read. The marker is created before the first unlink, so an interrupted
-or failed run counts as the whole allowance spent; it is released only when the deletion step refused before it ran at all (no audit row
-was written, so nothing was unlinked). A plan under 1 GiB refuses before the marker is created, with the plan size in the evidence. A further reclaim needs a new authorization id, which changes this script and so its pin.
+The 60 GiB is one cumulative authorization, not a per-run limit, and not renewed by this script: a durable ledger
+(deps-budget-<authorization id>.json, same directory) holds total_bytes and an append-only list of charges. Before any deletion an execute
+run durably records (flock, atomic rename, fsync of file and directory) a `reserved` charge of min(plan, remaining) and caps the deletion to
+it; afterwards it finalizes that charge to max(estimate, measured free-space delta) (never below the bytes it removed). A run that dies
+leaves its charge `reserved`, still counted in full, so no interruption can reset or exceed the authorization. The first run of this
+ledger seeds one conservative charge for the earlier one-shot run (marker deps-consumed-<id>.json, which this script never edits and
+which must exist or the ledger cannot be created). A run refuses when under 1 GiB remains or the plan is under 1 GiB (before reserving).
+A further reclaim beyond the 60 GiB total needs a new authorization id, which changes this script and so its pin.
 Always writes an evidence JSON; refuses (deletes nothing) on any doubt.
 
 Run with `--dry-run` (not allowlisted, so it cannot run through the maintenance class) to classify and report without deleting.
@@ -41,7 +45,14 @@ GIB = 2 ** 30
 CAP_GIB = 60.0                    # founder-authorized total
 MIN_AGE_HOURS = 72.0
 BATCH_GIB = 2.0
-MIN_PRODUCTIVE_GIB = 1.0          # an execute run whose plan is smaller refuses without spending the one-shot allowance
+MIN_PRODUCTIVE_GIB = 1.0          # an execute run whose plan is smaller refuses without reserving anything
+MIN_REMAINING_GIB = 1.0           # an execute run refuses when less than this remains of the cumulative authorization
+# The earlier one-shot run (marker deps-consumed-<id>.json, evidence deps-evidence-20261210T055645Z.json): estimate 34.125 GiB, free space
+# moved 113.7 -> 147.6 GiB. The founder chose the conservative charge of 36.6 GiB (remaining 23.4 GiB, not 25.9).
+SEED_ESTIMATE_GIB = 34.125
+SEED_MEASURED_GIB = 33.9
+SEED_CHARGED_GIB = 36.6
+SEED_EVIDENCE = 'deps-evidence-20261210T055645Z.json'
 CLASSIFY_BUDGET_S = 1500          # whole job must fit the allowlist max_ttl_s of 3600 with the two lsof checks and the apply budget
 CLASSIFY_STEP_S = 300
 APPLY_BUDGET_S = 900
@@ -178,38 +189,212 @@ def activity_check(target, lsof):
     return None
 
 
+def gib_bytes(gib):
+    return int(round(gib * GIB))
+
+
 def marker_path(out_dir):
+    """The spent one-shot marker of the first run. Read-only here: never created, edited, cleared or deleted by this script."""
     return os.path.join(out_dir, 'deps-consumed-%s.json' % AUTHORIZATION_ID)
 
 
-def check_unconsumed(out_dir):
-    """Refuse when the one-shot allowance is spent. Anything at the marker path counts, whatever it is: an unreadable record is doubt."""
+def ledger_path(out_dir):
+    return os.path.join(out_dir, 'deps-budget-%s.json' % AUTHORIZATION_ID)
+
+
+def read_marker(out_dir):
+    """The legacy marker's record. Raises Refused when it is missing, not a regular file, unreadable or not this authorization's."""
+    path = marker_path(out_dir)
     try:
-        os.lstat(marker_path(out_dir))
+        info = os.lstat(path)
     except FileNotFoundError:
-        return
+        raise Refused('no budget ledger and no legacy marker: the cumulative allowance cannot be established')
     except OSError as exc:
-        raise Refused('cannot check the one-shot marker: %s' % type(exc).__name__)
-    raise Refused('the one-shot allowance %s is already consumed' % AUTHORIZATION_ID)
-
-
-def consume(out_dir):
-    """Atomically create the private marker (O_EXCL, 0600). Raises Refused when it exists or cannot be created and fsynced."""
+        raise Refused('cannot check the legacy marker: %s' % type(exc).__name__)
+    if not stat.S_ISREG(info.st_mode):
+        raise Refused('the legacy marker is not a regular file')
     try:
-        fd = os.open(marker_path(out_dir), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    except FileExistsError:
-        raise Refused('the one-shot allowance %s is already consumed' % AUTHORIZATION_ID)
+        with open(path) as handle:
+            record = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise Refused('the legacy marker is unreadable: %s' % type(exc).__name__)
+    if not isinstance(record, dict) or record.get('authorization') != AUTHORIZATION_ID:
+        raise Refused('the legacy marker is not for this authorization')
+    return record
+
+
+def prior_run_evidence(out_dir):
+    """Names of evidence files, other than the seed's own, that show a real run that may have deleted something (so a missing ledger
+    cannot be reseeded). A dry run and a run that refused before reserving or deleting do not count. Raises Refused on any unreadable
+    evidence file: that is doubt."""
+    found = []
+    try:
+        names = sorted(n for n in os.listdir(out_dir) if n.startswith('deps-evidence-') and n.endswith('.json') and n != SEED_EVIDENCE)
     except OSError as exc:
-        raise Refused('cannot record the one-shot allowance: %s' % type(exc).__name__)
-    with os.fdopen(fd, 'w') as handle:
-        json.dump({'authorization': AUTHORIZATION_ID, 'cap_gib': CAP_GIB, 'started': time.strftime('%FT%TZ', time.gmtime()), 'pid': os.getpid()}, handle)
-        handle.flush()
-        os.fsync(handle.fileno())
+        raise Refused('cannot list the reclaim directory: %s' % type(exc).__name__)
+    for name in names:
+        try:
+            with open(os.path.join(out_dir, name)) as handle:
+                record = json.load(handle)
+        except (OSError, ValueError) as exc:
+            raise Refused('evidence file %s is unreadable (%s); the ledger cannot be reseeded' % (name, type(exc).__name__))
+        if not isinstance(record, dict):
+            raise Refused('evidence file %s is not a record; the ledger cannot be reseeded' % name)
+        started_apply = any(k in record for k in ('reserved_gib', 'apply_output', 'files_removed_or_would_remove'))
+        if not record.get('dry_run') and (record.get('result') in ('DONE', 'INTERRUPTED') or (record.get('result') == 'FAILED' and started_apply)):
+            found.append(name)
+    return found
+
+
+def seed_ledger(out_dir):
+    """The deterministic first ledger: the whole total and one finalized conservative charge for the run the marker records. Fail-closed:
+    refuses when other evidence shows a real run happened, because the ledger would then be missing and not new."""
+    record = read_marker(out_dir)
+    prior = prior_run_evidence(out_dir)
+    if prior:
+        raise Refused('the budget ledger is missing but %d earlier run(s) left evidence (%s); an owner must reconstruct the ledger' % (len(prior), ', '.join(prior[:3])))
+    started = record.get('started')
+    return {'authorization': AUTHORIZATION_ID, 'total_bytes': gib_bytes(CAP_GIB), 'charges': [{
+        'run_id': 'legacy-%s' % AUTHORIZATION_ID, 'status': 'finalized', 'reserved_bytes': gib_bytes(SEED_CHARGED_GIB),
+        'estimated_bytes': gib_bytes(SEED_ESTIMATE_GIB), 'measured_bytes': gib_bytes(SEED_MEASURED_GIB),
+        'charged_bytes': gib_bytes(SEED_CHARGED_GIB), 'evidence': SEED_EVIDENCE,
+        'ts': started if isinstance(started, str) else None, 'note': 'seeded from the spent one-shot marker; conservative founder charge'}]}
+
+
+def validate_ledger(ledger):
+    if (not isinstance(ledger, dict) or ledger.get('authorization') != AUTHORIZATION_ID or ledger.get('total_bytes') != gib_bytes(CAP_GIB)
+            or not isinstance(ledger.get('charges'), list)):
+        raise Refused('the budget ledger is not valid for this authorization')
+    for charge in ledger['charges']:
+        if not isinstance(charge, dict) or charge.get('status') not in ('reserved', 'finalized') or not isinstance(charge.get('run_id'), str):
+            raise Refused('the budget ledger holds an invalid charge')
+        key = 'charged_bytes' if charge['status'] == 'finalized' else 'reserved_bytes'
+        if not isinstance(charge.get(key), int) or isinstance(charge.get(key), bool) or charge[key] < 0:
+            raise Refused('the budget ledger holds an invalid charge')
+    return ledger
+
+
+def load_ledger(out_dir):
+    """The ledger on disk, or None when there is none. Anything present that is not a valid ledger refuses."""
+    path = ledger_path(out_dir)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise Refused('cannot check the budget ledger: %s' % type(exc).__name__)
+    if not stat.S_ISREG(info.st_mode):
+        raise Refused('the budget ledger is not a regular file')
+    try:
+        with open(path) as handle:
+            return validate_ledger(json.load(handle))
+    except (OSError, ValueError) as exc:
+        raise Refused('the budget ledger is unreadable: %s' % type(exc).__name__)
+
+
+def spent_bytes(ledger):
+    """Everything charged: finalized charges at their charged amount, reserved ones (a run in progress or one that died) in full."""
+    return sum(c['charged_bytes'] if c['status'] == 'finalized' else c['reserved_bytes'] for c in ledger['charges'])
+
+
+def remaining_bytes(ledger):
+    return ledger['total_bytes'] - spent_bytes(ledger)
+
+
+def write_ledger(out_dir, ledger):
+    """Atomic replace: private temp file, fsync, rename, fsync of the directory. The previous ledger survives any crash before the rename."""
+    path = ledger_path(out_dir)
+    tmp = '%s.tmp.%s' % (path, os.urandom(8).hex())     # random, so a stale temp file from a crashed run can never collide
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        raise Refused('cannot write the budget ledger: %s' % type(exc).__name__)
+    try:
+        with os.fdopen(fd, 'w') as handle:
+            json.dump(ledger, handle, indent=1)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.rename(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
     dir_fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        os.fsync(dir_fd)                              # the marker must survive a crash, or a rerun could spend the allowance twice
+        os.fsync(dir_fd)
     finally:
         os.close(dir_fd)
+
+
+@contextlib.contextmanager
+def ledger_lock(out_dir):
+    """Exclusive flock on a sibling lock file (the ledger itself is replaced by rename, so it cannot carry the lock). After locking, the
+    held descriptor must still be the file at the path (it could have been deleted and recreated meanwhile): one retry, then refuse.
+    Yields the descriptor; a non-empty lock file records that a ledger was created here."""
+    path = os.path.join(out_dir, 'deps-budget-%s.lock' % AUTHORIZATION_ID)
+    for _ in range(2):
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                same = os.fstat(fd).st_ino == os.lstat(path).st_ino
+            except OSError:
+                same = False
+            if same:
+                yield fd
+                return
+        finally:
+            os.close(fd)
+    raise Refused('the budget ledger lock file keeps being replaced')
+
+
+def peek_remaining(out_dir):
+    """Remaining bytes without writing anything (the early refusal before the slow classification). Raises Refused like reserve()."""
+    ledger = load_ledger(out_dir) or seed_ledger(out_dir)
+    return remaining_bytes(ledger)
+
+
+def reserve(out_dir, run_id, planned_bytes):
+    """Write-ahead: durably record a `reserved` charge of min(planned, remaining) before the first unlink; returns its bytes. Seeds the
+    ledger on first use. Refuses when under MIN_REMAINING_GIB remains or nothing positive could be reserved."""
+    with ledger_lock(out_dir) as lock_fd:
+        ledger = load_ledger(out_dir)
+        fresh = ledger is None
+        if fresh:
+            if os.fstat(lock_fd).st_size:
+                raise Refused('the budget ledger is missing but its lock file shows one was created; an owner must reconstruct the ledger')
+            ledger = seed_ledger(out_dir)
+        remaining = remaining_bytes(ledger)
+        if remaining < gib_bytes(MIN_REMAINING_GIB):
+            raise Refused('the cumulative allowance %s has %.3f GiB left (under %.1f GiB)' % (AUTHORIZATION_ID, remaining / GIB, MIN_REMAINING_GIB))
+        if any(c['run_id'] == run_id for c in ledger['charges']):
+            raise Refused('the run id is already in the budget ledger')
+        reserved = min(planned_bytes, remaining)
+        if reserved <= 0:
+            raise Refused('nothing to reserve')
+        ledger['charges'].append({'run_id': run_id, 'status': 'reserved', 'reserved_bytes': reserved, 'estimated_bytes': None,
+                                  'measured_bytes': None, 'charged_bytes': None, 'evidence': None, 'ts': time.strftime('%FT%TZ', time.gmtime())})
+        write_ledger(out_dir, ledger)
+        if fresh:
+            os.write(lock_fd, b'1')                     # a non-empty lock file records that a ledger existed: a deleted ledger is never reseeded
+            os.fsync(lock_fd)
+        return reserved
+
+
+def finalize(out_dir, run_id, estimate_bytes, measured_bytes, evidence):
+    """Settle this run's own reserved charge: max(estimate = bytes removed, measured free-space delta), never below the estimate, and
+    never refunded further than that. Only the run that made the reservation calls this; a run that dies leaves it reserved in full."""
+    with ledger_lock(out_dir):
+        ledger = load_ledger(out_dir)
+        if ledger is None:
+            raise Refused('the budget ledger vanished before finalizing')
+        for charge in ledger['charges']:
+            if charge['run_id'] == run_id and charge['status'] == 'reserved':
+                charge.update(status='finalized', estimated_bytes=estimate_bytes, measured_bytes=measured_bytes,
+                              charged_bytes=max(estimate_bytes, measured_bytes, 0), evidence=evidence)
+                write_ledger(out_dir, ledger)
+                return charge['charged_bytes']
+        raise Refused('no reserved charge for this run in the budget ledger')
 
 
 def audit_rows(state):
@@ -230,13 +415,18 @@ def reclaim(environ=None, isolated=None, dry_run=False):
     home, target, deps, out_dir, testing = resolve_paths(environ, isolated)
     lsof = environ.get('CAE_RECLAIM_TEST_LSOF', LSOF) if testing else LSOF
     stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+    evidence_name = 'deps-evidence-%s.json' % stamp
     rec = {'deps': deps, 'started': time.strftime('%FT%TZ', time.gmtime()), 'result': 'FAILED', 'reason': 'not finished', 'dry_run': dry_run,
            'limits': {'cap_gib': CAP_GIB, 'min_age_hours': MIN_AGE_HOURS, 'verdict': VERDICT}}
     try:
         try:
             check_paths(target, deps)
             if not dry_run:
-                check_unconsumed(out_dir)
+                before = peek_remaining(out_dir)
+                rec['remaining_before_gib'] = round(before / GIB, 3)
+                if before < gib_bytes(MIN_REMAINING_GIB):
+                    raise Refused('the cumulative allowance %s has %.3f GiB left (under %.1f GiB)' % (
+                        AUTHORIZATION_ID, rec['remaining_before_gib'], MIN_REMAINING_GIB))
             cdr = load_machinery()
             rec['machinery_sha256'] = MACHINERY_SHA256
             state = Path(out_dir) / 'deps-state'
@@ -263,19 +453,23 @@ def reclaim(environ=None, isolated=None, dry_run=False):
             rec['planned_gib'] = round(planned / GIB, 3)
             if not dry_run and planned < MIN_PRODUCTIVE_GIB * GIB:
                 raise Refused('unproductive: the plan frees about %.3f GiB (under %.1f GiB, %d of 16 partitions classified); '
-                              'the one-shot allowance was not spent' % (planned / GIB, MIN_PRODUCTIVE_GIB, rec['partitions_done']))
+                              'nothing was reserved' % (planned / GIB, MIN_PRODUCTIVE_GIB, rec['partitions_done']))
             out = io.StringIO()
             rows_before = audit_rows(state)
+            run_id = '%s-%d-%s' % (stamp, os.getpid(), os.urandom(4).hex())
+            reserved = None
             if not dry_run:
-                consume(out_dir)                          # before the first unlink: an interrupted run counts as spent
+                reserved = reserve(out_dir, run_id, int(planned))     # before the first unlink: a run that dies stays charged in full
+                rec['reserved_gib'] = round(reserved / GIB, 3)
             try:
                 with contextlib.redirect_stdout(out):
                     cdr.apply(argparse.Namespace(
-                        deps=deps, state=str(state), execute=not dry_run, batch_gib=BATCH_GIB, max_gib=CAP_GIB,
+                        deps=deps, state=str(state), execute=not dry_run, batch_gib=BATCH_GIB,
+                        max_gib=(reserved if reserved is not None else gib_bytes(CAP_GIB)) / GIB,
                         max_seconds=APPLY_BUDGET_S, min_age_hours=MIN_AGE_HOURS))
             except SystemExit as exc:
                 if not dry_run and audit_rows(state) == rows_before:
-                    os.unlink(marker_path(out_dir))       # the deletion step refused before it ran: nothing was unlinked
+                    finalize(out_dir, run_id, 0, 0, evidence_name)     # the deletion step refused before it ran: nothing was unlinked
                 raise Refused(str(exc.code))
             finally:
                 rec['apply_output'] = out.getvalue().splitlines()[-12:]
@@ -283,8 +477,13 @@ def reclaim(environ=None, isolated=None, dry_run=False):
             rec['files_removed_or_would_remove'] = audit['files']
             rec['estimate_gib'] = round(audit['estimate_bytes'] / GIB, 3)
             rec['measured_free_delta_gib'] = round(audit['measured_free_delta_bytes'] / GIB, 3)
-            if audit['estimate_bytes'] > CAP_GIB * GIB:
-                raise RuntimeError('the estimate exceeds the cap')
+            if not dry_run:
+                rec['charged_gib'] = round(finalize(out_dir, run_id, audit['estimate_bytes'], audit['measured_free_delta_bytes'], evidence_name) / GIB, 3)
+                rec['remaining_after_gib'] = round(peek_remaining(out_dir) / GIB, 3)
+            # Defensive only: apply() caps the estimate at the reservation, and finalize() above has already settled the charge in full
+            # (an overcharge fails closed), so this can only add a FAILED note to the evidence.
+            if audit['estimate_bytes'] > (reserved if reserved is not None else gib_bytes(CAP_GIB)):
+                raise RuntimeError('the estimate exceeds the reservation')
             rec.update(result='DONE', reason='dry run only' if dry_run else 'reclaimed')
         except Refused as exc:
             rec.update(result='REFUSED', reason=str(exc))
@@ -305,7 +504,7 @@ def reclaim(environ=None, isolated=None, dry_run=False):
     rec['finished'] = time.strftime('%FT%TZ', time.gmtime())
     try:
         os.makedirs(out_dir, mode=0o700, exist_ok=True)
-        with open(os.path.join(out_dir, 'deps-evidence-%s.json' % stamp), 'w') as handle:
+        with open(os.path.join(out_dir, evidence_name), 'w') as handle:
             json.dump(rec, handle, indent=1)
     except Exception as exc:
         rec['evidence_error'] = type(exc).__name__
@@ -313,7 +512,7 @@ def reclaim(environ=None, isolated=None, dry_run=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='bounded one-shot reclaim of shared-target debug/deps (SPE-217)')
+    parser = argparse.ArgumentParser(description='bounded, cumulative-budget reclaim of shared-target debug/deps (SPE-217)')
     parser.add_argument('--dry-run', action='store_true', help='classify and report only; not allowlisted for the maintenance class')
     args = parser.parse_args(argv)
 

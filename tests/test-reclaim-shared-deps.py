@@ -34,9 +34,18 @@ class Base(unittest.TestCase):
         self.lsof('exit 1')
         self.env = {'CAE_RECLAIM_TEST_ROOT': self.home, 'CAE_RECLAIM_TEST_LSOF': str(self.fake)}
         self.crate('rootless', H, None)
+        self.out = Path(self.home, '.cache/coding-agent-environment/reclaim')
+        self.out.mkdir(parents=True)
+        self.marker().write_text(json.dumps({'authorization': rd.AUTHORIZATION_ID, 'cap_gib': 60.0, 'started': '2026-12-10T05:00:00Z', 'pid': 1}))
         patcher = unittest.mock.patch.object(rd, 'MIN_PRODUCTIVE_GIB', 0.0)     # the fixtures are a few KiB
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def marker(self):
+        return self.out / ('deps-consumed-%s.json' % rd.AUTHORIZATION_ID)
+
+    def ledger(self):
+        return json.loads((self.out / ('deps-budget-%s.json' % rd.AUTHORIZATION_ID)).read_text())
 
     def lsof(self, body):
         self.fake.write_text('#!/bin/sh\n' + body + '\n')
@@ -96,7 +105,8 @@ class Reclaim(Base):
         cdr.apply = lambda args, **kw: (seen.update(vars(args)), real(args, **kw))[1]
         with unittest.mock.patch.object(rd, 'load_machinery', lambda: cdr):
             self.assertEqual(self.run_it()[0], 0)
-        self.assertEqual((seen['max_gib'], seen['min_age_hours'], seen['execute']), (60.0, 72.0, True))
+        self.assertEqual((seen['min_age_hours'], seen['execute']), (72.0, True))
+        self.assertLessEqual(seen['max_gib'], 60.0 - rd.SEED_CHARGED_GIB)
         with self.assertRaises(SystemExit):
             rd.main(['--max-gib', '1000'])
 
@@ -104,13 +114,15 @@ class Reclaim(Base):
         for p in self.deps.iterdir():
             os.utime(p, (time.time() - 48 * 3600,) * 2)
         before = self.names()
-        self.assertEqual(self.run_it()[1]['result'], 'DONE')
+        self.assertEqual(self.run_it()[1]['result'], 'REFUSED')      # nothing eligible: nothing to reserve, nothing deleted
         self.assertEqual(self.names(), before)
+        self.assertEqual(len(self.ledger()['charges']) if (self.out / ('deps-budget-%s.json' % rd.AUTHORIZATION_ID)).exists() else 1, 1)
 
     def test_the_cap_stops_the_deletion(self):
         for i in range(5):
             self.crate('more%d' % i, '%x' % (10 + i) * 16, None)
-        with unittest.mock.patch.object(rd, 'CAP_GIB', 0.00005):
+        with unittest.mock.patch.object(rd, 'CAP_GIB', 0.00005), unittest.mock.patch.object(rd, 'SEED_CHARGED_GIB', 0.0), \
+                unittest.mock.patch.object(rd, 'MIN_REMAINING_GIB', 0.0):
             code, rec = self.run_it()
         self.assertEqual(code, 0)
         self.assertLessEqual(rec['estimate_gib'], 0.00005)
@@ -237,75 +249,139 @@ class IsolatedMode(Base):
         self.assertEqual(rd.resolve_paths(self.env, False)[0], self.home)
 
 
-class OneShot(Base):
-    """The 60 GiB is a total: a durable marker is created before the first unlink."""
-    def marker(self):
-        return Path(self.home, '.cache/coding-agent-environment/reclaim/deps-consumed-%s.json' % rd.AUTHORIZATION_ID)
-
+class Budget(Base):
+    """The 60 GiB is one cumulative authorization held in a durable ledger; the spent one-shot marker seeds it and is never touched."""
     def wipe_evidence(self):
-        for f in Path(self.home, '.cache').rglob('deps-evidence-*.json'):
+        for f in self.out.glob('deps-evidence-*.json'):
             f.unlink()
 
-    def test_a_second_execute_run_is_refused_and_deletes_nothing(self):
+    def ledger_file(self):
+        return self.out / ('deps-budget-%s.json' % rd.AUTHORIZATION_ID)
+
+    def test_the_first_ledger_is_seeded_from_the_marker_with_the_conservative_charge(self):
+        rd.reserve(str(self.out), 'r1', 2 ** 30)
+        ledger = self.ledger()
+        self.assertEqual(ledger['total_bytes'], 60 * 2 ** 30)
+        seed = ledger['charges'][0]
+        self.assertEqual((seed['status'], seed['charged_bytes'], seed['evidence'], seed['ts']),
+                         ('finalized', round(36.6 * 2 ** 30), 'deps-evidence-20261210T055645Z.json', '2026-12-10T05:00:00Z'))
+        self.assertEqual((seed['estimated_bytes'], seed['measured_bytes']), (round(34.125 * 2 ** 30), round(33.9 * 2 ** 30)))
+        self.assertAlmostEqual(rd.remaining_bytes({'total_bytes': ledger['total_bytes'], 'charges': ledger['charges'][:1]}) / 2 ** 30, 23.4, places=3)
+
+    def test_seeding_is_idempotent_and_the_marker_is_left_untouched(self):
+        before = (self.marker().read_bytes(), self.marker().stat().st_mtime_ns, self.marker().stat().st_ino)
+        rd.reserve(str(self.out), 'r1', 2 ** 30)
+        rd.reserve(str(self.out), 'r2', 2 ** 30)
+        self.assertEqual([c['run_id'] for c in self.ledger()['charges']], ['legacy-%s' % rd.AUTHORIZATION_ID, 'r1', 'r2'])
+        self.assertEqual((self.marker().read_bytes(), self.marker().stat().st_mtime_ns, self.marker().stat().st_ino), before)
         self.assertEqual(self.run_it()[1]['result'], 'DONE')
-        self.assertTrue(self.marker().exists())
-        self.assertEqual(oct(self.marker().stat().st_mode & 0o777), '0o600')
-        self.wipe_evidence()
-        self.crate('later', 'b' * 16, None)
+        self.assertEqual((self.marker().read_bytes(), self.marker().stat().st_mtime_ns, self.marker().stat().st_ino), before)
+
+    def test_no_ledger_and_no_marker_refuses(self):
+        self.marker().unlink()
         before = self.names()
         code, rec = self.run_it()
         self.assertEqual((code, rec['result']), (2, 'REFUSED'))
-        self.assertIn('consumed', rec['reason'])
+        self.assertIn('legacy marker', rec['reason'])
         self.assertEqual(self.names(), before)
+        self.assertFalse(self.ledger_file().exists())
 
-    def test_an_interrupted_run_counts_as_spent(self):
+    def test_an_unreadable_or_odd_marker_refuses_the_seeding(self):
+        for make in (lambda: self.marker().mkdir(), lambda: os.symlink('/nonexistent', self.marker()), lambda: self.marker().write_text('{broken'),
+                     lambda: self.marker().write_text('{"authorization": "other"}'), lambda: self.marker().write_text('[]')):
+            if self.marker().is_dir() and not self.marker().is_symlink():
+                self.marker().rmdir()
+            elif self.marker().is_symlink() or self.marker().exists():
+                self.marker().unlink()
+            make()
+            before = self.names()
+            code, rec = self.run_it()
+            self.assertEqual((code, rec['result']), (2, 'REFUSED'), rec)
+            self.assertEqual(self.names(), before)
+            self.assertFalse(self.ledger_file().exists())
+            self.wipe_evidence()
+
+    def test_a_run_reserves_then_finalizes_with_the_larger_of_estimate_and_measurement(self):
+        code, rec = self.run_it()
+        self.assertEqual((code, rec['result']), (0, 'DONE'), rec)
+        charge = self.ledger()['charges'][-1]
+        self.assertEqual(charge['status'], 'finalized')
+        self.assertEqual(charge['charged_bytes'], max(charge['estimated_bytes'], charge['measured_bytes']))
+        self.assertGreater(charge['charged_bytes'], 0)
+        self.assertLessEqual(charge['charged_bytes'], charge['reserved_bytes'] + max(0, charge['measured_bytes']))
+        self.assertEqual(charge['evidence'], self.evidence_name())
+        self.assertAlmostEqual(rec['remaining_after_gib'], 23.4 - charge['charged_bytes'] / 2 ** 30, places=3)
+
+    def evidence_name(self):
+        return [f.name for f in self.out.glob('deps-evidence-*.json')][0]
+
+    def test_the_reservation_is_capped_at_the_remaining_allowance_and_caps_the_deletion(self):
+        for i in range(5):
+            self.crate('more%d' % i, '%x' % (10 + i) * 16, None)
+        total = round(60 * 2 ** 30)
+        left = 40000                       # bytes left after the seed charge
+        with unittest.mock.patch.object(rd, 'SEED_CHARGED_GIB', (total - left) / 2 ** 30), unittest.mock.patch.object(rd, 'MIN_REMAINING_GIB', 0.0):
+            code, rec = self.run_it()
+        self.assertEqual((code, rec['result']), (0, 'DONE'), rec)
+        charge = self.ledger()['charges'][-1]
+        self.assertEqual(charge['reserved_bytes'], left)
+        self.assertLessEqual(rec['estimate_gib'] * 2 ** 30, left)
+        self.assertTrue(any(n.endswith('.rlib') for n in self.names()))      # the plan was larger than what was left
+        self.assertEqual(charge['charged_bytes'], max(charge['estimated_bytes'], charge['measured_bytes']))
+        # The charge may exceed the reservation when df noise inflates the measurement: that overcharge fails closed, so it is not asserted.
+
+    def test_a_run_that_dies_keeps_its_full_reservation_and_a_rerun_sees_less_left(self):
         cdr = rd.load_machinery()
         cdr.apply = lambda args, **kw: (_ for _ in ()).throw(rd.Interrupted())
         with unittest.mock.patch.object(rd, 'load_machinery', lambda: cdr):
             code, rec = self.run_it()
         self.assertEqual((code, rec['result']), (6, 'INTERRUPTED'))
-        self.assertTrue(self.marker().exists())
-        self.wipe_evidence()
-        self.assertEqual(self.run_it()[1]['result'], 'REFUSED')
-
-    def test_an_unreadable_or_odd_record_refuses(self):
-        marker = self.marker()
-        marker.parent.mkdir(parents=True)
-        for make in (lambda: marker.mkdir(), lambda: os.symlink('/nonexistent', marker), lambda: marker.write_text('{broken')):
-            make()
-            before = self.names()
-            code, rec = self.run_it()
-            self.assertEqual((code, rec['result']), (2, 'REFUSED'))
-            self.assertEqual(self.names(), before)
-            self.wipe_evidence()
-            if marker.is_dir() and not marker.is_symlink():
-                marker.rmdir()
-            else:
-                marker.unlink()
-
-    def test_a_marker_that_cannot_be_created_refuses_before_deleting(self):
-        real = os.open
-
-        def deny(path, *a, **kw):
-            if str(path).endswith('deps-consumed-%s.json' % rd.AUTHORIZATION_ID) and a and a[0] & os.O_CREAT:
-                raise PermissionError(13, 'denied')
-            return real(path, *a, **kw)
-        before = self.names()
-        with unittest.mock.patch.object(rd.os, 'open', deny):
-            code, rec = self.run_it()
-        self.assertEqual((code, rec['result']), (2, 'REFUSED'))
-        self.assertIn('one-shot', rec['reason'])
-        self.assertEqual(self.names(), before)
-
-    def test_a_dry_run_leaves_no_marker_and_can_follow_a_consumed_run(self):
-        self.assertEqual(self.run_it(dry_run=True)[1]['result'], 'DONE')
-        self.assertFalse(self.marker().exists())
+        left = self.ledger()['charges'][-1]
+        self.assertEqual((left['status'], left['charged_bytes']), ('reserved', None))
+        self.assertGreater(left['reserved_bytes'], 0)
+        self.assertEqual(rd.remaining_bytes(self.ledger()), 60 * 2 ** 30 - round(36.6 * 2 ** 30) - left['reserved_bytes'])
         self.wipe_evidence()
         self.assertEqual(self.run_it()[1]['result'], 'DONE')
-        self.wipe_evidence()
-        self.assertEqual(self.run_it(dry_run=True)[1]['result'], 'DONE')
+        self.assertEqual([c['status'] for c in self.ledger()['charges']], ['finalized', 'reserved', 'finalized'])
 
-    def test_a_refusal_before_the_deletion_ran_does_not_spend_the_allowance(self):
+    def test_an_unexpected_failure_after_the_reservation_also_stays_reserved(self):
+        cdr = rd.load_machinery()
+        cdr.apply = lambda args, **kw: (_ for _ in ()).throw(RuntimeError('boom'))
+        with unittest.mock.patch.object(rd, 'load_machinery', lambda: cdr):
+            self.assertEqual(self.run_it()[1]['result'], 'FAILED')
+        self.assertEqual(self.ledger()['charges'][-1]['status'], 'reserved')
+
+    def test_concurrent_reservations_never_exceed_the_remaining_allowance(self):
+        import threading
+        results, gib = [], 2 ** 30
+
+        def worker(i):
+            try:
+                results.append(rd.reserve(str(self.out), 'w%d' % i, 10 * gib))
+            except rd.Refused:
+                results.append(0)
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        ledger = self.ledger()
+        self.assertEqual(sum(results), sum(c['reserved_bytes'] for c in ledger['charges'][1:]))
+        self.assertLessEqual(rd.spent_bytes(ledger), ledger['total_bytes'])
+        self.assertEqual(len(ledger['charges']), 1 + len([r for r in results if r]))
+
+    def test_finalize_never_goes_below_the_estimate_and_never_settles_a_foreign_or_settled_run(self):
+        reserved = rd.reserve(str(self.out), 'r1', 5 * 2 ** 30)
+        self.assertEqual(rd.finalize(str(self.out), 'r1', 1000, -50, 'e.json'), 1000)        # a negative measurement is ignored
+        self.assertEqual(self.ledger()['charges'][-1]['reserved_bytes'], reserved)
+        rd.reserve(str(self.out), 'r2', 5 * 2 ** 30)
+        self.assertEqual(rd.finalize(str(self.out), 'r2', 1000, 4000, 'e.json'), 4000)       # the measurement can exceed the estimate
+        with self.assertRaises(rd.Refused):
+            rd.finalize(str(self.out), 'r1', 1, 1, 'e.json')                                  # already settled
+        with self.assertRaises(rd.Refused):
+            rd.finalize(str(self.out), 'nobody', 1, 1, 'e.json')
+
+    def test_a_clean_refusal_before_anything_was_unlinked_is_settled_at_zero(self):
         import fcntl
         fd = os.open(os.path.join(self.target, 'debug/.cargo-lock'), os.O_RDONLY)
         self.addCleanup(os.close, fd)
@@ -313,27 +389,156 @@ class OneShot(Base):
         real = cdr.apply
 
         def lock_then_apply(args, **kw):
-            fcntl.flock(fd, fcntl.LOCK_EX)            # a build starts between the last check and the deletion step
+            fcntl.flock(fd, fcntl.LOCK_EX)
             return real(args, **kw)
         cdr.apply = lock_then_apply
         with unittest.mock.patch.object(rd, 'load_machinery', lambda: cdr):
             code, rec = self.run_it()
         self.assertEqual((code, rec['result']), (2, 'REFUSED'))
-        self.assertFalse(self.marker().exists())
+        self.assertEqual((self.ledger()['charges'][-1]['status'], self.ledger()['charges'][-1]['charged_bytes']), ('finalized', 0))
         self.assertIn('rootless-%s.rlib' % H, self.names())
 
-    def test_the_marker_is_created_before_anything_is_unlinked(self):
-        cdr = rd.load_machinery()
-        real = cdr.apply
-        seen = {}
+    def test_under_one_gib_remaining_refuses_before_classifying_or_reserving(self):
+        before = self.names()
+        with unittest.mock.patch.object(rd, 'SEED_CHARGED_GIB', 59.5):
+            code, rec = self.run_it()
+        self.assertEqual((code, rec['result']), (2, 'REFUSED'))
+        self.assertIn('left', rec['reason'])
+        self.assertNotIn('partitions_done', rec)
+        self.assertEqual(self.names(), before)
+        self.assertFalse(self.ledger_file().exists())
 
-        def spy(args, **kw):
-            seen['marker'] = self.marker().exists()
-            return real(args, **kw)
-        cdr.apply = spy
-        with unittest.mock.patch.object(rd, 'load_machinery', lambda: cdr):
-            self.run_it()
-        self.assertTrue(seen['marker'])
+    def test_a_ledger_that_became_exhausted_refuses_at_the_reservation(self):
+        rd.reserve(str(self.out), 'r1', 100 * 2 ** 30)                 # takes everything that is left
+        with self.assertRaises(rd.Refused):
+            rd.reserve(str(self.out), 'r2', 2 ** 30)
+        self.assertEqual(len(self.ledger()['charges']), 2)
+
+    def test_a_dry_run_writes_no_ledger(self):
+        self.assertEqual(self.run_it(dry_run=True)[1]['result'], 'DONE')
+        self.assertFalse(self.ledger_file().exists())
+
+    def test_a_tampered_or_foreign_ledger_refuses(self):
+        rd.reserve(str(self.out), 'r1', 2 ** 30)
+        good = self.ledger()
+        for bad in ({**good, 'total_bytes': 120 * 2 ** 30}, {**good, 'authorization': 'x'}, {**good, 'charges': 'nope'},
+                    {**good, 'charges': [{'run_id': 'a', 'status': 'weird', 'reserved_bytes': 1}]},
+                    {**good, 'charges': [{'run_id': 'a', 'status': 'finalized', 'charged_bytes': -1}]}):
+            self.ledger_file().write_text(json.dumps(bad))
+            before = self.names()
+            code, rec = self.run_it()
+            self.assertEqual((code, rec['result']), (2, 'REFUSED'), rec)
+            self.assertEqual(self.names(), before)
+            self.wipe_evidence()
+        self.ledger_file().write_text('{broken')
+        self.assertEqual(self.run_it()[1]['result'], 'REFUSED')
+
+    def test_the_ledger_is_replaced_atomically_with_file_and_directory_synced(self):
+        synced = []
+        real = os.fsync
+        with unittest.mock.patch.object(rd.os, 'fsync', lambda fd: (synced.append(os.fstat(fd).st_mode), real(fd))[1]):
+            rd.reserve(str(self.out), 'r1', 2 ** 30)
+        import stat
+        self.assertTrue(any(stat.S_ISDIR(m) for m in synced) and any(stat.S_ISREG(m) for m in synced))
+        self.assertEqual(oct(self.ledger_file().stat().st_mode & 0o777), '0o600')
+        self.assertEqual([p.name for p in self.out.iterdir() if '.tmp.' in p.name], [])
+
+    def test_the_cumulative_arithmetic_matches_the_founder_figures(self):
+        self.assertEqual((rd.CAP_GIB, rd.SEED_CHARGED_GIB, rd.MIN_REMAINING_GIB), (60.0, 36.6, 1.0))
+        self.assertAlmostEqual(rd.CAP_GIB - rd.SEED_CHARGED_GIB, 23.4)
+
+
+class LedgerLoss(Base):
+    """A deleted ledger must fail closed: it is reseeded only when nothing shows a real run happened."""
+    def ledger_file(self):
+        return self.out / ('deps-budget-%s.json' % rd.AUTHORIZATION_ID)
+
+    def test_a_ledger_deleted_after_a_run_refuses_the_next_run(self):
+        self.assertEqual(self.run_it()[1]['result'], 'DONE')
+        self.ledger_file().unlink()
+        for f in self.out.glob('deps-evidence-*.json'):
+            f.unlink()                       # even with the evidence gone, the lock file shows a ledger existed
+        self.crate('later', 'b' * 16, None)
+        before = self.names()
+        code, rec = self.run_it()
+        self.assertEqual((code, rec['result']), (2, 'REFUSED'), rec)
+        self.assertIn('reconstruct', rec['reason'])
+        self.assertEqual(self.names(), before)
+        self.assertFalse(self.ledger_file().exists())
+
+    def test_a_ledger_deleted_with_the_lock_file_is_still_caught_by_the_evidence(self):
+        self.assertEqual(self.run_it()[1]['result'], 'DONE')
+        self.ledger_file().unlink()
+        (self.out / ('deps-budget-%s.lock' % rd.AUTHORIZATION_ID)).unlink()
+        self.crate('later', 'b' * 16, None)
+        before = self.names()
+        code, rec = self.run_it()
+        self.assertEqual((code, rec['result']), (2, 'REFUSED'), rec)
+        self.assertIn('reconstruct', rec['reason'])
+        self.assertEqual(self.names(), before)
+
+    def test_a_fresh_seed_still_works_next_to_the_seed_evidence_a_dry_run_and_a_refusal(self):
+        (self.out / rd.SEED_EVIDENCE).write_text(json.dumps({'result': 'DONE', 'dry_run': False, 'reserved_gib': 1}))
+        (self.out / 'deps-evidence-20261210T000001Z.json').write_text(json.dumps({'result': 'DONE', 'dry_run': True}))
+        (self.out / 'deps-evidence-20261210T000002Z.json').write_text(json.dumps({'result': 'REFUSED', 'dry_run': False}))
+        (self.out / 'deps-evidence-20261210T000003Z.json').write_text(json.dumps({'result': 'FAILED', 'dry_run': False, 'reason': 'early'}))
+        self.assertEqual(rd.prior_run_evidence(str(self.out)), [])
+        self.assertEqual(self.run_it()[1]['result'], 'DONE')
+
+    def test_real_run_evidence_blocks_a_reseed(self):
+        for i, rec in enumerate(({'result': 'DONE', 'dry_run': False}, {'result': 'INTERRUPTED', 'dry_run': False},
+                                 {'result': 'FAILED', 'dry_run': False, 'apply_output': []})):
+            name = self.out / ('deps-evidence-20261210T00010%dZ.json' % i)
+            name.write_text(json.dumps(rec))
+            before = self.names()
+            code, run = self.run_it()
+            self.assertEqual((code, run['result']), (2, 'REFUSED'), run)
+            self.assertIn('reconstruct', run['reason'])
+            self.assertEqual(self.names(), before)
+            self.assertFalse(self.ledger_file().exists())
+            for f in self.out.glob('deps-evidence-*.json'):
+                f.unlink()
+
+    def test_unreadable_evidence_refuses_the_seeding(self):
+        for make in (lambda p: p.write_text('{broken'), lambda p: p.write_text('[]'), lambda p: p.mkdir()):
+            path = self.out / 'deps-evidence-20261210T000200Z.json'
+            make(path)
+            code, rec = self.run_it()
+            self.assertEqual((code, rec['result']), (2, 'REFUSED'), rec)
+            self.assertFalse(self.ledger_file().exists())
+            if path.is_dir():
+                path.rmdir()
+            else:
+                path.unlink()
+            for f in self.out.glob('deps-evidence-2026121*Z.json'):
+                f.unlink()
+
+    def test_the_lock_file_replaced_mid_wait_is_detected(self):
+        lock = self.out / ('deps-budget-%s.lock' % rd.AUTHORIZATION_ID)
+        real = rd.fcntl.flock
+
+        def swap_then_lock(fd, how):
+            lock.unlink()                    # deleted between the open and the lock: the held fd no longer is the file at the path
+            lock.write_text('')
+            return real(fd, how)
+        with unittest.mock.patch.object(rd.fcntl, 'flock', swap_then_lock):
+            with self.assertRaises(rd.Refused):
+                with rd.ledger_lock(str(self.out)):
+                    self.fail('must not run under a replaced lock file')
+
+    def test_a_stale_temp_file_never_blocks_a_write(self):
+        (self.out / ('deps-budget-%s.json.tmp.%d' % (rd.AUTHORIZATION_ID, os.getpid()))).write_text('stale')
+        rd.reserve(str(self.out), 'r1', 2 ** 30)
+        self.assertEqual(len(self.ledger()['charges']), 2)
+
+
+class AllowlistPin(unittest.TestCase):
+    def test_the_allowlist_pins_this_exact_wrapper(self):
+        da_spec = spec_from_file_location('da_pin', ROOT / 'scripts/disk-admission.py')
+        da = module_from_spec(da_spec)
+        da_spec.loader.exec_module(da)
+        entry = da.MAINTENANCE_ALLOWLIST['reclaim-shared-deps']
+        self.assertEqual(entry['sha256'], hashlib.sha256(SCRIPT.read_bytes()).hexdigest())
 
 
 class Productive(Base):
@@ -343,16 +548,13 @@ class Productive(Base):
         for p in self.deps.iterdir():
             os.utime(p, (OLD, OLD))
 
-    def marker(self):
-        return Path(self.home, '.cache/coding-agent-environment/reclaim/deps-consumed-%s.json' % rd.AUTHORIZATION_ID)
-
     def test_a_plan_under_one_gib_refuses_without_spending_the_allowance(self):
         before = self.names()
         code, rec = self.run_it()
         self.assertEqual((code, rec['result']), (2, 'REFUSED'))
         self.assertIn('unproductive', rec['reason'])
         self.assertIn('planned_gib', self.evidence())
-        self.assertFalse(self.marker().exists())
+        self.assertFalse((self.out / ('deps-budget-%s.json' % rd.AUTHORIZATION_ID)).exists())
         self.assertEqual(self.names(), before)
 
     def test_a_dry_run_reports_the_plan_even_when_it_is_small(self):
@@ -363,9 +565,9 @@ class Productive(Base):
     def test_a_plan_over_the_threshold_runs(self):
         with unittest.mock.patch.object(rd, 'MIN_PRODUCTIVE_GIB', 0.00001):
             self.assertEqual(self.run_it()[1]['result'], 'DONE')
-        self.assertTrue(self.marker().exists())
+        self.assertEqual(len(self.ledger()['charges']), 2)
 
-    def test_the_marker_directory_is_synced(self):
+    def test_the_ledger_directory_is_synced(self):
         synced = []
         real = os.fsync
         with unittest.mock.patch.object(rd, 'MIN_PRODUCTIVE_GIB', 0.0), \
