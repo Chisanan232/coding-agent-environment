@@ -212,5 +212,104 @@ class IsolatedMode(Base):
         self.assertEqual(rd.resolve_paths(self.env, False)[0], self.home)
 
 
+class OneShot(Base):
+    """The 60 GiB is a total: a durable marker is created before the first unlink."""
+    def marker(self):
+        return Path(self.home, '.cache/coding-agent-environment/reclaim/deps-consumed-%s.json' % rd.AUTHORIZATION_ID)
+
+    def wipe_evidence(self):
+        for f in Path(self.home, '.cache').rglob('deps-evidence-*.json'):
+            f.unlink()
+
+    def test_a_second_execute_run_is_refused_and_deletes_nothing(self):
+        self.assertEqual(self.run_it()[1]['result'], 'DONE')
+        self.assertTrue(self.marker().exists())
+        self.assertEqual(oct(self.marker().stat().st_mode & 0o777), '0o600')
+        self.wipe_evidence()
+        self.crate('later', 'b' * 16, None)
+        before = self.names()
+        code, rec = self.run_it()
+        self.assertEqual((code, rec['result']), (2, 'REFUSED'))
+        self.assertIn('consumed', rec['reason'])
+        self.assertEqual(self.names(), before)
+
+    def test_an_interrupted_run_counts_as_spent(self):
+        cdr = rd.load_machinery()
+        cdr.apply = lambda args, **kw: (_ for _ in ()).throw(rd.Interrupted())
+        with unittest.mock.patch.object(rd, 'load_machinery', lambda: cdr):
+            code, rec = self.run_it()
+        self.assertEqual((code, rec['result']), (6, 'INTERRUPTED'))
+        self.assertTrue(self.marker().exists())
+        self.wipe_evidence()
+        self.assertEqual(self.run_it()[1]['result'], 'REFUSED')
+
+    def test_an_unreadable_or_odd_record_refuses(self):
+        marker = self.marker()
+        marker.parent.mkdir(parents=True)
+        for make in (lambda: marker.mkdir(), lambda: os.symlink('/nonexistent', marker), lambda: marker.write_text('{broken')):
+            make()
+            before = self.names()
+            code, rec = self.run_it()
+            self.assertEqual((code, rec['result']), (2, 'REFUSED'))
+            self.assertEqual(self.names(), before)
+            self.wipe_evidence()
+            if marker.is_dir() and not marker.is_symlink():
+                marker.rmdir()
+            else:
+                marker.unlink()
+
+    def test_a_marker_that_cannot_be_created_refuses_before_deleting(self):
+        real = os.open
+
+        def deny(path, *a, **kw):
+            if str(path).endswith('deps-consumed-%s.json' % rd.AUTHORIZATION_ID) and a and a[0] & os.O_CREAT:
+                raise PermissionError(13, 'denied')
+            return real(path, *a, **kw)
+        before = self.names()
+        with unittest.mock.patch.object(rd.os, 'open', deny):
+            code, rec = self.run_it()
+        self.assertEqual((code, rec['result']), (2, 'REFUSED'))
+        self.assertIn('one-shot', rec['reason'])
+        self.assertEqual(self.names(), before)
+
+    def test_a_dry_run_leaves_no_marker_and_can_follow_a_consumed_run(self):
+        self.assertEqual(self.run_it(dry_run=True)[1]['result'], 'DONE')
+        self.assertFalse(self.marker().exists())
+        self.wipe_evidence()
+        self.assertEqual(self.run_it()[1]['result'], 'DONE')
+        self.wipe_evidence()
+        self.assertEqual(self.run_it(dry_run=True)[1]['result'], 'DONE')
+
+    def test_a_refusal_before_the_deletion_ran_does_not_spend_the_allowance(self):
+        import fcntl
+        fd = os.open(os.path.join(self.target, 'debug/.cargo-lock'), os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        cdr = rd.load_machinery()
+        real = cdr.apply
+
+        def lock_then_apply(args, **kw):
+            fcntl.flock(fd, fcntl.LOCK_EX)            # a build starts between the last check and the deletion step
+            return real(args, **kw)
+        cdr.apply = lock_then_apply
+        with unittest.mock.patch.object(rd, 'load_machinery', lambda: cdr):
+            code, rec = self.run_it()
+        self.assertEqual((code, rec['result']), (2, 'REFUSED'))
+        self.assertFalse(self.marker().exists())
+        self.assertIn('rootless-%s.rlib' % H, self.names())
+
+    def test_the_marker_is_created_before_anything_is_unlinked(self):
+        cdr = rd.load_machinery()
+        real = cdr.apply
+        seen = {}
+
+        def spy(args, **kw):
+            seen['marker'] = self.marker().exists()
+            return real(args, **kw)
+        cdr.apply = spy
+        with unittest.mock.patch.object(rd, 'load_machinery', lambda: cdr):
+            self.run_it()
+        self.assertTrue(seen['marker'])
+
+
 if __name__ == '__main__':
     unittest.main()
