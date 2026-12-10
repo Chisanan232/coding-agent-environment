@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Recurring disk-pressure policy for the one authorized class of regenerable build cache (SPE-217, ADR 0017 revision 19).
+"""Recurring disk-pressure policy for the one authorized class of regenerable build cache (SPE-217, ADR 0017 revision 17 addendum).
 
 `tick` reads free space once (`df -k`, no tree walk), appends a sample, and below the maintenance threshold submits at most one
 allowlisted reclaim of ~/.cargo/shared-target/debug/incremental through scripts/heavy-run (class `maintenance`), under cooldowns.
@@ -8,7 +8,7 @@ Anything broader than that one class is report-only and needs its own explicit a
 
 Test hooks (CAE_LIFECYCLE_TEST_ROOT, _DF_KB, _NOW, _HEAVY_RUN) are honored only when the interpreter is NOT isolated; the launchd agent
 runs `python3 -I`, so it never honors them, whatever the environment says."""
-import argparse, fcntl, json, os, pwd, subprocess, sys, tempfile, time
+import argparse, fcntl, json, math, os, pwd, subprocess, sys, tempfile, time
 from pathlib import Path
 
 GIB = 1024 ** 3
@@ -28,6 +28,10 @@ LABEL = 'com.coding-agent-environment.disk-lifecycle'
 HEAVY_LABEL = 'ncc-lifecycle-incremental'
 DF = '/bin/df'
 VOLUME = '/System/Volumes/Data'
+
+
+FUTURE_SLACK_S = 300
+REFUSED_EXIT = 77   # heavy-run: refused by the queue (for example the allowlist entry has expired)
 
 
 class StateCorrupt(Exception):
@@ -84,8 +88,13 @@ def free_bytes(hooks):
     return int(out.split('\n')[1].split()[3]) * 1024
 
 
-def read_state(state_dir):
-    """The state dict ({} when absent). Raises StateCorrupt on anything unreadable or malformed: the caller must then take no action."""
+def _finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def read_state(state_dir, now=None):
+    """The state dict ({} when absent). Raises StateCorrupt on anything unreadable, malformed, non-finite or from the future: the caller must then take no action."""
+    now = time.time() if now is None else now
     path = os.path.join(state_dir, 'state.json')
     try:
         with open(path) as handle:
@@ -95,9 +104,13 @@ def read_state(state_dir):
     except (OSError, ValueError) as exc:
         raise StateCorrupt(type(exc).__name__)
     attempts = data.get('attempts') if isinstance(data, dict) else None
-    if not isinstance(attempts, list) or not all(isinstance(a, dict) and isinstance(a.get('ts'), (int, float)) and isinstance(a.get('result'), str)
-                                                 for a in attempts):
+    if not isinstance(attempts, list):
         raise StateCorrupt('malformed')
+    for a in attempts:
+        if not (isinstance(a, dict) and isinstance(a.get('result'), str) and _finite(a.get('ts')) and 0 < a['ts'] <= now + FUTURE_SLACK_S):
+            raise StateCorrupt('malformed')
+        if 'reclaimed_kb' in a and not (_finite(a['reclaimed_kb']) and a['reclaimed_kb'] >= 0):
+            raise StateCorrupt('malformed')
     return data
 
 
@@ -141,7 +154,7 @@ def next_eligible(state, tier, now):
     last = attempts[-1]
     done = [a for a in attempts if a['result'] == 'DONE']
     if last['result'] == 'REFUSED':
-        wait, why = REFUSED_RETRY_S, 'refused-retry'
+        wait, why = REFUSED_RETRY_S, 'refused-retry'   # a leftover PENDING attempt (crash or failed write) takes the normal cooldown below
     else:
         wait, why = COOLDOWN_S[tier], 'cooldown'
     if len(done) >= 2 and all(a.get('reclaimed_kb', 0) < SMALL_RECLAIM_KB for a in done[-2:]):
@@ -166,7 +179,14 @@ def parse_outcome(code, out):
         if isinstance(rec, dict) and rec.get('result') in ('DONE', 'REFUSED', 'FAILED', 'INTERRUPTED'):
             kb = rec.get('reclaimed_kb_by_df')
             return {'result': rec['result'], 'reclaimed_kb': kb if isinstance(kb, int) else 0, 'reason': str(rec.get('reason', ''))[:120]}
+    if code == REFUSED_EXIT:
+        return {'result': 'REFUSED', 'reclaimed_kb': 0, 'reason': 'queue-refused'}   # for example the allowlist entry expired
+    if code == 75:
+        return {'result': 'FAILED', 'reclaimed_kb': 0, 'reason': 'not-admitted'}
     return {'result': 'TIMEOUT' if code is None else 'FAILED', 'reclaimed_kb': 0, 'reason': 'no evidence' if code is not None else 'timeout'}
+
+
+WORKTREE_WARNING = 'script-in-linked-worktree: install the canonical checkout copy'
 
 
 def tick(dry_run=False, environ=None, isolated=None):
@@ -180,6 +200,9 @@ def tick(dry_run=False, environ=None, isolated=None):
         return 4, {'result': 'df-failed'}
     tier = tier_of(free)
     report = {'ts': int(now), 'free_bytes': free, 'tier': tier, 'action': 'none'}
+    in_worktree = (canonical / '.git').is_file()
+    if in_worktree:
+        report['warning'] = WORKTREE_WARNING
     if not dry_run:
         os.makedirs(state_dir, mode=0o700, exist_ok=True)
         lock = os.open(os.path.join(state_dir, 'lock'), os.O_RDWR | os.O_CREAT, 0o600)
@@ -192,9 +215,11 @@ def tick(dry_run=False, environ=None, isolated=None):
         if not dry_run:
             append_sample(state_dir, {'ts': int(now), 'free_bytes': free, 'tier': tier})
         if tier in ('ok', 'watch'):
+            if in_worktree and not dry_run:
+                note_warning(state_dir, now)
             return 0, report
         try:
-            state = read_state(state_dir)
+            state = read_state(state_dir, now)
         except StateCorrupt as exc:
             return 3, dict(report, action='state-corrupt', reason=str(exc))
         allowed_at, why = next_eligible(state, tier, now)
@@ -203,19 +228,45 @@ def tick(dry_run=False, environ=None, isolated=None):
         argv = action_argv(canonical, home, hooks)
         if dry_run:
             return 0, dict(report, action='would-run', command=argv)
+        # Record the attempt BEFORE running it: a crash, SIGKILL or failed write after the reclaim then still leaves a cooldown behind.
+        pending = {'result': 'PENDING', 'reclaimed_kb': 0, 'ts': int(now), 'tier': tier, 'free_before': free}
+        state['attempts'] = (state.get('attempts', []) + [pending])[-HISTORY_KEEP:]
+        if in_worktree:
+            state['warning'] = WORKTREE_WARNING
+        try:
+            write_state(state_dir, state)
+        except OSError:
+            return 5, dict(report, action='state-write-failed')   # fail closed: nothing was run
         code, out = _exec(argv, ACTION_TIMEOUT_S)
         outcome = parse_outcome(code, out)
         try:
             after = free_bytes(hooks)
         except Exception:
             after = None
-        attempt = dict(outcome, ts=int(now), tier=tier, free_before=free, free_after=after)
-        state['attempts'] = (state.get('attempts', []) + [attempt])[-HISTORY_KEEP:]
-        write_state(state_dir, state)
+        state['attempts'][-1] = dict(pending, **outcome, free_after=after)
+        for _ in range(2):   # the disk may be nearly full: try once more before leaving the PENDING record to stand
+            try:
+                write_state(state_dir, state)
+                break
+            except OSError:
+                continue
+        else:
+            return 5, dict(report, action='ran', outcome=outcome, warning='state-finalize-failed; the pending record stands')
         return 0, dict(report, action='ran', outcome=outcome)
     finally:
         if not dry_run:
             os.close(lock)
+
+
+def note_warning(state_dir, now):
+    try:
+        state = read_state(state_dir, now)
+        if state.get('warning') != WORKTREE_WARNING:
+            state.setdefault('attempts', [])
+            state['warning'] = WORKTREE_WARNING
+            write_state(state_dir, state)
+    except (StateCorrupt, OSError):
+        pass
 
 
 def status(environ=None, isolated=None):
@@ -224,10 +275,14 @@ def status(environ=None, isolated=None):
     free = free_bytes(hooks)
     tier = tier_of(free)
     rec = {'free_bytes': free, 'tier': tier, 'thresholds_gib': {'target': 200, 'maintenance': 160, 'priority': 140}}
+    if (Path(__file__).resolve().parent.parent / '.git').is_file():
+        rec['warning'] = WORKTREE_WARNING
     try:
-        state = read_state(state_dir)
+        state = read_state(state_dir, now)
         attempts = state.get('attempts', [])
         rec['last_attempt'] = attempts[-1] if attempts else None
+        if attempts and attempts[-1]['result'] == 'REFUSED' and attempts[-1].get('reason') == 'queue-refused':
+            rec['attention'] = 'allowlist expired/refused: the queue refused the reclaim job; renew the allowlist entry by a reviewed PR'
         if tier in ('maintenance', 'priority'):
             allowed_at, why = next_eligible(state, tier, now)
             rec['next_eligible_ts'], rec['next_eligible_reason'] = int(max(allowed_at, now)), why
