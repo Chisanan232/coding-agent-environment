@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""One-shot, founder-authorized (HORO-2679, 2026-12-08) reclaim of ~/.cargo/shared-target/debug/incremental.
-Runs as the allowlisted `maintenance` class of scripts/disk-admission.py (SPE-217): it is granted only while no queued job can use the
+"""Standing, founder-authorized (HORO-2679, 2026-12-08; recurring policy SPE-217, 2026-12-10) reclaim of the one class
+~/.cargo/shared-target/debug/incremental (regenerable build cache). scripts/disk-lifecycle.py may run it automatically; nothing else
+is covered. Runs as the allowlisted `maintenance` class of scripts/disk-admission.py (SPE-217): it is granted only while no queued job can use the
 target. Refuses on any doubt (symlink, non-exact path, foreign owner, an open file that a build uses, any failure of the open-file
 check) and never touches anything outside the one exact path. Always writes an evidence JSON (REFUSED, FAILED, INTERRUPTED or DONE).
 
