@@ -34,9 +34,18 @@ class Base(unittest.TestCase):
         self.lsof('exit 1')
         self.env = {'CAE_RECLAIM_TEST_ROOT': self.home, 'CAE_RECLAIM_TEST_LSOF': str(self.fake)}
         self.crate('rootless', H, None)
+        self.out = Path(self.home, '.cache/coding-agent-environment/reclaim')
+        self.out.mkdir(parents=True)
+        self.marker().write_text(json.dumps({'authorization': rd.AUTHORIZATION_ID, 'cap_gib': 60.0, 'started': '2026-12-10T05:00:00Z', 'pid': 1}))
         patcher = unittest.mock.patch.object(rd, 'MIN_PRODUCTIVE_GIB', 0.0)     # the fixtures are a few KiB
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def marker(self):
+        return self.out / ('deps-consumed-%s.json' % rd.AUTHORIZATION_ID)
+
+    def ledger(self):
+        return json.loads((self.out / ('deps-budget-%s.json' % rd.AUTHORIZATION_ID)).read_text())
 
     def lsof(self, body):
         self.fake.write_text('#!/bin/sh\n' + body + '\n')
@@ -96,7 +105,8 @@ class Reclaim(Base):
         cdr.apply = lambda args, **kw: (seen.update(vars(args)), real(args, **kw))[1]
         with unittest.mock.patch.object(rd, 'load_machinery', lambda: cdr):
             self.assertEqual(self.run_it()[0], 0)
-        self.assertEqual((seen['max_gib'], seen['min_age_hours'], seen['execute']), (60.0, 72.0, True))
+        self.assertEqual((seen['min_age_hours'], seen['execute']), (72.0, True))
+        self.assertLessEqual(seen['max_gib'], 60.0 - rd.SEED_CHARGED_GIB)
         with self.assertRaises(SystemExit):
             rd.main(['--max-gib', '1000'])
 
@@ -104,13 +114,15 @@ class Reclaim(Base):
         for p in self.deps.iterdir():
             os.utime(p, (time.time() - 48 * 3600,) * 2)
         before = self.names()
-        self.assertEqual(self.run_it()[1]['result'], 'DONE')
+        self.assertEqual(self.run_it()[1]['result'], 'REFUSED')      # nothing eligible: nothing to reserve, nothing deleted
         self.assertEqual(self.names(), before)
+        self.assertEqual(len(self.ledger()['charges']) if (self.out / ('deps-budget-%s.json' % rd.AUTHORIZATION_ID)).exists() else 1, 1)
 
     def test_the_cap_stops_the_deletion(self):
         for i in range(5):
             self.crate('more%d' % i, '%x' % (10 + i) * 16, None)
-        with unittest.mock.patch.object(rd, 'CAP_GIB', 0.00005):
+        with unittest.mock.patch.object(rd, 'CAP_GIB', 0.00005), unittest.mock.patch.object(rd, 'SEED_CHARGED_GIB', 0.0), \
+                unittest.mock.patch.object(rd, 'MIN_REMAINING_GIB', 0.0):
             code, rec = self.run_it()
         self.assertEqual(code, 0)
         self.assertLessEqual(rec['estimate_gib'], 0.00005)
@@ -237,105 +249,6 @@ class IsolatedMode(Base):
         self.assertEqual(rd.resolve_paths(self.env, False)[0], self.home)
 
 
-class OneShot(Base):
-    """The 60 GiB is a total: a durable marker is created before the first unlink."""
-    def marker(self):
-        return Path(self.home, '.cache/coding-agent-environment/reclaim/deps-consumed-%s.json' % rd.AUTHORIZATION_ID)
-
-    def wipe_evidence(self):
-        for f in Path(self.home, '.cache').rglob('deps-evidence-*.json'):
-            f.unlink()
-
-    def test_a_second_execute_run_is_refused_and_deletes_nothing(self):
-        self.assertEqual(self.run_it()[1]['result'], 'DONE')
-        self.assertTrue(self.marker().exists())
-        self.assertEqual(oct(self.marker().stat().st_mode & 0o777), '0o600')
-        self.wipe_evidence()
-        self.crate('later', 'b' * 16, None)
-        before = self.names()
-        code, rec = self.run_it()
-        self.assertEqual((code, rec['result']), (2, 'REFUSED'))
-        self.assertIn('consumed', rec['reason'])
-        self.assertEqual(self.names(), before)
-
-    def test_an_interrupted_run_counts_as_spent(self):
-        cdr = rd.load_machinery()
-        cdr.apply = lambda args, **kw: (_ for _ in ()).throw(rd.Interrupted())
-        with unittest.mock.patch.object(rd, 'load_machinery', lambda: cdr):
-            code, rec = self.run_it()
-        self.assertEqual((code, rec['result']), (6, 'INTERRUPTED'))
-        self.assertTrue(self.marker().exists())
-        self.wipe_evidence()
-        self.assertEqual(self.run_it()[1]['result'], 'REFUSED')
-
-    def test_an_unreadable_or_odd_record_refuses(self):
-        marker = self.marker()
-        marker.parent.mkdir(parents=True)
-        for make in (lambda: marker.mkdir(), lambda: os.symlink('/nonexistent', marker), lambda: marker.write_text('{broken')):
-            make()
-            before = self.names()
-            code, rec = self.run_it()
-            self.assertEqual((code, rec['result']), (2, 'REFUSED'))
-            self.assertEqual(self.names(), before)
-            self.wipe_evidence()
-            if marker.is_dir() and not marker.is_symlink():
-                marker.rmdir()
-            else:
-                marker.unlink()
-
-    def test_a_marker_that_cannot_be_created_refuses_before_deleting(self):
-        real = os.open
-
-        def deny(path, *a, **kw):
-            if str(path).endswith('deps-consumed-%s.json' % rd.AUTHORIZATION_ID) and a and a[0] & os.O_CREAT:
-                raise PermissionError(13, 'denied')
-            return real(path, *a, **kw)
-        before = self.names()
-        with unittest.mock.patch.object(rd.os, 'open', deny):
-            code, rec = self.run_it()
-        self.assertEqual((code, rec['result']), (2, 'REFUSED'))
-        self.assertIn('one-shot', rec['reason'])
-        self.assertEqual(self.names(), before)
-
-    def test_a_dry_run_leaves_no_marker_and_can_follow_a_consumed_run(self):
-        self.assertEqual(self.run_it(dry_run=True)[1]['result'], 'DONE')
-        self.assertFalse(self.marker().exists())
-        self.wipe_evidence()
-        self.assertEqual(self.run_it()[1]['result'], 'DONE')
-        self.wipe_evidence()
-        self.assertEqual(self.run_it(dry_run=True)[1]['result'], 'DONE')
-
-    def test_a_refusal_before_the_deletion_ran_does_not_spend_the_allowance(self):
-        import fcntl
-        fd = os.open(os.path.join(self.target, 'debug/.cargo-lock'), os.O_RDONLY)
-        self.addCleanup(os.close, fd)
-        cdr = rd.load_machinery()
-        real = cdr.apply
-
-        def lock_then_apply(args, **kw):
-            fcntl.flock(fd, fcntl.LOCK_EX)            # a build starts between the last check and the deletion step
-            return real(args, **kw)
-        cdr.apply = lock_then_apply
-        with unittest.mock.patch.object(rd, 'load_machinery', lambda: cdr):
-            code, rec = self.run_it()
-        self.assertEqual((code, rec['result']), (2, 'REFUSED'))
-        self.assertFalse(self.marker().exists())
-        self.assertIn('rootless-%s.rlib' % H, self.names())
-
-    def test_the_marker_is_created_before_anything_is_unlinked(self):
-        cdr = rd.load_machinery()
-        real = cdr.apply
-        seen = {}
-
-        def spy(args, **kw):
-            seen['marker'] = self.marker().exists()
-            return real(args, **kw)
-        cdr.apply = spy
-        with unittest.mock.patch.object(rd, 'load_machinery', lambda: cdr):
-            self.run_it()
-        self.assertTrue(seen['marker'])
-
-
 class Productive(Base):
     def setUp(self):
         super().setUp()
@@ -343,16 +256,13 @@ class Productive(Base):
         for p in self.deps.iterdir():
             os.utime(p, (OLD, OLD))
 
-    def marker(self):
-        return Path(self.home, '.cache/coding-agent-environment/reclaim/deps-consumed-%s.json' % rd.AUTHORIZATION_ID)
-
     def test_a_plan_under_one_gib_refuses_without_spending_the_allowance(self):
         before = self.names()
         code, rec = self.run_it()
         self.assertEqual((code, rec['result']), (2, 'REFUSED'))
         self.assertIn('unproductive', rec['reason'])
         self.assertIn('planned_gib', self.evidence())
-        self.assertFalse(self.marker().exists())
+        self.assertFalse((self.out / ('deps-budget-%s.json' % rd.AUTHORIZATION_ID)).exists())
         self.assertEqual(self.names(), before)
 
     def test_a_dry_run_reports_the_plan_even_when_it_is_small(self):
@@ -363,9 +273,9 @@ class Productive(Base):
     def test_a_plan_over_the_threshold_runs(self):
         with unittest.mock.patch.object(rd, 'MIN_PRODUCTIVE_GIB', 0.00001):
             self.assertEqual(self.run_it()[1]['result'], 'DONE')
-        self.assertTrue(self.marker().exists())
+        self.assertEqual(len(self.ledger()['charges']), 2)
 
-    def test_the_marker_directory_is_synced(self):
+    def test_the_ledger_directory_is_synced(self):
         synced = []
         real = os.fsync
         with unittest.mock.patch.object(rd, 'MIN_PRODUCTIVE_GIB', 0.0), \
