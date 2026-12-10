@@ -814,7 +814,7 @@ shared libraries, `.d` files or release artifacts; only files unmodified for 72 
 The allowlist pins this script only, so the script embeds the sha256 of the `cargo-deps-reclaim.py` it loads (hashed once, and those same bytes are executed). Unlike the
 incremental script, a missing `debug/.cargo-lock` refuses (the deletion step requires a lock to prove no build runs), and any open path under `debug/deps` refuses; the check
 runs before classification and again before the deletion. The 60 GiB is a total: an execute run creates a private O_EXCL marker bound to the authorization id before the first unlink and
-refuses when it exists, so reruns and interrupted runs cannot spend it twice; the marker is released only when the deletion step refused before it ran. Every run writes
+refuses when it exists, so reruns and interrupted runs cannot spend it twice; the marker is released only when the deletion step refused before it ran. A plan under 1 GiB refuses before the marker is created (the evidence records the plan size), so an unproductive run does not spend the allowance. A library artifact (`libfoo-H.rlib`/`.rmeta`) is paired with rustc's lib-stripped dep-info `foo-H.d`; a missing or unreadable `.d` keeps the file. Every run writes
 `deps-evidence-*.json`.
 
 ## Revision 18: `python-gate` workload class and pytest/mypy classification (SPE-216)
