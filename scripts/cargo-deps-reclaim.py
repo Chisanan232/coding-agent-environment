@@ -64,17 +64,23 @@ def kind_of(rest):
     return 'dylib' if rest in ('dylib', 'so') else 'other'
 
 
-def recorded_roots(path):
-    """Distinct CARGO_MANIFEST_DIR values in one .d file (bounded read; unreadable means no evidence)."""
+def read_roots(path):
+    """(roots, readable): the distinct CARGO_MANIFEST_DIR values in one .d file. `readable` is False when the file could not be
+    read in full within the bound, which is no evidence either way."""
     try:
         with open(path, 'rb') as handle:
             raw = handle.read(D_READ_LIMIT + 1)
     except OSError:
-        return set()
+        return set(), False
     if len(raw) > D_READ_LIMIT:
-        return set()                      # a line cut at the limit could be a partial path that looks absent: no evidence
+        return set(), False               # a line cut at the limit could be a partial path that looks absent: no evidence
     text = raw.decode('utf-8', 'replace')
-    return {line[len(ROOT_LINE):].strip() for line in text.splitlines() if line.startswith(ROOT_LINE)}
+    return {line[len(ROOT_LINE):].strip() for line in text.splitlines() if line.startswith(ROOT_LINE)}, True
+
+
+def recorded_roots(path):
+    """Distinct CARGO_MANIFEST_DIR values in one .d file (bounded read; unreadable means no evidence)."""
+    return read_roots(path)[0]
 
 
 def valid_prefix(prefix):
@@ -181,8 +187,20 @@ def load_private(path):
     return Path(path).read_text()
 
 
-def plan_paths(state):
-    return state / 'progress.json', state / 'obsolete.jsonl'
+VERDICTS = ('obsolete', 'no-recorded-root')
+
+
+def plan_paths(state, verdict='obsolete'):
+    """The classification progress and the plan file. The default verdict keeps its original file name; the opt-in
+    `no-recorded-root` verdict (SPE-217) has its own plan file so the two kinds of plan can never be mixed."""
+    return state / 'progress.json', state / ('obsolete.jsonl' if verdict == 'obsolete' else 'no-recorded-root.jsonl')
+
+
+def group_without_root(deps, stem, digest):
+    """True only when the group's `.d` file exists, is read in full, and records no CARGO_MANIFEST_DIR: the artifact then names no
+    source root. A missing, unreadable or oversized `.d` is doubt, not absence."""
+    roots, readable = read_roots(os.path.join(deps, '%s-%s.d' % (stem, digest)))
+    return readable and not roots
 
 
 def load_progress(state, deps):
@@ -196,7 +214,7 @@ def load_progress(state, deps):
     return progress
 
 
-def classify_partition(deps, digit, prefixes, deadline, out_lines):
+def classify_partition(deps, digit, prefixes, deadline, out_lines, verdict='obsolete'):
     """Classify every file whose hash starts with `digit`. Returns (seen, keep-by-reason bytes, completed)."""
     groups = collections.defaultdict(list)
     with os.scandir(deps) as entries:
@@ -216,6 +234,15 @@ def classify_partition(deps, digit, prefixes, deadline, out_lines):
         if key not in root_cache:
             root_cache[key] = verdict_for(roots, prefixes)
         group_verdict = root_cache[key]
+        if verdict == 'no-recorded-root':
+            # Only a group whose own .d was read in full and records no root qualifies; a missing or unreadable .d is doubt, and a
+            # group that records a root is not "no-recorded-root" whatever happened to that root.
+            if group_without_root(deps, stem, digest):
+                group_verdict, roots = 'obsolete', {''}      # 'obsolete' here only means "eligible for this plan"
+            elif roots:
+                group_verdict = 'keep:has-recorded-root'
+            else:
+                group_verdict = 'keep:no-d-evidence'
         for name, rest in files:
             kind = kind_of(rest)
             try:
@@ -241,6 +268,7 @@ def classify_partition(deps, digit, prefixes, deadline, out_lines):
 
 
 def classify(args):
+    verdict = getattr(args, 'verdict', 'obsolete')
     deps = str(check_target(args.deps)[0] / 'deps')
     state = private_state(state_dir(args.state), create=True)
     prefixes = tuple(args.prefix) if args.prefix else DEFAULT_PREFIXES
@@ -248,23 +276,26 @@ def classify(args):
     if bad:
         raise SystemExit('refusing: prefix must be an absolute normalised path at least two levels deep: %s' % bad[0])
     if args.reset:
-        for path in plan_paths(state):
+        for path in plan_paths(state, verdict):
             if path.exists():
                 load_private(path)           # only removes files this tool wrote (private, regular, ours)
                 path.unlink()
     progress = load_progress(state, deps)
+    if progress['done'] and progress.get('verdict', 'obsolete') != verdict:
+        raise SystemExit('refusing: this classification used the %s verdict; run classify --reset to redo it' % progress.get('verdict', 'obsolete'))
+    progress['verdict'] = verdict
     if progress['done'] and progress.get('prefixes') != sorted(prefixes):
         raise SystemExit('refusing: this classification used a different --prefix set; run classify --reset to redo it')
     progress['prefixes'] = sorted(prefixes)
     deadline = time.monotonic() + args.max_seconds
-    obsolete_file = plan_paths(state)[1]
+    obsolete_file = plan_paths(state, verdict)[1]
     for digit in '0123456789abcdef':
         if digit in progress['done']:
             continue
         if time.monotonic() > deadline:
             break
         lines = []
-        seen, keep, complete = classify_partition(deps, digit, prefixes, deadline, lines)
+        seen, keep, complete = classify_partition(deps, digit, prefixes, deadline, lines, verdict)
         if not complete:
             print('time budget reached inside partition %s; it is redone on the next run' % digit)
             break
@@ -282,8 +313,8 @@ def classify(args):
     return report_progress(progress, state)
 
 
-def read_plan(state):
-    text = load_private(plan_paths(state)[1]) or ''
+def read_plan(state, verdict='obsolete'):
+    text = load_private(plan_paths(state, verdict)[1]) or ''
     seen, out = set(), []
     for line in text.splitlines():
         if not line:
@@ -315,7 +346,7 @@ def dedup_bytes(entries):
 
 
 def report_progress(progress, state):
-    entries = read_plan(state)
+    entries = read_plan(state, progress.get('verdict', 'obsolete'))
     ready = eligible(entries, time.time(), 86400)
     print('partitions done: %d/16, files seen: %d' % (len(progress['done']), progress['seen']))
     print('obsolete files: %d; fully-removable (all hard links inside the set, >24h old): %d' % (len(entries), len(ready)))
@@ -374,7 +405,8 @@ def apply(args, free_fn=None):
     oldest = min(progress.get('done_at', {}).values(), default=progress['started'])
     if time.time() - oldest > PLAN_MAX_AGE_S:
         raise SystemExit('refusing: part of the classification is older than 7 days; run classify --reset to redo it')
-    entries = read_plan(state)
+    verdict = progress.get('verdict', 'obsolete')
+    entries = read_plan(state, verdict)
     now = time.time()
     ready = eligible(entries, now, args.min_age_hours * 3600)
     planned = collections.Counter(e['ino'] for e in entries)
@@ -401,6 +433,9 @@ def apply(args, free_fn=None):
                 or planned[entry['ino']] != st.st_nlink or int(st.st_mtime) != entry['mtime']
                 or time.time() - st.st_mtime < args.min_age_hours * 3600):
             return False
+        if verdict == 'no-recorded-root':
+            match = GROUP.match(entry['name'])
+            return bool(match) and group_without_root(deps, match.group('stem'), match.group('hash'))
         prefix = prefix_of(entry['root'], prefixes)
         return prefix is not None and probe_root(entry['root'], prefix) == 'absent'
 
@@ -489,6 +524,8 @@ def main(argv=None):
             p.add_argument('--max-seconds', type=int, default=300)
             p.add_argument('--prefix', action='append')
             p.add_argument('--reset', action='store_true', help='discard the stored classification and redo it')
+            p.add_argument('--verdict', choices=VERDICTS, default='obsolete',
+                           help='no-recorded-root plans groups whose .d records no source root (SPE-217); default: obsolete')
         if name == 'apply':
             p.add_argument('--execute', action='store_true')
             p.add_argument('--batch-gib', type=float, default=2.0)
