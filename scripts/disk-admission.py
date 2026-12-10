@@ -756,11 +756,14 @@ MAINTENANCE_CLASS = 'maintenance'
 MAINTENANCE_WAIT_S = 2 * 3600       # the longest an ordinary same-key entry can be held back by one waiting maintenance entry
 _MAINTENANCE_DIR = Path(__file__).resolve().parent / 'maintenance'
 MAINTENANCE_ALLOWLIST = {
+    # STANDING entry (SPE-217, founder-approved 2026-12-10) for exactly one class: the regenerable shared-target debug/incremental cache.
+    # scripts/disk-lifecycle.py submits it under cooldowns when free space is low; the script itself refuses while any build can use it.
+    # Nothing broader is inherited from this entry. Bounded re-review: it lapses at not_after (90 days) unless a reviewed PR renews it.
     'reclaim-shared-incremental': {
         'argv': ['/usr/bin/python3', '-I', str(_MAINTENANCE_DIR / 'reclaim-shared-incremental.py')],
-        'sha256': '665e1cf9fd309e29e84d55538f1ce2a21bf35d423deff9b40a6b886a916f1ba4',
+        'sha256': '9a61eb02e4792bca3d7d1ffaab38db350dc0547bbe3d36f11f3f4c29742c8e32',
         'target': '.cargo/shared-target',          # relative to the account home
-        'not_after': '2026-12-12T00:00:00Z',
+        'not_after': '2027-03-10T00:00:00Z',
         'max_ttl_s': 3600,
     },
     # One-shot, founder-authorized bounded reclaim of shared-target debug/deps (HORO-2679 comment 32228). Not a recurring policy: it ends

@@ -642,7 +642,7 @@ When free space is a little under the floor of the entries at the head of the qu
 reservation) can use its exclusion key. Ordinary entries on that key are held back (`maintenance-drain`, at most 2 h) while it waits or runs; entries on other keys keep strict FIFO.
 
 Only entries of `MAINTENANCE_ALLOWLIST` in `scripts/disk-admission.py` qualify: the exact argv, the script's pinned sha256, a `not_after` deadline. A direct `run` or `reserve`
-refuses the class, as does `--class auto`. The reclaim of `~/.cargo/shared-target/debug/incremental` (expires 2026-12-12) is submitted with:
+refuses the class, as does `--class auto`. The reclaim of `~/.cargo/shared-target/debug/incremental` (a standing entry, re-review by 2027-03-10; see "Disk lifecycle policy" below) is submitted with:
 
 ```bash
 scripts/heavy-run --label ncc-reclaim-maint --class maintenance --bytes 1 --cargo-target-dir ~/.cargo/shared-target --ticket SPE-217 -- /usr/bin/python3 -I <checkout>/scripts/maintenance/reclaim-shared-incremental.py
@@ -660,6 +660,27 @@ A second allowlist entry runs `/usr/bin/python3 -I <checkout>/scripts/maintenanc
 in `debug/deps`, never executables, `.d` files, release artifacts or `private-target-H-bdcca94a7`, refused while a build holds its lock or any path under `debug/deps` is open (open proc-macro `.dylib`/`.so` and `.d` files are ignored: this job never deletes them), and the
 entry expires 2026-12-12T00:00:00Z. Evidence: `deps-evidence-*.json` in the same directory. `scripts/maintenance/reclaim-shared-deps.py --dry-run` classifies and reports only (not
 allowlisted, so it runs directly, and it writes no ledger). Reverting the allowlist commit is the rollback.
+
+## Disk lifecycle policy (SPE-217, ADR 0017 revision 17 addendum)
+
+A recurring, deliberately small policy for one class of artifact. `scripts/disk-lifecycle.py` (stdlib only; `tick`, `status`, `plist`) uses existing infrastructure: one `df -k /System/Volumes/Data`
+read per tick (no `du`, no tree walk), and `heavy-run --class maintenance` for the action.
+
+| Free space | Tier | Behaviour |
+|---|---|---|
+| 200 GiB or more | ok | sample only (operational headroom target) |
+| 160 to 200 GiB | watch | sample only |
+| 140 to 160 GiB | maintenance | one reclaim attempt, then 12 h cooldown |
+| under 140 GiB | priority | one reclaim attempt, then 3 h cooldown |
+
+The 100 GiB admission floor is unchanged. The thresholds are initial and meant to be tuned from `samples.jsonl` (one `{ts, free_bytes, tier}` line per tick, rotated at 512 KiB with one backup).
+
+- **What it reclaims.** Only `~/.cargo/shared-target/debug/incremental`, by submitting exactly `scripts/heavy-run --label ncc-lifecycle-incremental --class maintenance --bytes 1 --max-wait-s 900 --cargo-target-dir ~/.cargo/shared-target --ticket SPE-217 -- /usr/bin/python3 -I <canonical checkout>/scripts/maintenance/reclaim-shared-incremental.py`. The allowlist entry (pinned sha256, `not_after` 2027-03-10T00:00:00Z) is the authorization. The reclaim script refuses while a build lock or any consumer path is open, so the tick never kills or interrupts a build.
+- **Cooldowns.** A refused attempt (build active) is retried after 1 h. After two consecutive `DONE` attempts that each freed under 2 GiB the interval becomes 24 h, so a rebuilt-then-deleted cache is not churned. The attempt is recorded as `PENDING` before the job runs, so a crash or a failed state write cannot cause an immediate repeat (the normal cooldown applies). A corrupt, non-finite or future-dated `state.json` fails closed (no action, exit 3, file left for inspection). `heavy-run` exit 77 (for example the allowlist entry expired) is recorded as REFUSED and `status` shows `attention`. A second concurrent tick exits at once (flock).
+- **Not automated (report-only; each needs its own explicit authorization, never inherited from this entry).** `debug/deps` reclaim (the separately bounded 60 GiB cumulative authorization, not recurring), per-ticket private targets, worktrees, `/private/var/folders` (for example browser code-sign clones), `uv` and `pre-commit` caches beyond the existing class-A authorization, Time Machine snapshots, and anything outside `shared-target/debug/incremental`.
+- **Where to look.** `~/.cache/coding-agent-environment/lifecycle/` (`samples.jsonl`, `state.json` with the last 10 attempts: result, reclaimed KiB, free before and after) and the reclaim script's own `~/.cache/coding-agent-environment/reclaim/evidence-*.json`. `disk-lifecycle.py status --json` summarises the next eligible time.
+- **Install (owner-run, never done by an agent).** `python3 -I <canonical checkout>/scripts/disk-lifecycle.py plist > ~/Library/LaunchAgents/com.coding-agent-environment.disk-lifecycle.plist`, then `launchctl bootstrap gui/$(id -u) <that plist>`. The agent runs the canonical checkout's copy at a 900 s interval, Nice 10, low-priority I/O. Check first with `tick --dry-run`.
+- **Rollback.** `launchctl bootout gui/$(id -u) <plist>` and delete the plist; revert the allowlist entry (it also lapses at `not_after`).
 
 ## Local Agent builds through the queue: `la-cargo` (SPE-174)
 
