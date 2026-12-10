@@ -196,11 +196,21 @@ def plan_paths(state, verdict='obsolete'):
     return state / 'progress.json', state / ('obsolete.jsonl' if verdict == 'obsolete' else 'no-recorded-root.jsonl')
 
 
-def group_without_root(deps, stem, digest):
-    """True only when the group's `.d` file exists, is read in full, and records no CARGO_MANIFEST_DIR: the artifact then names no
-    source root. A missing, unreadable or oversized `.d` is doubt, not absence."""
-    roots, readable = read_roots(os.path.join(deps, '%s-%s.d' % (stem, digest)))
-    return readable and not roots
+def dep_info_name(stem, digest, kind):
+    """The `.d` that records the unit an artifact belongs to. rustc names a library's dep-info without the `lib` prefix
+    (`libfoo-H.rlib` and `libfoo-H.rmeta` pair with `foo-H.d`); object files and everything else pair with the same stem."""
+    if kind in ('rlib', 'rmeta') and stem.startswith('lib') and len(stem) > 3:
+        stem = stem[3:]
+    return '%s-%s.d' % (stem, digest)
+
+
+def dep_info_state(deps, stem, digest, kind):
+    """'no-root' only when the artifact's dep-info exists, is read in full, and records no CARGO_MANIFEST_DIR; 'has-root' when it
+    records one; 'no-d-evidence' when it is missing, unreadable or oversized (doubt, never absence)."""
+    roots, readable = read_roots(os.path.join(deps, dep_info_name(stem, digest, kind)))
+    if not readable:
+        return 'no-d-evidence'
+    return 'has-root' if roots else 'no-root'
 
 
 def load_progress(state, deps):
@@ -234,17 +244,14 @@ def classify_partition(deps, digit, prefixes, deadline, out_lines, verdict='obso
         if key not in root_cache:
             root_cache[key] = verdict_for(roots, prefixes)
         group_verdict = root_cache[key]
-        if verdict == 'no-recorded-root':
-            # Only a group whose own .d was read in full and records no root qualifies; a missing or unreadable .d is doubt, and a
-            # group that records a root is not "no-recorded-root" whatever happened to that root.
-            if group_without_root(deps, stem, digest):
-                group_verdict, roots = 'obsolete', {''}      # 'obsolete' here only means "eligible for this plan"
-            elif roots:
-                group_verdict = 'keep:has-recorded-root'
-            else:
-                group_verdict = 'keep:no-d-evidence'
         for name, rest in files:
             kind = kind_of(rest)
+            file_verdict = group_verdict
+            if verdict == 'no-recorded-root':
+                # Only an artifact whose own dep-info was read in full and records no root qualifies; a missing or unreadable .d is
+                # doubt, and one that records a root is not "no-recorded-root" whatever happened to that root.
+                state = dep_info_state(deps, stem, digest, kind)
+                file_verdict = {'no-root': 'obsolete', 'has-root': 'keep:has-recorded-root'}.get(state, 'keep:no-d-evidence')
             try:
                 st = os.lstat(os.path.join(deps, name))
             except OSError:
@@ -253,8 +260,8 @@ def classify_partition(deps, digit, prefixes, deadline, out_lines, verdict='obso
             share = st.st_blocks * 512 // max(1, st.st_nlink)
             if not stat.S_ISREG(st.st_mode):
                 keep['keep:not-a-regular-file'] += share
-            elif group_verdict != 'obsolete':
-                keep[group_verdict] += share
+            elif file_verdict != 'obsolete':
+                keep[file_verdict] += share
             elif kind in EXECUTABLE:
                 keep['keep:executable-or-library'] += share
             elif kind == 'd':
@@ -263,7 +270,7 @@ def classify_partition(deps, digit, prefixes, deadline, out_lines, verdict='obso
                 keep['keep:unrecognised-name'] += share
             else:
                 out_lines.append(json.dumps({'name': name, 'ino': st.st_ino, 'nlink': st.st_nlink, 'mtime': int(st.st_mtime),
-                                             'blocks': st.st_blocks, 'root': next(iter(roots)), 'kind': kind}, sort_keys=True))
+                                             'blocks': st.st_blocks, 'root': '' if verdict == 'no-recorded-root' else next(iter(roots)), 'kind': kind}, sort_keys=True))
     return seen, keep, True
 
 
@@ -435,7 +442,7 @@ def apply(args, free_fn=None):
             return False
         if verdict == 'no-recorded-root':
             match = GROUP.match(entry['name'])
-            return bool(match) and group_without_root(deps, match.group('stem'), match.group('hash'))
+            return bool(match) and dep_info_state(deps, match.group('stem'), match.group('hash'), entry['kind']) == 'no-root'
         prefix = prefix_of(entry['root'], prefixes)
         return prefix is not None and probe_root(entry['root'], prefix) == 'absent'
 
