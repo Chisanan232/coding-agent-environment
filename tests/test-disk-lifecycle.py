@@ -200,6 +200,102 @@ class SampleTests(Base):
         self.assertEqual(sorted(n for n in os.listdir(self.state_dir) if n.startswith('samples')), ['samples.jsonl', 'samples.jsonl.1'])
 
 
+class ReviewFixTests(Base):
+    def put_state(self, attempts):
+        os.makedirs(self.state_dir, exist_ok=True)
+        Path(self.state_dir, 'state.json').write_text(json.dumps({'attempts': attempts}))
+
+    def test_attempt_is_recorded_before_the_command_runs(self):
+        seen = []
+
+        def exec_(argv, timeout):
+            seen.append(self.state()['attempts'][-1]['result'])
+            return 0, json.dumps(self.outcome)
+        self.tick(150, exec_=exec_)
+        self.assertEqual(seen, ['PENDING'])
+        self.assertEqual(self.state()['attempts'][-1]['result'], 'DONE')
+
+    def test_write_failure_after_done_leaves_pending_that_counts_for_cooldown(self):
+        real = lc.write_state
+        calls = []
+
+        def flaky(state_dir, data):
+            calls.append(1)
+            if len(calls) > 1:
+                raise OSError(28, 'No space left on device')
+            return real(state_dir, data)
+        with unittest.mock.patch.object(lc, 'write_state', flaky):
+            code, rep = self.tick(150)
+        self.assertEqual((code, len(calls)), (5, 3))   # the pending write, then the finalize and its one retry
+        self.assertEqual(self.state()['attempts'][-1]['result'], 'PENDING')
+        self.calls.clear()
+        self.assertEqual(self.tick(150, T0 + 900)[1]['action'], 'cooldown')
+        self.assertEqual(self.tick(150, T0 + 12 * 3600)[1]['action'], 'ran')   # normal cooldown, not the 1 h REFUSED retry
+        self.assertEqual(len(self.calls), 1)
+
+    def test_finalize_retry_succeeds(self):
+        real = lc.write_state
+        calls = []
+
+        def flaky(state_dir, data):
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError(28, 'x')
+            return real(state_dir, data)
+        with unittest.mock.patch.object(lc, 'write_state', flaky):
+            self.assertEqual(self.tick(150)[0], 0)
+        self.assertEqual(self.state()['attempts'][-1]['result'], 'DONE')
+
+    def test_pending_write_failure_runs_nothing(self):
+        with unittest.mock.patch.object(lc, 'write_state', side_effect=OSError(28, 'x')):
+            code, rep = self.tick(150)
+        self.assertEqual((code, rep['action'], self.calls), (5, 'state-write-failed', []))
+
+    def test_leftover_pending_after_kill_blocks_a_rerun(self):
+        self.put_state([{'ts': int(T0), 'result': 'PENDING', 'tier': 'maintenance', 'reclaimed_kb': 0}])
+        self.assertEqual(self.tick(150, T0 + 3600)[1]['action'], 'cooldown')
+        self.assertEqual(self.calls, [])
+
+    def test_validator_rejects_bad_values_fail_closed(self):
+        good = {'ts': int(T0) - 100, 'result': 'DONE', 'reclaimed_kb': 1}
+        bad = [dict(good, ts=float('nan')), dict(good, ts=float('inf')), dict(good, ts=1e18), dict(good, ts=int(T0) + 10000),
+               dict(good, ts=0), dict(good, ts=-5), dict(good, reclaimed_kb='lots'), dict(good, reclaimed_kb=float('nan')),
+               dict(good, reclaimed_kb=-1), dict(good, reclaimed_kb=True), dict(good, reclaimed_kb=None)]
+        for attempt in bad:
+            self.put_state([attempt])
+            Path(self.state_dir, 'state.json').write_text(json.dumps({'attempts': [attempt]}, allow_nan=True))
+            code, rep = self.tick(130)
+            self.assertEqual((code, rep['action']), (3, 'state-corrupt'), attempt)
+        self.assertEqual(self.calls, [])
+
+    def test_validator_accepts_a_good_record(self):
+        self.put_state([{'ts': int(T0) - 100, 'result': 'DONE', 'reclaimed_kb': 5.5}])
+        self.assertEqual(self.tick(130)[1]['action'], 'cooldown')
+
+    def test_exit_77_is_refused_and_status_surfaces_it(self):
+        code, rep = self.tick(150, exec_=lambda argv, timeout: (77, 'heavy-run: refused: not on the allowlist\n'))
+        self.assertEqual(rep['outcome']['result'], 'REFUSED')
+        self.assertIn('allowlist expired/refused', lc.status(environ=self.env(150, T0 + 60), isolated=False)['attention'])
+        self.assertEqual(self.tick(150, T0 + 3600)[1]['action'], 'ran')   # retried after the 1 h refused interval
+
+    def test_exit_75_is_failed_with_the_normal_cooldown(self):
+        code, rep = self.tick(150, exec_=lambda argv, timeout: (75, ''))
+        self.assertEqual((rep['outcome']['result'], rep['outcome']['reason']), ('FAILED', 'not-admitted'))
+        self.assertNotIn('attention', lc.status(environ=self.env(150, T0 + 60), isolated=False))
+        self.assertEqual(self.tick(150, T0 + 3600)[1]['action'], 'cooldown')
+
+    def test_worktree_warning_in_tick_state_and_status(self):
+        canon = Path(self.home, 'wt')
+        (canon / 'scripts').mkdir(parents=True)
+        (canon / '.git').write_text('gitdir: /elsewhere')
+        fake_file = str(canon / 'scripts/disk-lifecycle.py')
+        with unittest.mock.patch.object(lc, '__file__', fake_file):
+            code, rep = self.tick(300)
+            self.assertIn('linked-worktree', rep['warning'])
+            self.assertIn('linked-worktree', self.state()['warning'])
+            self.assertIn('linked-worktree', lc.status(environ=self.env(300), isolated=False)['warning'])
+
+
 class PlistAndStatusTests(Base):
     def test_plist_content(self):
         text = lc.plist('/canon/scripts/disk-lifecycle.py')
