@@ -12,7 +12,7 @@ is cargo-deps-reclaim.py `apply`, whose sha256 is pinned below: the allowlist pi
 The 60 GiB is a total, not a per-run limit: before any deletion an execute run creates a durable O_EXCL marker bound to the authorization
 id below and refuses when it already exists or cannot be created or read. The marker is created before the first unlink, so an interrupted
 or failed run counts as the whole allowance spent; it is released only when the deletion step refused before it ran at all (no audit row
-was written, so nothing was unlinked). A further reclaim needs a new authorization id, which changes this script and so its pin.
+was written, so nothing was unlinked). A plan under 1 GiB refuses before the marker is created, with the plan size in the evidence. A further reclaim needs a new authorization id, which changes this script and so its pin.
 Always writes an evidence JSON; refuses (deletes nothing) on any doubt.
 
 Run with `--dry-run` (not allowlisted, so it cannot run through the maintenance class) to classify and report without deleting.
@@ -41,6 +41,7 @@ GIB = 2 ** 30
 CAP_GIB = 60.0                    # founder-authorized total
 MIN_AGE_HOURS = 72.0
 BATCH_GIB = 2.0
+MIN_PRODUCTIVE_GIB = 1.0          # an execute run whose plan is smaller refuses without spending the one-shot allowance
 CLASSIFY_BUDGET_S = 1500          # whole job must fit the allowlist max_ttl_s of 3600 with the two lsof checks and the apply budget
 CLASSIFY_STEP_S = 300
 APPLY_BUDGET_S = 900
@@ -49,7 +50,7 @@ AUTHORIZATION_ID = 'horo2679-32228-option-a'
 PROTECTED_NAMES = ('private-target-H-bdcca94a7',)
 # The deletion machinery this script runs. Any edit to it needs this pin, and therefore the allowlist pin, to be reviewed again.
 MACHINERY = 'cargo-deps-reclaim.py'
-MACHINERY_SHA256 = '58ab3248154f4f334447ea74fc1f23e4a4e892047f7d0fb414b089809757678d'
+MACHINERY_SHA256 = 'f04235fc16679f7d3dde7813675af9b43c2896c2228c6b39fc24079f226c7dea'
 
 
 class Interrupted(BaseException):
@@ -196,6 +197,11 @@ def consume(out_dir):
         json.dump({'authorization': AUTHORIZATION_ID, 'cap_gib': CAP_GIB, 'started': time.strftime('%FT%TZ', time.gmtime()), 'pid': os.getpid()}, handle)
         handle.flush()
         os.fsync(handle.fileno())
+    dir_fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dir_fd)                              # the marker must survive a crash, or a rerun could spend the allowance twice
+    finally:
+        os.close(dir_fd)
 
 
 def audit_rows(state):
@@ -245,6 +251,11 @@ def reclaim(environ=None, isolated=None, dry_run=False):
             rec['planned_files'] = progress['obsolete']
             rec['kept_gib_by_reason'] = summarize_keep(progress)
             activity_check(target, lsof)                  # again, right before the deletion
+            planned = cdr.dedup_bytes(cdr.eligible(cdr.read_plan(cdr.private_state(state), VERDICT), time.time(), MIN_AGE_HOURS * 3600))
+            rec['planned_gib'] = round(planned / GIB, 3)
+            if not dry_run and planned < MIN_PRODUCTIVE_GIB * GIB:
+                raise Refused('unproductive: the plan frees about %.3f GiB (under %.1f GiB, %d of 16 partitions classified); '
+                              'the one-shot allowance was not spent' % (planned / GIB, MIN_PRODUCTIVE_GIB, rec['partitions_done']))
             out = io.StringIO()
             rows_before = audit_rows(state)
             if not dry_run:
