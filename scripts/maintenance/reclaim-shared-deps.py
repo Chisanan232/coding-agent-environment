@@ -9,6 +9,10 @@ root), only rlib/rmeta/o/rcgu.o files (never .d files, executables, shared libra
 debug/deps), only files not modified for 72 hours, never a target whose path names a protected target, never while a Cargo build holds
 its lock or any process has a path under debug/deps open (checked before classification and again before deletion). The deletion itself
 is cargo-deps-reclaim.py `apply`, whose sha256 is pinned below: the allowlist pins only this script, so this script pins what it runs.
+The 60 GiB is a total, not a per-run limit: before any deletion an execute run creates a durable O_EXCL marker bound to the authorization
+id below and refuses when it already exists or cannot be created or read. The marker is created before the first unlink, so an interrupted
+or failed run counts as the whole allowance spent; it is released only when the deletion step refused before it ran at all (no audit row
+was written, so nothing was unlinked). A further reclaim needs a new authorization id, which changes this script and so its pin.
 Always writes an evidence JSON; refuses (deletes nothing) on any doubt.
 
 Run with `--dry-run` (not allowlisted, so it cannot run through the maintenance class) to classify and report without deleting.
@@ -41,6 +45,7 @@ CLASSIFY_BUDGET_S = 1500          # whole job must fit the allowlist max_ttl_s o
 CLASSIFY_STEP_S = 300
 APPLY_BUDGET_S = 900
 VERDICT = 'no-recorded-root'
+AUTHORIZATION_ID = 'horo2679-32228-option-a'
 PROTECTED_NAMES = ('private-target-H-bdcca94a7',)
 # The deletion machinery this script runs. Any edit to it needs this pin, and therefore the allowlist pin, to be reviewed again.
 MACHINERY = 'cargo-deps-reclaim.py'
@@ -164,6 +169,42 @@ def activity_check(target, lsof):
     return None
 
 
+def marker_path(out_dir):
+    return os.path.join(out_dir, 'deps-consumed-%s.json' % AUTHORIZATION_ID)
+
+
+def check_unconsumed(out_dir):
+    """Refuse when the one-shot allowance is spent. Anything at the marker path counts, whatever it is: an unreadable record is doubt."""
+    try:
+        os.lstat(marker_path(out_dir))
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise Refused('cannot check the one-shot marker: %s' % type(exc).__name__)
+    raise Refused('the one-shot allowance %s is already consumed' % AUTHORIZATION_ID)
+
+
+def consume(out_dir):
+    """Atomically create the private marker (O_EXCL, 0600). Raises Refused when it exists or cannot be created and fsynced."""
+    try:
+        fd = os.open(marker_path(out_dir), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        raise Refused('the one-shot allowance %s is already consumed' % AUTHORIZATION_ID)
+    except OSError as exc:
+        raise Refused('cannot record the one-shot allowance: %s' % type(exc).__name__)
+    with os.fdopen(fd, 'w') as handle:
+        json.dump({'authorization': AUTHORIZATION_ID, 'cap_gib': CAP_GIB, 'started': time.strftime('%FT%TZ', time.gmtime()), 'pid': os.getpid()}, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def audit_rows(state):
+    try:
+        return len((state / 'audit.jsonl').read_text().splitlines())
+    except FileNotFoundError:
+        return 0
+
+
 def summarize_keep(progress):
     return {reason: round(nbytes / GIB, 3) for reason, nbytes in sorted(progress.get('keep', {}).items())}
 
@@ -180,6 +221,8 @@ def reclaim(environ=None, isolated=None, dry_run=False):
     try:
         try:
             check_paths(target, deps)
+            if not dry_run:
+                check_unconsumed(out_dir)
             cdr = load_machinery()
             rec['machinery_sha256'] = MACHINERY_SHA256
             state = Path(out_dir) / 'deps-state'
@@ -203,12 +246,17 @@ def reclaim(environ=None, isolated=None, dry_run=False):
             rec['kept_gib_by_reason'] = summarize_keep(progress)
             activity_check(target, lsof)                  # again, right before the deletion
             out = io.StringIO()
+            rows_before = audit_rows(state)
+            if not dry_run:
+                consume(out_dir)                          # before the first unlink: an interrupted run counts as spent
             try:
                 with contextlib.redirect_stdout(out):
                     cdr.apply(argparse.Namespace(
                         deps=deps, state=str(state), execute=not dry_run, batch_gib=BATCH_GIB, max_gib=CAP_GIB,
                         max_seconds=APPLY_BUDGET_S, min_age_hours=MIN_AGE_HOURS))
             except SystemExit as exc:
+                if not dry_run and audit_rows(state) == rows_before:
+                    os.unlink(marker_path(out_dir))       # the deletion step refused before it ran: nothing was unlinked
                 raise Refused(str(exc.code))
             finally:
                 rec['apply_output'] = out.getvalue().splitlines()[-12:]
