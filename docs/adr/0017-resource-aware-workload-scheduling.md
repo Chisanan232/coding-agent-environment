@@ -804,6 +804,19 @@ A new class `maintenance` (declares `--bytes 1`, so every `bytes > 0` check and 
 - The same user can edit their own checkout. The hash pin makes a changed script fail closed in this runner; it does not defend against a user who also edits the runner.
 - The drain holds same-key builds for up to 2 h if the maintenance entry waits behind a long-running holder.
 
+### Addendum (2026-12-10): second one-shot entry, `reclaim-shared-deps` (SPE-217, HORO-2679 comment 32228)
+
+The founder approved ("Option A") one bounded reclaim of dependency artifacts in `~/.cargo/shared-target/debug/deps` through this same class. It is **a one-shot, not a recurring
+deletion policy**: the entry expires 2026-12-12T00:00:00Z, and a further reclaim needs its own reviewed entry and authorization. Limits, all hard-coded in
+`scripts/maintenance/reclaim-shared-deps.py` (the allowlisted argv carries no arguments): at most 60 GiB in total; only rlib/rmeta/o/rcgu.o files of groups whose own `.d`
+was read in full and records no source root (`cargo-deps-reclaim.py classify --verdict no-recorded-root`; a missing or unreadable `.d` keeps the group); never executables,
+shared libraries, `.d` files or release artifacts; only files unmodified for 72 h; never a target whose path names `private-target-H-bdcca94a7`; the 100 GiB floor is unchanged.
+The allowlist pins this script only, so the script embeds the sha256 of the `cargo-deps-reclaim.py` it loads (hashed once, and those same bytes are executed). Unlike the
+incremental script, a missing `debug/.cargo-lock` refuses (the deletion step requires a lock to prove no build runs), and any open path under `debug/deps` refuses except a proc-macro `.dylib`/`.so` or a `.d` file (never deleted by this job; the first live dry run, 2026-12-10, was refused over 106 of them mapped by `rust-analyzer-proc-macro-srv`, so the first version of the guard was over-broad). Open `.rlib`, `.rmeta`, `.o`, any unknown kind, an executable, `.cargo-lock`, `debug/.fingerprint`, `debug/build` and `debug/incremental` still refuse. The check
+runs before classification and again before the deletion. The 60 GiB is a total: an execute run creates a private O_EXCL marker bound to the authorization id before the first unlink and
+refuses when it exists, so reruns and interrupted runs cannot spend it twice; the marker is released only when the deletion step refused before it ran. A plan under 1 GiB refuses before the marker is created (the evidence records the plan size), so an unproductive run does not spend the allowance. A library artifact (`libfoo-H.rlib`/`.rmeta`) is paired with rustc's lib-stripped dep-info `foo-H.d`; a missing or unreadable `.d` keeps the file. Every run writes
+`deps-evidence-*.json`.
+
 ## Revision 18: `python-gate` workload class and pytest/mypy classification (SPE-216)
 
 Status: **shipped in shadow-validation: the class takes effect for whole-suite pytest now, with a falsifiable review after five exclusive runs.**
