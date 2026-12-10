@@ -492,5 +492,86 @@ class ApplyTests(unittest.TestCase):
             cdr.apply(fx.args(deps=str(other)))
 
 
+class NoRecordedRootTests(unittest.TestCase):
+    """SPE-217: the opt-in `no-recorded-root` verdict plans only groups whose own .d was read in full and records no root."""
+    def setUp(self):
+        self.fx = Fixture(self)
+
+    def classify(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return cdr.classify(self.fx.args(verdict='no-recorded-root'))
+
+    def plan(self):
+        return {e['name'] for e in cdr.read_plan(cdr.private_state(self.fx.state), 'no-recorded-root')}
+
+    def test_only_reclaimable_files_of_a_rootless_group_are_planned(self):
+        self.fx.crate('noroot', H, None, files=('rlib', 'rmeta', 'd', 'dylib'))
+        (self.fx.deps / ('noroot-%s' % H)).write_bytes(b'bin')       # test executable: may be QA evidence
+        self.classify()
+        self.assertEqual(self.plan(), {'noroot-%s.rlib' % H, 'noroot-%s.rmeta' % H})
+
+    def test_groups_that_record_a_root_are_kept_even_when_that_root_is_gone(self):
+        self.fx.crate('gone', H, gone_root(self.fx))
+        self.fx.crate('present', H, str(self.fx.live))
+        self.classify()
+        self.assertEqual(self.plan(), set())
+
+    def test_missing_oversized_or_unreadable_d_is_doubt_and_keeps_the_group(self):
+        self.fx.crate('nod', H, None, files=('rlib',))
+        self.fx.crate('big', H, None, files=('rlib', 'd'))
+        (self.fx.deps / ('big-%s.d' % H)).write_bytes(b'x' * ((1 << 20) + 1))
+        self.classify()
+        self.assertEqual(self.plan(), set())
+
+    def test_apply_deletes_only_planned_files_and_never_d_files(self):
+        self.fx.crate('noroot', H, None)
+        self.fx.crate('obsolete', H, gone_root(self.fx))
+        self.classify()
+        self.fx.apply(execute=True)
+        self.assertEqual(self.fx.names(), {'noroot-%s.d' % H} | {n for n in self.fx.names() if n.startswith('obsolete-')})
+        self.assertTrue((self.fx.deps / ('obsolete-%s.rlib' % H)).exists())
+
+    def test_a_root_recorded_after_classification_keeps_the_files(self):
+        self.fx.crate('noroot', H, None)
+        self.classify()
+        (self.fx.deps / ('noroot-%s.d' % H)).write_text('# env-dep:CARGO_MANIFEST_DIR=%s\n' % self.fx.live)
+        self.fx.apply(execute=True)
+        self.assertTrue((self.fx.deps / ('noroot-%s.rlib' % H)).exists())
+
+    def test_a_d_file_that_became_unreadable_keeps_the_files(self):
+        self.fx.crate('noroot', H, None)
+        self.classify()
+        (self.fx.deps / ('noroot-%s.d' % H)).unlink()
+        self.fx.apply(execute=True)
+        self.assertTrue((self.fx.deps / ('noroot-%s.rlib' % H)).exists())
+
+    def test_young_files_are_kept(self):
+        self.fx.crate('noroot', H, None, old=False)
+        self.classify()
+        self.fx.apply(execute=True, min_age_hours=72.0)
+        self.assertTrue((self.fx.deps / ('noroot-%s.rlib' % H)).exists())
+
+    def test_the_default_verdict_never_plans_rootless_groups(self):
+        self.fx.crate('noroot', H, None)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cdr.classify(self.fx.args())
+        self.assertEqual(cdr.read_plan(cdr.private_state(self.fx.state)), [])
+
+    def test_switching_verdict_without_reset_is_refused(self):
+        self.fx.crate('noroot', H, None)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cdr.classify(self.fx.args())
+        with self.assertRaises(SystemExit):
+            self.classify()
+
+    def test_the_cap_is_honoured(self):
+        for i in range(4):
+            self.fx.crate('c%d' % i, '%x' % (10 + i) * 16, None)
+        self.classify()
+        out = self.fx.apply(execute=True, max_gib=0.00002, batch_gib=0.00002)
+        self.assertIn('removed', out)
+        self.assertTrue(any(n.endswith('.rlib') for n in self.fx.names()))
+
+
 if __name__ == '__main__':
     unittest.main()
