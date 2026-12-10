@@ -134,12 +134,20 @@ def open_paths(target, lsof, own_pid=None):
     return sorted(found)
 
 
+IGNORED_DEPS_SUFFIXES = ('.dylib', '.so', '.d')   # never deleted by this job; a language server maps proc-macro libraries for hours
+
+
 def is_consumer(path, target):
-    """True when an open `path` can belong to a running build or use debug/deps: anything under debug/deps, a Cargo build lock anywhere
-    under the target, or the bookkeeping a running build writes (debug/.fingerprint, debug/build, debug/incremental)."""
+    """True when an open `path` can belong to a running build or be deleted by this job: a Cargo build lock anywhere under the target,
+    the bookkeeping a running build writes (debug/.fingerprint, debug/build, debug/incremental), or anything under debug/deps except
+    a proc-macro dylib/.so or a .d file. Unknown kinds, executables and the deps directory itself still count: only the three
+    never-deleted kinds are ignored."""
     parts = os.path.relpath(path, target).split(os.sep)
-    return (os.path.basename(path) == '.cargo-lock'
-            or parts[:2] in (['debug', 'deps'], ['debug', '.fingerprint'], ['debug', 'build'], ['debug', 'incremental']))
+    if os.path.basename(path) == '.cargo-lock' or parts[:2] in (['debug', '.fingerprint'], ['debug', 'build'], ['debug', 'incremental']):
+        return True
+    if parts[:2] == ['debug', 'deps']:
+        return not (len(parts) > 2 and path.endswith(IGNORED_DEPS_SUFFIXES))
+    return False
 
 
 def activity_check(target, lsof):
@@ -166,7 +174,7 @@ def activity_check(target, lsof):
         if fd is not None:
             os.close(fd)
     if consumers:
-        raise Refused('%d open path(s) belong to a running build or use debug/deps' % len(consumers))
+        raise Refused('%d open path(s) belong to a running build or can be deleted by this job' % len(consumers))
     return None
 
 
