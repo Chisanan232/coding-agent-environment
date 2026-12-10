@@ -223,9 +223,36 @@ def read_marker(out_dir):
     return record
 
 
+def prior_run_evidence(out_dir):
+    """Names of evidence files, other than the seed's own, that show a real run that may have deleted something (so a missing ledger
+    cannot be reseeded). A dry run and a run that refused before reserving or deleting do not count. Raises Refused on any unreadable
+    evidence file: that is doubt."""
+    found = []
+    try:
+        names = sorted(n for n in os.listdir(out_dir) if n.startswith('deps-evidence-') and n.endswith('.json') and n != SEED_EVIDENCE)
+    except OSError as exc:
+        raise Refused('cannot list the reclaim directory: %s' % type(exc).__name__)
+    for name in names:
+        try:
+            with open(os.path.join(out_dir, name)) as handle:
+                record = json.load(handle)
+        except (OSError, ValueError) as exc:
+            raise Refused('evidence file %s is unreadable (%s); the ledger cannot be reseeded' % (name, type(exc).__name__))
+        if not isinstance(record, dict):
+            raise Refused('evidence file %s is not a record; the ledger cannot be reseeded' % name)
+        started_apply = any(k in record for k in ('reserved_gib', 'apply_output', 'files_removed_or_would_remove'))
+        if not record.get('dry_run') and (record.get('result') in ('DONE', 'INTERRUPTED') or (record.get('result') == 'FAILED' and started_apply)):
+            found.append(name)
+    return found
+
+
 def seed_ledger(out_dir):
-    """The deterministic first ledger: the whole total and one finalized conservative charge for the run the marker records."""
+    """The deterministic first ledger: the whole total and one finalized conservative charge for the run the marker records. Fail-closed:
+    refuses when other evidence shows a real run happened, because the ledger would then be missing and not new."""
     record = read_marker(out_dir)
+    prior = prior_run_evidence(out_dir)
+    if prior:
+        raise Refused('the budget ledger is missing but %d earlier run(s) left evidence (%s); an owner must reconstruct the ledger' % (len(prior), ', '.join(prior[:3])))
     started = record.get('started')
     return {'authorization': AUTHORIZATION_ID, 'total_bytes': gib_bytes(CAP_GIB), 'charges': [{
         'run_id': 'legacy-%s' % AUTHORIZATION_ID, 'status': 'finalized', 'reserved_bytes': gib_bytes(SEED_CHARGED_GIB),
@@ -277,7 +304,7 @@ def remaining_bytes(ledger):
 def write_ledger(out_dir, ledger):
     """Atomic replace: private temp file, fsync, rename, fsync of the directory. The previous ledger survives any crash before the rename."""
     path = ledger_path(out_dir)
-    tmp = '%s.tmp.%d' % (path, os.getpid())
+    tmp = '%s.tmp.%s' % (path, os.urandom(8).hex())     # random, so a stale temp file from a crashed run can never collide
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     except OSError as exc:
@@ -301,13 +328,24 @@ def write_ledger(out_dir, ledger):
 
 @contextlib.contextmanager
 def ledger_lock(out_dir):
-    """Exclusive flock on a sibling lock file (the ledger itself is replaced by rename, so it cannot carry the lock)."""
-    fd = os.open(os.path.join(out_dir, 'deps-budget-%s.lock' % AUTHORIZATION_ID), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
+    """Exclusive flock on a sibling lock file (the ledger itself is replaced by rename, so it cannot carry the lock). After locking, the
+    held descriptor must still be the file at the path (it could have been deleted and recreated meanwhile): one retry, then refuse.
+    Yields the descriptor; a non-empty lock file records that a ledger was created here."""
+    path = os.path.join(out_dir, 'deps-budget-%s.lock' % AUTHORIZATION_ID)
+    for _ in range(2):
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                same = os.fstat(fd).st_ino == os.lstat(path).st_ino
+            except OSError:
+                same = False
+            if same:
+                yield fd
+                return
+        finally:
+            os.close(fd)
+    raise Refused('the budget ledger lock file keeps being replaced')
 
 
 def peek_remaining(out_dir):
@@ -319,8 +357,13 @@ def peek_remaining(out_dir):
 def reserve(out_dir, run_id, planned_bytes):
     """Write-ahead: durably record a `reserved` charge of min(planned, remaining) before the first unlink; returns its bytes. Seeds the
     ledger on first use. Refuses when under MIN_REMAINING_GIB remains or nothing positive could be reserved."""
-    with ledger_lock(out_dir):
-        ledger = load_ledger(out_dir) or seed_ledger(out_dir)
+    with ledger_lock(out_dir) as lock_fd:
+        ledger = load_ledger(out_dir)
+        fresh = ledger is None
+        if fresh:
+            if os.fstat(lock_fd).st_size:
+                raise Refused('the budget ledger is missing but its lock file shows one was created; an owner must reconstruct the ledger')
+            ledger = seed_ledger(out_dir)
         remaining = remaining_bytes(ledger)
         if remaining < gib_bytes(MIN_REMAINING_GIB):
             raise Refused('the cumulative allowance %s has %.3f GiB left (under %.1f GiB)' % (AUTHORIZATION_ID, remaining / GIB, MIN_REMAINING_GIB))
@@ -332,6 +375,9 @@ def reserve(out_dir, run_id, planned_bytes):
         ledger['charges'].append({'run_id': run_id, 'status': 'reserved', 'reserved_bytes': reserved, 'estimated_bytes': None,
                                   'measured_bytes': None, 'charged_bytes': None, 'evidence': None, 'ts': time.strftime('%FT%TZ', time.gmtime())})
         write_ledger(out_dir, ledger)
+        if fresh:
+            os.write(lock_fd, b'1')                     # a non-empty lock file records that a ledger existed: a deleted ledger is never reseeded
+            os.fsync(lock_fd)
         return reserved
 
 
@@ -434,6 +480,8 @@ def reclaim(environ=None, isolated=None, dry_run=False):
             if not dry_run:
                 rec['charged_gib'] = round(finalize(out_dir, run_id, audit['estimate_bytes'], audit['measured_free_delta_bytes'], evidence_name) / GIB, 3)
                 rec['remaining_after_gib'] = round(peek_remaining(out_dir) / GIB, 3)
+            # Defensive only: apply() caps the estimate at the reservation, and finalize() above has already settled the charge in full
+            # (an overcharge fails closed), so this can only add a FAILED note to the evidence.
             if audit['estimate_bytes'] > (reserved if reserved is not None else gib_bytes(CAP_GIB)):
                 raise RuntimeError('the estimate exceeds the reservation')
             rec.update(result='DONE', reason='dry run only' if dry_run else 'reclaimed')
