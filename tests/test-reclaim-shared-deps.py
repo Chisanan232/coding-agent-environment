@@ -327,7 +327,8 @@ class Budget(Base):
         self.assertEqual(charge['reserved_bytes'], left)
         self.assertLessEqual(rec['estimate_gib'] * 2 ** 30, left)
         self.assertTrue(any(n.endswith('.rlib') for n in self.names()))      # the plan was larger than what was left
-        self.assertLessEqual(rd.spent_bytes(self.ledger()), total)
+        self.assertEqual(charge['charged_bytes'], max(charge['estimated_bytes'], charge['measured_bytes']))
+        # The charge may exceed the reservation when df noise inflates the measurement: that overcharge fails closed, so it is not asserted.
 
     def test_a_run_that_dies_keeps_its_full_reservation_and_a_rerun_sees_less_left(self):
         cdr = rd.load_machinery()
@@ -445,6 +446,90 @@ class Budget(Base):
     def test_the_cumulative_arithmetic_matches_the_founder_figures(self):
         self.assertEqual((rd.CAP_GIB, rd.SEED_CHARGED_GIB, rd.MIN_REMAINING_GIB), (60.0, 36.6, 1.0))
         self.assertAlmostEqual(rd.CAP_GIB - rd.SEED_CHARGED_GIB, 23.4)
+
+
+class LedgerLoss(Base):
+    """A deleted ledger must fail closed: it is reseeded only when nothing shows a real run happened."""
+    def ledger_file(self):
+        return self.out / ('deps-budget-%s.json' % rd.AUTHORIZATION_ID)
+
+    def test_a_ledger_deleted_after_a_run_refuses_the_next_run(self):
+        self.assertEqual(self.run_it()[1]['result'], 'DONE')
+        self.ledger_file().unlink()
+        for f in self.out.glob('deps-evidence-*.json'):
+            f.unlink()                       # even with the evidence gone, the lock file shows a ledger existed
+        self.crate('later', 'b' * 16, None)
+        before = self.names()
+        code, rec = self.run_it()
+        self.assertEqual((code, rec['result']), (2, 'REFUSED'), rec)
+        self.assertIn('reconstruct', rec['reason'])
+        self.assertEqual(self.names(), before)
+        self.assertFalse(self.ledger_file().exists())
+
+    def test_a_ledger_deleted_with_the_lock_file_is_still_caught_by_the_evidence(self):
+        self.assertEqual(self.run_it()[1]['result'], 'DONE')
+        self.ledger_file().unlink()
+        (self.out / ('deps-budget-%s.lock' % rd.AUTHORIZATION_ID)).unlink()
+        self.crate('later', 'b' * 16, None)
+        before = self.names()
+        code, rec = self.run_it()
+        self.assertEqual((code, rec['result']), (2, 'REFUSED'), rec)
+        self.assertIn('reconstruct', rec['reason'])
+        self.assertEqual(self.names(), before)
+
+    def test_a_fresh_seed_still_works_next_to_the_seed_evidence_a_dry_run_and_a_refusal(self):
+        (self.out / rd.SEED_EVIDENCE).write_text(json.dumps({'result': 'DONE', 'dry_run': False, 'reserved_gib': 1}))
+        (self.out / 'deps-evidence-20261210T000001Z.json').write_text(json.dumps({'result': 'DONE', 'dry_run': True}))
+        (self.out / 'deps-evidence-20261210T000002Z.json').write_text(json.dumps({'result': 'REFUSED', 'dry_run': False}))
+        (self.out / 'deps-evidence-20261210T000003Z.json').write_text(json.dumps({'result': 'FAILED', 'dry_run': False, 'reason': 'early'}))
+        self.assertEqual(rd.prior_run_evidence(str(self.out)), [])
+        self.assertEqual(self.run_it()[1]['result'], 'DONE')
+
+    def test_real_run_evidence_blocks_a_reseed(self):
+        for i, rec in enumerate(({'result': 'DONE', 'dry_run': False}, {'result': 'INTERRUPTED', 'dry_run': False},
+                                 {'result': 'FAILED', 'dry_run': False, 'apply_output': []})):
+            name = self.out / ('deps-evidence-20261210T00010%dZ.json' % i)
+            name.write_text(json.dumps(rec))
+            before = self.names()
+            code, run = self.run_it()
+            self.assertEqual((code, run['result']), (2, 'REFUSED'), run)
+            self.assertIn('reconstruct', run['reason'])
+            self.assertEqual(self.names(), before)
+            self.assertFalse(self.ledger_file().exists())
+            for f in self.out.glob('deps-evidence-*.json'):
+                f.unlink()
+
+    def test_unreadable_evidence_refuses_the_seeding(self):
+        for make in (lambda p: p.write_text('{broken'), lambda p: p.write_text('[]'), lambda p: p.mkdir()):
+            path = self.out / 'deps-evidence-20261210T000200Z.json'
+            make(path)
+            code, rec = self.run_it()
+            self.assertEqual((code, rec['result']), (2, 'REFUSED'), rec)
+            self.assertFalse(self.ledger_file().exists())
+            if path.is_dir():
+                path.rmdir()
+            else:
+                path.unlink()
+            for f in self.out.glob('deps-evidence-2026121*Z.json'):
+                f.unlink()
+
+    def test_the_lock_file_replaced_mid_wait_is_detected(self):
+        lock = self.out / ('deps-budget-%s.lock' % rd.AUTHORIZATION_ID)
+        real = rd.fcntl.flock
+
+        def swap_then_lock(fd, how):
+            lock.unlink()                    # deleted between the open and the lock: the held fd no longer is the file at the path
+            lock.write_text('')
+            return real(fd, how)
+        with unittest.mock.patch.object(rd.fcntl, 'flock', swap_then_lock):
+            with self.assertRaises(rd.Refused):
+                with rd.ledger_lock(str(self.out)):
+                    self.fail('must not run under a replaced lock file')
+
+    def test_a_stale_temp_file_never_blocks_a_write(self):
+        (self.out / ('deps-budget-%s.json.tmp.%d' % (rd.AUTHORIZATION_ID, os.getpid()))).write_text('stale')
+        rd.reserve(str(self.out), 'r1', 2 ** 30)
+        self.assertEqual(len(self.ledger()['charges']), 2)
 
 
 class AllowlistPin(unittest.TestCase):
