@@ -656,11 +656,10 @@ with owner authorization; reverting it is the rollback.
 ### One-shot deps reclaim (`reclaim-shared-deps`, HORO-2679 comment 32228)
 
 A second allowlist entry runs `/usr/bin/python3 -I <checkout>/scripts/maintenance/reclaim-shared-deps.py` (same `heavy-run --class maintenance --bytes 1 --cargo-target-dir
-~/.cargo/shared-target` shape, no arguments). It is a **one-shot, distinct from any recurring deletion policy**: up to 60 GiB in total, ever (a private marker
-`~/.cache/coding-agent-environment/reclaim/deps-consumed-horo2679-32228-option-a.json` is created before the first unlink; a plan under 1 GiB refuses without creating it), only `no-recorded-root` dependency artifacts older than 72 h
+~/.cargo/shared-target` shape, no arguments). It is a **one-shot, distinct from any recurring deletion policy**: up to 60 GiB in total, ever, as one cumulative authorization (the first run's spent marker `~/.cache/coding-agent-environment/reclaim/deps-consumed-horo2679-32228-option-a.json` stays untouched and honored; a ledger `deps-budget-horo2679-32228-option-a.json` is seeded from it with a conservative 36.6 GiB charge, leaving 23.4 GiB; each run reserves min(plan, remaining) durably before the first unlink and finalizes to max(estimate, measured delta); a crashed run stays charged in full; under 1 GiB remaining, or a plan under 1 GiB, refuses without reserving), only `no-recorded-root` dependency artifacts older than 72 h
 in `debug/deps`, never executables, `.d` files, release artifacts or `private-target-H-bdcca94a7`, refused while a build holds its lock or any path under `debug/deps` is open (open proc-macro `.dylib`/`.so` and `.d` files are ignored: this job never deletes them), and the
 entry expires 2026-12-12T00:00:00Z. Evidence: `deps-evidence-*.json` in the same directory. `scripts/maintenance/reclaim-shared-deps.py --dry-run` classifies and reports only (not
-allowlisted, so it runs directly, and it leaves no marker). Reverting the allowlist commit is the rollback.
+allowlisted, so it runs directly, and it writes no ledger). Reverting the allowlist commit is the rollback.
 
 ## Local Agent builds through the queue: `la-cargo` (SPE-174)
 
