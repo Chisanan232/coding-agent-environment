@@ -763,6 +763,15 @@ MAINTENANCE_ALLOWLIST = {
         'not_after': '2026-12-12T00:00:00Z',
         'max_ttl_s': 3600,
     },
+    # One-shot, founder-authorized bounded reclaim of shared-target debug/deps (HORO-2679 comment 32228). Not a recurring policy: it ends
+    # with the deadline. The script pins the sha256 of the cargo-deps-reclaim.py it runs, so this one pin covers both files.
+    'reclaim-shared-deps': {
+        'argv': ['/usr/bin/python3', '-I', str(_MAINTENANCE_DIR / 'reclaim-shared-deps.py')],
+        'sha256': '3e4bfce6bcca419f200d4f9b12baf74cc4f93d5c5bab91a10b27dd0cc652b766',
+        'target': '.cargo/shared-target',
+        'not_after': '2026-12-12T00:00:00Z',
+        'max_ttl_s': 3600,
+    },
 }
 # scripts/heavy-run starts every job as `/bin/sh -c 'touch "$1" && shift && exec "$@"' heavy-run <proof> JOB...`, which execs JOB
 # itself: that exact shape, with a proof file named `started`, is accepted around an allowlisted argv.

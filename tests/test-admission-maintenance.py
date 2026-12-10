@@ -471,6 +471,31 @@ class Allowlist(MaintBase):
             self.assertEqual(hashlib.sha256(Path(spec['argv'][2]).read_bytes()).hexdigest(), spec['sha256'], ident)
             self.assertEqual(spec['max_ttl_s'], 3600)
 
+    def test_the_shipped_deps_reclaim_entry_is_exact_short_lived_and_on_the_shared_target(self):
+        fresh = load('disk_admission_shipped_deps', 'scripts/disk-admission.py')
+        spec = fresh.MAINTENANCE_ALLOWLIST['reclaim-shared-deps']
+        script = ROOT / 'scripts/maintenance/reclaim-shared-deps.py'
+        self.assertEqual(spec['argv'], ['/usr/bin/python3', '-I', str(script)])
+        self.assertEqual(spec['target'], '.cargo/shared-target')
+        self.assertEqual(spec['not_after'], '2026-12-12T00:00:00Z')
+        ident, matched, reason = fresh.maintenance_match(spec['argv'], now=da._parse_time('2026-12-11T00:00:00Z'))
+        self.assertEqual((ident, reason), ('reclaim-shared-deps', None), reason)
+        self.assertIsNone(fresh.maintenance_match(spec['argv'] + ['--dry-run'], now=da._parse_time('2026-12-11T00:00:00Z'))[0])
+        self.assertIsNone(fresh.maintenance_match(spec['argv'], now=da._parse_time('2026-12-12T00:00:01Z'))[0])
+
+    def test_the_shipped_deps_reclaim_entry_refuses_a_script_whose_hash_differs(self):
+        fresh = load('disk_admission_shipped_deps2', 'scripts/disk-admission.py')
+        spec = dict(fresh.MAINTENANCE_ALLOWLIST['reclaim-shared-deps'], sha256='0' * 64)
+        with unittest.mock.patch.dict(fresh.MAINTENANCE_ALLOWLIST, {'reclaim-shared-deps': spec}):
+            ident, _, reason = fresh.maintenance_match(spec['argv'], now=da._parse_time('2026-12-11T00:00:00Z'))
+        self.assertIsNone(ident)
+        self.assertIn('sha256', reason)
+
+    def test_the_deps_script_pins_the_machinery_the_allowlist_does_not_cover(self):
+        script = (ROOT / 'scripts/maintenance/reclaim-shared-deps.py').read_text()
+        pinned = hashlib.sha256((ROOT / 'scripts/cargo-deps-reclaim.py').read_bytes()).hexdigest()
+        self.assertIn("MACHINERY_SHA256 = '%s'" % pinned, script)
+
 
 class DirectUse(MaintBase):
     def test_a_direct_reservation_is_refused(self):

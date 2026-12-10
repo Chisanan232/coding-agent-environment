@@ -653,6 +653,15 @@ allowlist limit; pass `--max-wait-s 7200` to wait the whole 2 h cap. The script 
 evidence JSON (`~/.cache/coding-agent-environment/reclaim/evidence-*.json`) with free space before and after. Adding another allowlist entry is its own reviewed pull request
 with owner authorization; reverting it is the rollback.
 
+### One-shot deps reclaim (`reclaim-shared-deps`, HORO-2679 comment 32228)
+
+A second allowlist entry runs `/usr/bin/python3 -I <checkout>/scripts/maintenance/reclaim-shared-deps.py` (same `heavy-run --class maintenance --bytes 1 --cargo-target-dir
+~/.cargo/shared-target` shape, no arguments). It is a **one-shot, distinct from any recurring deletion policy**: up to 60 GiB in total, ever (a private marker
+`~/.cache/coding-agent-environment/reclaim/deps-consumed-horo2679-32228-option-a.json` is created before the first unlink; a plan under 1 GiB refuses without creating it), only `no-recorded-root` dependency artifacts older than 72 h
+in `debug/deps`, never executables, `.d` files, release artifacts or `private-target-H-bdcca94a7`, refused while a build holds its lock or any path under `debug/deps` is open, and the
+entry expires 2026-12-12T00:00:00Z. Evidence: `deps-evidence-*.json` in the same directory. `scripts/maintenance/reclaim-shared-deps.py --dry-run` classifies and reports only (not
+allowlisted, so it runs directly, and it leaves no marker). Reverting the allowlist commit is the rollback.
+
 ## Local Agent builds through the queue: `la-cargo` (SPE-174)
 
 `scripts/la-cargo` is the tracked source of the wrapper installed at `~/.local/bin/la-cargo` (before SPE-174 it existed only as the
