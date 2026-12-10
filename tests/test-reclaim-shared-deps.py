@@ -173,6 +173,28 @@ class Refusals(Base):
             for f in Path(self.home, '.cache').rglob('deps-evidence-*.json'):
                 f.unlink()
 
+    def test_open_proc_macro_libraries_and_dep_info_are_ignored(self):
+        self.opened(('rust-analyzer-proc-macro-srv', 'debug/deps/libfoo-%s.dylib' % H), ('rust-analyzer-proc-macro-srv', 'debug/deps/libbar-%s.so' % H),
+                    ('rustc', 'debug/deps/foo-%s.d' % H))
+        self.assertEqual(self.run_it()[1]['result'], 'DONE')
+
+    def test_open_deletable_or_unknown_kinds_under_deps_refuse(self):
+        for rel in ('debug/deps/libfoo-%s.rlib' % H, 'debug/deps/libfoo-%s.rmeta' % H, 'debug/deps/foo-%s.o' % H,
+                    'debug/deps/foo-%s.x.cgu.0.rcgu.o' % H, 'debug/deps/foo-%s' % H, 'debug/deps/foo-%s.weird' % H,
+                    'debug/deps', 'debug/deps/libfoo-%s.dylib.tmp' % H, 'debug/incremental/x/y'):
+            self.opened(('rustc', rel))
+            self.refused('open path')
+            for f in Path(self.home, '.cache').rglob('deps-evidence-*.json'):
+                f.unlink()
+
+    def test_is_consumer_scope(self):
+        t = '/t'
+        for path, expected in (('/t/debug/deps/libx-1.dylib', False), ('/t/debug/deps/libx-1.so', False), ('/t/debug/deps/x-1.d', False),
+                               ('/t/debug/deps/libx-1.rlib', True), ('/t/debug/deps/x-1', True), ('/t/debug/deps', True),
+                               ('/t/debug/.cargo-lock', True), ('/t/release/.cargo-lock', True), ('/t/debug/.fingerprint/a/b', True),
+                               ('/t/debug/build/a', True), ('/t/release/deps/libx-1.rlib', False)):
+            self.assertIs(rd.is_consumer(path, t), expected, path)
+
     def test_unrelated_open_paths_do_not_block(self):
         self.opened(('libra-governor', 'debug/libra-governor/state'))
         self.assertEqual(self.run_it()[1]['result'], 'DONE')
