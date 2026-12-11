@@ -477,11 +477,11 @@ class Allowlist(MaintBase):
         script = ROOT / 'scripts/maintenance/reclaim-shared-deps.py'
         self.assertEqual(spec['argv'], ['/usr/bin/python3', '-I', str(script)])
         self.assertEqual(spec['target'], '.cargo/shared-target')
-        self.assertEqual(spec['not_after'], '2026-12-12T00:00:00Z')
+        self.assertEqual(spec['not_after'], '2026-12-18T00:00:00Z')
         ident, matched, reason = fresh.maintenance_match(spec['argv'], now=da._parse_time('2026-12-11T00:00:00Z'))
         self.assertEqual((ident, reason), ('reclaim-shared-deps', None), reason)
         self.assertIsNone(fresh.maintenance_match(spec['argv'] + ['--dry-run'], now=da._parse_time('2026-12-11T00:00:00Z'))[0])
-        self.assertIsNone(fresh.maintenance_match(spec['argv'], now=da._parse_time('2026-12-12T00:00:01Z'))[0])
+        self.assertIsNone(fresh.maintenance_match(spec['argv'], now=da._parse_time('2026-12-18T00:00:01Z'))[0])
 
     def test_the_shipped_deps_reclaim_entry_refuses_a_script_whose_hash_differs(self):
         fresh = load('disk_admission_shipped_deps2', 'scripts/disk-admission.py')

@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""One-shot, founder-authorized (HORO-2679 comment 32228, "Option A", 2026-12-10) bounded reclaim of dependency artifacts in
+"""One-shot, founder-authorized (HORO-2679 P0 directive 2026-12-11, 100 GiB total, additional to the earlier "Option A" of comment 32228,
+which keeps its own ledger and is never read here) bounded reclaim of dependency artifacts in
 ~/.cargo/shared-target/debug/deps. Runs as the allowlisted `maintenance` class of scripts/disk-admission.py (SPE-217). It is NOT a
 recurring deletion policy: the allowlist entry expires, and a second run needs a new reviewed entry.
 
-Scope, all hard-coded (the allowlisted argv carries no arguments): at most 60 GiB (hard-link-deduplicated estimate), only files of
+Scope, all hard-coded (the allowlisted argv carries no arguments): at most 100 GiB (hard-link-deduplicated estimate), only files of
 groups classified `no-recorded-root` by scripts/cargo-deps-reclaim.py (the group's own .d was read in full and records no source
 root), only rlib/rmeta/o/rcgu.o files (never .d files, executables, shared libraries, release artifacts or anything outside
 debug/deps), only files not modified for 72 hours, never a target whose path names a protected target, never while a Cargo build holds
 its lock or any process has a path under debug/deps open (checked before classification and again before deletion). The deletion itself
 is cargo-deps-reclaim.py `apply`, whose sha256 is pinned below: the allowlist pins only this script, so this script pins what it runs.
-The 60 GiB is one cumulative authorization, not a per-run limit, and not renewed by this script: a durable ledger
+The 100 GiB is one cumulative authorization, not a per-run limit, and not renewed by this script: a durable ledger
 (deps-budget-<authorization id>.json, same directory) holds total_bytes and an append-only list of charges. Before any deletion an execute
 run durably records (flock, atomic rename, fsync of file and directory) a `reserved` charge of min(plan, remaining) and caps the deletion to
 it; afterwards it finalizes that charge to max(estimate, measured free-space delta) (never below the bytes it removed). A run that dies
 leaves its charge `reserved`, still counted in full, so no interruption can reset or exceed the authorization. The first run of this
-ledger seeds one conservative charge for the earlier one-shot run (marker deps-consumed-<id>.json, which this script never edits and
-which must exist or the ledger cannot be created). A run refuses when under 1 GiB remains or the plan is under 1 GiB (before reserving).
-A further reclaim beyond the 60 GiB total needs a new authorization id, which changes this script and so its pin.
+ledger starts empty. Its authorization record (deps-consumed-<id>.json: the authorization id and the start time, which this script never edits
+and which must exist or the ledger cannot be created) is written once by the owner session when the grant is recorded; evidence stamped before
+that start belongs to an earlier authorization and does not block the first ledger. A run refuses when under 1 GiB remains or the plan is under 1 GiB (before reserving).
+A further reclaim beyond the 100 GiB total needs a new authorization id, which changes this script and so its pin.
 Always writes an evidence JSON; refuses (deletes nothing) on any doubt.
 
 Run with `--dry-run` (not allowlisted, so it cannot run through the maintenance class) to classify and report without deleting.
@@ -42,22 +44,22 @@ LSOF = '/usr/sbin/lsof'
 EXIT = {'DONE': 0, 'REFUSED': 2, 'FAILED': 5, 'INTERRUPTED': 6}
 GIB = 2 ** 30
 
-CAP_GIB = 60.0                    # founder-authorized total
+CAP_GIB = 100.0                   # founder-authorized total (HORO-2679, 2026-12-11 P0 directive), additional to and independent of Option A's 60 GiB
 MIN_AGE_HOURS = 72.0
 BATCH_GIB = 2.0
 MIN_PRODUCTIVE_GIB = 1.0          # an execute run whose plan is smaller refuses without reserving anything
 MIN_REMAINING_GIB = 1.0           # an execute run refuses when less than this remains of the cumulative authorization
-# The earlier one-shot run (marker deps-consumed-<id>.json, evidence deps-evidence-20261210T055645Z.json): estimate 34.125 GiB, free space
-# moved 113.7 -> 147.6 GiB. The founder chose the conservative charge of 36.6 GiB (remaining 23.4 GiB, not 25.9).
-SEED_ESTIMATE_GIB = 34.125
-SEED_MEASURED_GIB = 33.9
-SEED_CHARGED_GIB = 36.6
-SEED_EVIDENCE = 'deps-evidence-20261210T055645Z.json'
+# A new authorization starts with nothing charged (the earlier Option A authorization, horo2679-32228-option-a, keeps its own ledger and
+# remaining 5.38 GiB, which this script never reads or spends). A non-zero SEED_CHARGED_GIB would seed one legacy charge as before.
+SEED_ESTIMATE_GIB = 0.0
+SEED_MEASURED_GIB = 0.0
+SEED_CHARGED_GIB = 0.0
+SEED_EVIDENCE = None
 CLASSIFY_BUDGET_S = 1500          # whole job must fit the allowlist max_ttl_s of 3600 with the two lsof checks and the apply budget
 CLASSIFY_STEP_S = 300
 APPLY_BUDGET_S = 900
 VERDICT = 'no-recorded-root'
-AUTHORIZATION_ID = 'horo2679-32228-option-a'
+AUTHORIZATION_ID = 'horo2679-founder-100gib-2026-12-11'
 PROTECTED_NAMES = ('private-target-H-bdcca94a7',)
 # The deletion machinery this script runs. Any edit to it needs this pin, and therefore the allowlist pin, to be reviewed again.
 MACHINERY = 'cargo-deps-reclaim.py'
@@ -223,13 +225,22 @@ def read_marker(out_dir):
     return record
 
 
-def prior_run_evidence(out_dir):
+def stamp_of(started):
+    """'2026-12-11T14:00:00Z' -> '20261211T140000Z', the form used in evidence file names; None when it is not that shape."""
+    if not isinstance(started, str) or len(started) != 20 or started[4] != '-' or started[10] != 'T' or not started.endswith('Z'):
+        return None
+    return started.replace('-', '').replace(':', '')
+
+
+def prior_run_evidence(out_dir, since=None):
     """Names of evidence files, other than the seed's own, that show a real run that may have deleted something (so a missing ledger
-    cannot be reseeded). A dry run and a run that refused before reserving or deleting do not count. Raises Refused on any unreadable
-    evidence file: that is doubt."""
+    cannot be reseeded). A dry run and a run that refused before reserving or deleting do not count. Evidence stamped before `since` (the
+    authorization's own start) belongs to an earlier authorization and is ignored. Raises Refused on any unreadable evidence file: that
+    is doubt."""
     found = []
     try:
-        names = sorted(n for n in os.listdir(out_dir) if n.startswith('deps-evidence-') and n.endswith('.json') and n != SEED_EVIDENCE)
+        names = sorted(n for n in os.listdir(out_dir) if n.startswith('deps-evidence-') and n.endswith('.json') and n != SEED_EVIDENCE
+                       and (since is None or n[len('deps-evidence-'):-len('.json')] >= since))
     except OSError as exc:
         raise Refused('cannot list the reclaim directory: %s' % type(exc).__name__)
     for name in names:
@@ -250,15 +261,21 @@ def seed_ledger(out_dir):
     """The deterministic first ledger: the whole total and one finalized conservative charge for the run the marker records. Fail-closed:
     refuses when other evidence shows a real run happened, because the ledger would then be missing and not new."""
     record = read_marker(out_dir)
-    prior = prior_run_evidence(out_dir)
+    since = stamp_of(record.get('started'))
+    if since is None:
+        raise Refused('the authorization record has no valid start time')
+    prior = prior_run_evidence(out_dir, since)
     if prior:
         raise Refused('the budget ledger is missing but %d earlier run(s) left evidence (%s); an owner must reconstruct the ledger' % (len(prior), ', '.join(prior[:3])))
     started = record.get('started')
-    return {'authorization': AUTHORIZATION_ID, 'total_bytes': gib_bytes(CAP_GIB), 'charges': [{
-        'run_id': 'legacy-%s' % AUTHORIZATION_ID, 'status': 'finalized', 'reserved_bytes': gib_bytes(SEED_CHARGED_GIB),
-        'estimated_bytes': gib_bytes(SEED_ESTIMATE_GIB), 'measured_bytes': gib_bytes(SEED_MEASURED_GIB),
-        'charged_bytes': gib_bytes(SEED_CHARGED_GIB), 'evidence': SEED_EVIDENCE,
-        'ts': started if isinstance(started, str) else None, 'note': 'seeded from the spent one-shot marker; conservative founder charge'}]}
+    charges = []
+    if SEED_CHARGED_GIB > 0:
+        charges.append({
+            'run_id': 'legacy-%s' % AUTHORIZATION_ID, 'status': 'finalized', 'reserved_bytes': gib_bytes(SEED_CHARGED_GIB),
+            'estimated_bytes': gib_bytes(SEED_ESTIMATE_GIB), 'measured_bytes': gib_bytes(SEED_MEASURED_GIB),
+            'charged_bytes': gib_bytes(SEED_CHARGED_GIB), 'evidence': SEED_EVIDENCE,
+            'ts': started if isinstance(started, str) else None, 'note': 'seeded from the spent one-shot marker; conservative founder charge'})
+    return {'authorization': AUTHORIZATION_ID, 'total_bytes': gib_bytes(CAP_GIB), 'charges': charges}
 
 
 def validate_ledger(ledger):
