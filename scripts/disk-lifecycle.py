@@ -109,8 +109,11 @@ def read_state(state_dir, now=None):
     for a in attempts:
         if not (isinstance(a, dict) and isinstance(a.get('result'), str) and _finite(a.get('ts')) and 0 < a['ts'] <= now + FUTURE_SLACK_S):
             raise StateCorrupt('malformed')
-        if 'reclaimed_kb' in a and not (_finite(a['reclaimed_kb']) and a['reclaimed_kb'] >= 0):
-            raise StateCorrupt('malformed')
+        if 'reclaimed_kb' in a:
+            if not _finite(a['reclaimed_kb']):
+                raise StateCorrupt('malformed')
+            # A df-delta can be slightly negative (concurrent writers); an earlier version stored it as is. Not corruption: clamp.
+            a['reclaimed_kb'] = max(0, a['reclaimed_kb'])
     return data
 
 
@@ -178,7 +181,7 @@ def parse_outcome(code, out):
             continue
         if isinstance(rec, dict) and rec.get('result') in ('DONE', 'REFUSED', 'FAILED', 'INTERRUPTED'):
             kb = rec.get('reclaimed_kb_by_df')
-            return {'result': rec['result'], 'reclaimed_kb': kb if isinstance(kb, int) else 0, 'reason': str(rec.get('reason', ''))[:120]}
+            return {'result': rec['result'], 'reclaimed_kb': max(0, kb) if isinstance(kb, int) else 0, 'reason': str(rec.get('reason', ''))[:120]}
     if code == REFUSED_EXIT:
         return {'result': 'REFUSED', 'reclaimed_kb': 0, 'reason': 'queue-refused'}   # for example the allowlist entry expired
     if code == 75:

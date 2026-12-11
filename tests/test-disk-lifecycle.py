@@ -136,6 +136,21 @@ class ActionTests(Base):
         code, rep = self.tick(150, exec_=lambda argv, timeout: (None, ''))
         self.assertEqual((code, rep['outcome']['result']), (0, 'TIMEOUT'))
 
+    def test_negative_df_delta_is_clamped_and_state_stays_readable(self):
+        self.outcome = {'result': 'DONE', 'reclaimed_kb_by_df': -440}
+        code, rep = self.tick(130)
+        self.assertEqual((code, rep['outcome']['reclaimed_kb']), (0, 0))
+        self.assertEqual(self.state()['attempts'][-1]['reclaimed_kb'], 0)
+        code, rep = self.tick(130, T0 + 3 * 3600 + 1)
+        self.assertEqual(code, 0)
+
+    def test_legacy_negative_reclaimed_kb_in_state_is_tolerated(self):
+        os.makedirs(self.state_dir)
+        Path(self.state_dir, 'state.json').write_text(json.dumps({'attempts': [{'result': 'DONE', 'reclaimed_kb': -440, 'ts': int(T0) - 100}]}))
+        code, rep = self.tick(130)
+        self.assertEqual(code, 0)
+        self.assertNotIn('corrupt', json.dumps(rep))
+
     def test_history_is_bounded(self):
         for i in range(lc.HISTORY_KEEP + 3):
             self.tick(130, T0 + i * 3 * 3600)
@@ -260,7 +275,7 @@ class ReviewFixTests(Base):
         good = {'ts': int(T0) - 100, 'result': 'DONE', 'reclaimed_kb': 1}
         bad = [dict(good, ts=float('nan')), dict(good, ts=float('inf')), dict(good, ts=1e18), dict(good, ts=int(T0) + 10000),
                dict(good, ts=0), dict(good, ts=-5), dict(good, reclaimed_kb='lots'), dict(good, reclaimed_kb=float('nan')),
-               dict(good, reclaimed_kb=-1), dict(good, reclaimed_kb=True), dict(good, reclaimed_kb=None)]
+               dict(good, reclaimed_kb=True), dict(good, reclaimed_kb=None)]
         for attempt in bad:
             self.put_state([attempt])
             Path(self.state_dir, 'state.json').write_text(json.dumps({'attempts': [attempt]}, allow_nan=True))
