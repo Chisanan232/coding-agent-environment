@@ -40,6 +40,13 @@ class Base(unittest.TestCase):
         patcher = unittest.mock.patch.object(rd, 'MIN_PRODUCTIVE_GIB', 0.0)     # the fixtures are a few KiB
         patcher.start()
         self.addCleanup(patcher.stop)
+        # The shipped authorization starts empty; these cases exercise the generic ledger mechanism through the legacy-seed path, so they
+        # run with the earlier Option A figures. ShippedAuthorization below pins the real constants.
+        for name, value in (('CAP_GIB', 60.0), ('SEED_ESTIMATE_GIB', 34.125), ('SEED_MEASURED_GIB', 33.9), ('SEED_CHARGED_GIB', 36.6),
+                            ('SEED_EVIDENCE', 'deps-evidence-20261210T055645Z.json')):
+            seed_patch = unittest.mock.patch.object(rd, name, value)
+            seed_patch.start()
+            self.addCleanup(seed_patch.stop)
 
     def marker(self):
         return self.out / ('deps-consumed-%s.json' % rd.AUTHORIZATION_ID)
@@ -488,7 +495,7 @@ class LedgerLoss(Base):
     def test_real_run_evidence_blocks_a_reseed(self):
         for i, rec in enumerate(({'result': 'DONE', 'dry_run': False}, {'result': 'INTERRUPTED', 'dry_run': False},
                                  {'result': 'FAILED', 'dry_run': False, 'apply_output': []})):
-            name = self.out / ('deps-evidence-20261210T00010%dZ.json' % i)
+            name = self.out / ('deps-evidence-20261210T06010%dZ.json' % i)
             name.write_text(json.dumps(rec))
             before = self.names()
             code, run = self.run_it()
@@ -501,7 +508,7 @@ class LedgerLoss(Base):
 
     def test_unreadable_evidence_refuses_the_seeding(self):
         for make in (lambda p: p.write_text('{broken'), lambda p: p.write_text('[]'), lambda p: p.mkdir()):
-            path = self.out / 'deps-evidence-20261210T000200Z.json'
+            path = self.out / 'deps-evidence-20261210T060200Z.json'
             make(path)
             code, rec = self.run_it()
             self.assertEqual((code, rec['result']), (2, 'REFUSED'), rec)
@@ -541,6 +548,43 @@ class AllowlistPin(unittest.TestCase):
         self.assertEqual(entry['sha256'], hashlib.sha256(SCRIPT.read_bytes()).hexdigest())
 
 
+class ShippedAuthorization(Base):
+    """The real constants: a 100 GiB cumulative authorization that starts empty, separate from Option A's ledger."""
+    def setUp(self):
+        super().setUp()
+        unittest.mock.patch.stopall()
+        unittest.mock.patch.object(rd, 'MIN_PRODUCTIVE_GIB', 0.0).start()
+        self.addCleanup(unittest.mock.patch.stopall)
+        self.marker().write_text(json.dumps({'authorization': rd.AUTHORIZATION_ID, 'cap_gib': 100.0, 'started': '2026-12-11T14:30:00Z'}))
+
+    def test_the_shipped_limits(self):
+        self.assertEqual((rd.CAP_GIB, rd.MIN_AGE_HOURS, rd.VERDICT, rd.SEED_CHARGED_GIB), (100.0, 72.0, 'no-recorded-root', 0.0))
+        self.assertEqual(rd.AUTHORIZATION_ID, 'horo2679-founder-100gib-2026-12-11')
+
+    def test_the_first_ledger_is_empty_and_the_whole_100_gib_remains(self):
+        rd.reserve(str(self.out), 'r1', 2 ** 30)
+        ledger = self.ledger()
+        self.assertEqual(ledger['total_bytes'], 100 * 2 ** 30)
+        self.assertEqual([c['run_id'] for c in ledger['charges']], ['r1'])
+        self.assertEqual(rd.remaining_bytes(ledger), 99 * 2 ** 30)
+
+    def test_earlier_authorization_evidence_does_not_block_the_first_ledger(self):
+        (self.out / 'deps-evidence-20261210T131940Z.json').write_text(json.dumps({'result': 'DONE', 'dry_run': False}))
+        rd.reserve(str(self.out), 'r1', 2 ** 30)
+        self.assertEqual(len(self.ledger()['charges']), 1)
+
+    def test_real_run_evidence_after_the_start_blocks_a_reseed(self):
+        (self.out / 'deps-evidence-20261211T150000Z.json').write_text(json.dumps({'result': 'DONE', 'dry_run': False}))
+        with self.assertRaises(rd.Refused):
+            rd.reserve(str(self.out), 'r1', 2 ** 30)
+        self.assertFalse((self.out / ('deps-budget-%s.json' % rd.AUTHORIZATION_ID)).exists())
+
+    def test_a_marker_without_a_valid_start_refuses(self):
+        self.marker().write_text(json.dumps({'authorization': rd.AUTHORIZATION_ID, 'cap_gib': 100.0}))
+        with self.assertRaises(rd.Refused):
+            rd.reserve(str(self.out), 'r1', 2 ** 30)
+
+
 class Productive(Base):
     def setUp(self):
         super().setUp()
@@ -565,7 +609,7 @@ class Productive(Base):
     def test_a_plan_over_the_threshold_runs(self):
         with unittest.mock.patch.object(rd, 'MIN_PRODUCTIVE_GIB', 0.00001):
             self.assertEqual(self.run_it()[1]['result'], 'DONE')
-        self.assertEqual(len(self.ledger()['charges']), 2)
+        self.assertEqual(len(self.ledger()['charges']), 1)      # the shipped authorization starts empty: only this run's charge
 
     def test_the_ledger_directory_is_synced(self):
         synced = []
