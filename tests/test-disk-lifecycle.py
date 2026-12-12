@@ -147,6 +147,20 @@ class ActionTests(Base):
         rep = self.tick(130, T0 + 2 * 3600)[1]                         # a 40 GiB fall, but the last attempt was 2 h ago (priority cooldown 3 h)
         self.assertEqual((rep['action'], rep['reason']), ('cooldown', 'cooldown'))
 
+    def test_odd_sample_lines_never_break_the_tick(self):
+        os.makedirs(self.state_dir)
+        Path(self.state_dir, 'samples.jsonl').write_text('123\n[1]\nnull\n"x"\n{"free_bytes": true, "ts": 5}\n{"free_bytes": -1, "ts": 5}\n\xff\n')
+        code, rep = self.tick(130)
+        self.assertEqual((code, rep['action']), (0, 'ran'))
+
+    def test_an_old_reference_sample_does_not_count_as_regrowth(self):
+        self.outcome = {'result': 'DONE', 'reclaimed_kb_by_df': KB_PER_GIB}
+        self.tick(130)
+        self.tick(130, T0 + 4 * 3600)
+        self.tick(150, T0 + 8 * 3600)
+        rep = self.tick(130, T0 + 8 * 3600 + 4 * 3600)[1]             # 20 GiB lower, but the reference sample is 4 h old (window 3 h)
+        self.assertEqual((rep['action'], rep['reason']), ('cooldown', 'backoff'))
+
     def test_no_backoff_when_one_reclaim_was_large(self):
         self.outcome = {'result': 'DONE', 'reclaimed_kb_by_df': 40 * KB_PER_GIB}
         self.tick(130)
