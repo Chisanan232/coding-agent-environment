@@ -125,6 +125,28 @@ class ActionTests(Base):
         self.assertEqual(self.tick(130, T0 + 4 * 3600 + 24 * 3600 - 1)[1]['action'], 'cooldown')
         self.assertEqual(self.tick(130, T0 + 4 * 3600 + 24 * 3600)[1]['action'], 'ran')
 
+    def test_backoff_lapses_when_free_space_falls_fast(self):
+        self.outcome = {'result': 'DONE', 'reclaimed_kb_by_df': KB_PER_GIB}
+        self.tick(130)
+        self.tick(130, T0 + 4 * 3600)
+        self.tick(150, T0 + 8 * 3600)                                  # still backing off; this sample is the reference
+        code, rep = self.tick(130, T0 + 9 * 3600)                      # 20 GiB lower than the previous sample: builds refill the cache
+        self.assertEqual((code, rep['action']), (0, 'ran'))
+
+    def test_a_small_fall_does_not_lift_the_backoff(self):
+        self.outcome = {'result': 'DONE', 'reclaimed_kb_by_df': KB_PER_GIB}
+        self.tick(130)
+        self.tick(130, T0 + 4 * 3600)
+        self.tick(150, T0 + 8 * 3600)
+        rep = self.tick(138, T0 + 9 * 3600)[1]                         # 12 GiB lower: under the 15 GiB threshold
+        self.assertEqual((rep['action'], rep['reason']), ('cooldown', 'backoff'))
+
+    def test_regrowth_never_lifts_the_normal_cooldown(self):
+        self.tick(150)
+        self.tick(170, T0 + 3600)                                      # watch tier, only sampled
+        rep = self.tick(130, T0 + 2 * 3600)[1]                         # a 40 GiB fall, but the last attempt was 2 h ago (priority cooldown 3 h)
+        self.assertEqual((rep['action'], rep['reason']), ('cooldown', 'cooldown'))
+
     def test_no_backoff_when_one_reclaim_was_large(self):
         self.outcome = {'result': 'DONE', 'reclaimed_kb_by_df': 40 * KB_PER_GIB}
         self.tick(130)
