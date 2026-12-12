@@ -41,12 +41,14 @@ Standing contract (universal; specialised procedure loads only when it applies):
 <!-- coding-agent-environment:baseline:standing-contract:end -->
 
 <!-- coding-agent-environment:baseline:campaign-completion:start -->
-Campaign completion (mission and stop condition; detailed loop in `decision-delegation`):
+Campaign completion (mission and stop condition; detailed loop and idle check in `decision-delegation`):
 
-- The mission is evidence-backed technical `READY_FOR_RELEASE` of the approved scope. A merged PR, passing test batch, review, checkpoint, handoff or status report is an intermediate result, never completion: after each, select and run the next executable task. Status accompanies work, never replaces it. Release, deployment or publication needs the founder's separate explicit approval.
-- When blocked, find whether the blocker covers one task or all remaining scope and continue the independent work. For a CI, resource or dependency wait use a real watcher or resume mechanism and record its identifier, trigger, expiry and next action; claim automatic resumption only if it exists. If nothing can proceed, report the exact dependency, evidence and smallest intervention, never completion.
+- The mission is evidence-backed technical `READY_FOR_RELEASE` of the approved scope. A merged PR, an empty PR queue, passing test batch, review, checkpoint, handoff or status report is an intermediate result, never completion: after each, select and run the next executable task. Keep going until every automatable task of the authorized campaign is exhausted. Status accompanies work, never replaces it. Release, deployment or publication needs the founder's separate explicit approval.
+- Before calling a campaign idle, run the skill's idle check (Jira backlog and roadmap branches reconciled; no actionable implementation, test or evidence, review or merge, or documentation; no independent work around a blocker; every blocker external or a material owner decision). If any item is false, continue.
+- A blocked task is not a blocked campaign: find whether the blocker covers one task or all remaining scope and continue the independent work. Every blocked item names a concrete prerequisite and a real watcher or resume mechanism; record its identifier, trigger, expiry and next action; claim automatic resumption only if it exists. Prefer passive event-driven waiting to model polling and never repeat an unchanged status.
+- Routine engineering decisions are agent-owned; reuse an existing owner decision. Technical uncertainty and failed validation call for investigation and remediation, not an owner packet. Unavailable evidence is NOT_VERIFIED, never PASS; record remaining risks honestly. Security, admission, review and release gates stay intact.
 - A refused heavy admission does not forbid light work (docs, reviews, focused tests, ticket reconciliation): queue the heavy task through the admission mechanism, work the rest, resume on grant. Never override a resource safety limit or touch another owner's workload.
-- Do not re-ask for already-authorized work. Ask only for material product or scope decisions, actions outside authorization, or unavoidable credential or host interaction, with the proposal, recommendation, impact and minimal action, and keep working.
+- Do not re-ask for already-authorized work. Ask only for material product or scope decisions, actions outside authorization, or unavoidable credential or host interaction, as one consolidated packet with the proposal, recommendation, impact and minimal action, and keep working.
 <!-- coding-agent-environment:baseline:campaign-completion:end -->
 
 For frontend design, use the UI/UX policy bundled with `acceptance-validation`
