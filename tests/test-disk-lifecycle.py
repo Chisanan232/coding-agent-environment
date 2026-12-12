@@ -125,6 +125,52 @@ class ActionTests(Base):
         self.assertEqual(self.tick(130, T0 + 4 * 3600 + 24 * 3600 - 1)[1]['action'], 'cooldown')
         self.assertEqual(self.tick(130, T0 + 4 * 3600 + 24 * 3600)[1]['action'], 'ran')
 
+    def test_backoff_lapses_when_free_space_falls_fast(self):
+        self.outcome = {'result': 'DONE', 'reclaimed_kb_by_df': KB_PER_GIB}
+        self.tick(130)
+        self.tick(130, T0 + 4 * 3600)
+        self.tick(150, T0 + 8 * 3600)                                  # still backing off; this sample is the reference
+        code, rep = self.tick(130, T0 + 9 * 3600)                      # 20 GiB lower than the previous sample: builds refill the cache
+        self.assertEqual((code, rep['action']), (0, 'ran'))
+
+    def test_a_small_fall_does_not_lift_the_backoff(self):
+        self.outcome = {'result': 'DONE', 'reclaimed_kb_by_df': KB_PER_GIB}
+        self.tick(130)
+        self.tick(130, T0 + 4 * 3600)
+        self.tick(150, T0 + 8 * 3600)
+        rep = self.tick(138, T0 + 9 * 3600)[1]                         # 12 GiB lower: under the 15 GiB threshold
+        self.assertEqual((rep['action'], rep['reason']), ('cooldown', 'backoff'))
+
+    def test_regrowth_never_lifts_the_normal_cooldown(self):
+        self.tick(150)
+        self.tick(170, T0 + 3600)                                      # watch tier, only sampled
+        rep = self.tick(130, T0 + 2 * 3600)[1]                         # a 40 GiB fall, but the last attempt was 2 h ago (priority cooldown 3 h)
+        self.assertEqual((rep['action'], rep['reason']), ('cooldown', 'cooldown'))
+
+    def test_odd_sample_lines_never_break_the_tick(self):
+        os.makedirs(self.state_dir)
+        Path(self.state_dir, 'samples.jsonl').write_text('123\n[1]\nnull\n"x"\n{"free_bytes": true, "ts": 5}\n{"free_bytes": -1, "ts": 5}\n\xff\n')
+        code, rep = self.tick(130)
+        self.assertEqual((code, rep['action']), (0, 'ran'))
+
+    def test_huge_integers_in_samples_or_state_do_not_raise(self):
+        huge = '9' * 400
+        os.makedirs(self.state_dir)
+        Path(self.state_dir, 'samples.jsonl').write_text('{"ts": 5, "free_bytes": %s}\n{"ts": %s, "free_bytes": 5}\n' % (huge, huge))
+        code, rep = self.tick(130)
+        self.assertEqual((code, rep['action']), (0, 'ran'))
+        Path(self.state_dir, 'state.json').write_text('{"attempts": [{"ts": %s, "result": "DONE"}]}' % huge)
+        code, rep = self.tick(130, T0 + 10 * 3600)
+        self.assertEqual((code, rep['action']), (3, 'state-corrupt'))      # fail closed, not a crash
+
+    def test_an_old_reference_sample_does_not_count_as_regrowth(self):
+        self.outcome = {'result': 'DONE', 'reclaimed_kb_by_df': KB_PER_GIB}
+        self.tick(130)
+        self.tick(130, T0 + 4 * 3600)
+        self.tick(150, T0 + 8 * 3600)
+        rep = self.tick(130, T0 + 8 * 3600 + 4 * 3600)[1]             # 20 GiB lower, but the reference sample is 4 h old (window 3 h)
+        self.assertEqual((rep['action'], rep['reason']), ('cooldown', 'backoff'))
+
     def test_no_backoff_when_one_reclaim_was_large(self):
         self.outcome = {'result': 'DONE', 'reclaimed_kb_by_df': 40 * KB_PER_GIB}
         self.tick(130)
