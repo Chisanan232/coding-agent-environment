@@ -18,6 +18,7 @@ PRIORITY_AT = 140 * GIB          # below: priority reclamation (the 100 GiB admi
 COOLDOWN_S = {'maintenance': 12 * 3600, 'priority': 3 * 3600}
 REFUSED_RETRY_S = 3600
 BACKOFF_S = 24 * 3600
+REGROWTH_WINDOW_S = 3 * 3600         # the reference sample must be at most this old
 REGROWTH_DROP = 15 * GIB             # free fell this much since the previous sample: builds are refilling the cache, so the yield-based backoff lapses
 SMALL_RECLAIM_KB = 2 * 1024 * 1024   # a DONE attempt that frees less than 2 GiB counts as small; two in a row trigger the backoff
 ACTION_TIMEOUT_S = 5400              # heavy-run's own wait is capped below; the reclaim job holds at most 1 h
@@ -150,22 +151,26 @@ def append_sample(state_dir, sample):
         handle.write(json.dumps(sample, separators=(',', ':')) + '\n')
 
 
-def last_sample_free(state_dir):
-    """`free_bytes` of the newest sample on disk (before this tick appends its own), or None. The samples are df readings only."""
+def last_sample_free(state_dir, now=None):
+    """`(free_bytes, ts)` of the newest well-formed sample on disk (before this tick appends its own), or None. The samples are df readings
+    only. Never raises: a line that is not a JSON object, or has odd values, is skipped."""
     try:
         with open(os.path.join(state_dir, 'samples.jsonl'), 'rb') as handle:
             handle.seek(0, os.SEEK_END)
             handle.seek(max(0, handle.tell() - 4096))
             lines = handle.read().decode('utf-8', 'replace').splitlines()
-        for line in reversed(lines):
-            try:
-                value = json.loads(line).get('free_bytes')
-            except ValueError:
-                continue
-            if _finite(value) and value >= 0:
-                return value
     except OSError:
-        pass
+        return None
+    for line in reversed(lines):
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        free, ts = record.get('free_bytes'), record.get('ts')
+        if _finite(free) and free >= 0 and _finite(ts) and ts > 0:
+            return free, ts
     return None
 
 
@@ -235,8 +240,9 @@ def tick(dry_run=False, environ=None, isolated=None):
         except OSError:
             os.close(lock)
             return 0, dict(report, action='busy')
-    previous_free = last_sample_free(state_dir)
-    regrowing = previous_free is not None and previous_free - free >= REGROWTH_DROP
+    previous = last_sample_free(state_dir)
+    # A fall counts only against a recent reference sample: across an outage or a sampling gap it says nothing about regrowth.
+    regrowing = previous is not None and 0 <= now - previous[1] <= REGROWTH_WINDOW_S and previous[0] - free >= REGROWTH_DROP
     try:
         if not dry_run:
             append_sample(state_dir, {'ts': int(now), 'free_bytes': free, 'tier': tier})
