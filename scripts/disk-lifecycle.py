@@ -18,6 +18,8 @@ PRIORITY_AT = 140 * GIB          # below: priority reclamation (the 100 GiB admi
 COOLDOWN_S = {'maintenance': 12 * 3600, 'priority': 3 * 3600}
 REFUSED_RETRY_S = 3600
 BACKOFF_S = 24 * 3600
+REGROWTH_WINDOW_S = 3 * 3600         # the reference sample must be at most this old
+REGROWTH_DROP = 15 * GIB             # free fell this much since the previous sample: builds are refilling the cache, so the yield-based backoff lapses
 SMALL_RECLAIM_KB = 2 * 1024 * 1024   # a DONE attempt that frees less than 2 GiB counts as small; two in a row trigger the backoff
 ACTION_TIMEOUT_S = 5400              # heavy-run's own wait is capped below; the reclaim job holds at most 1 h
 MAX_WAIT_S = 900
@@ -89,7 +91,12 @@ def free_bytes(hooks):
 
 
 def _finite(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:   # an int beyond float range is valid JSON but not a plausible reading
+        return False
 
 
 def read_state(state_dir, now=None):
@@ -149,8 +156,32 @@ def append_sample(state_dir, sample):
         handle.write(json.dumps(sample, separators=(',', ':')) + '\n')
 
 
-def next_eligible(state, tier, now):
-    """(epoch seconds after which an attempt is allowed, reason)."""
+def last_sample_free(state_dir, now=None):
+    """`(free_bytes, ts)` of the newest well-formed sample on disk (before this tick appends its own), or None. The samples are df readings
+    only. Never raises: a line that is not a JSON object, or has odd values, is skipped."""
+    try:
+        with open(os.path.join(state_dir, 'samples.jsonl'), 'rb') as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 4096))
+            lines = handle.read().decode('utf-8', 'replace').splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        free, ts = record.get('free_bytes'), record.get('ts')
+        if _finite(free) and free >= 0 and _finite(ts) and ts > 0:
+            return free, ts
+    return None
+
+
+def next_eligible(state, tier, now, regrowing=False):
+    """(epoch seconds after which an attempt is allowed, reason). `regrowing` (free space fell by REGROWTH_DROP since the previous sample)
+    lifts only the yield-based backoff, never the normal cooldown."""
     attempts = state.get('attempts', [])
     if not attempts:
         return 0.0, 'no-previous-attempt'
@@ -160,7 +191,7 @@ def next_eligible(state, tier, now):
         wait, why = REFUSED_RETRY_S, 'refused-retry'   # a leftover PENDING attempt (crash or failed write) takes the normal cooldown below
     else:
         wait, why = COOLDOWN_S[tier], 'cooldown'
-    if len(done) >= 2 and all(a.get('reclaimed_kb', 0) < SMALL_RECLAIM_KB for a in done[-2:]):
+    if not regrowing and len(done) >= 2 and all(a.get('reclaimed_kb', 0) < SMALL_RECLAIM_KB for a in done[-2:]):
         wait, why = max(wait, BACKOFF_S), 'backoff'
     return last['ts'] + wait, why
 
@@ -214,6 +245,9 @@ def tick(dry_run=False, environ=None, isolated=None):
         except OSError:
             os.close(lock)
             return 0, dict(report, action='busy')
+    previous = last_sample_free(state_dir)
+    # A fall counts only against a recent reference sample: across an outage or a sampling gap it says nothing about regrowth.
+    regrowing = previous is not None and 0 <= now - previous[1] <= REGROWTH_WINDOW_S and previous[0] - free >= REGROWTH_DROP
     try:
         if not dry_run:
             append_sample(state_dir, {'ts': int(now), 'free_bytes': free, 'tier': tier})
@@ -225,7 +259,7 @@ def tick(dry_run=False, environ=None, isolated=None):
             state = read_state(state_dir, now)
         except StateCorrupt as exc:
             return 3, dict(report, action='state-corrupt', reason=str(exc))
-        allowed_at, why = next_eligible(state, tier, now)
+        allowed_at, why = next_eligible(state, tier, now, regrowing)
         if now < allowed_at:
             return 0, dict(report, action='cooldown', reason=why, next_eligible_ts=int(allowed_at))
         argv = action_argv(canonical, home, hooks)
