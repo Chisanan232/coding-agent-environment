@@ -19,6 +19,11 @@ templates). See ADR 0014 for the decision and `docs/OWNER-MERGE-WORKFLOW.md` for
 
 No host, GitHub or organization policy is bypassed.
 
+Autonomous completion and owner escalation (ADR-0022, SPE-251): a campaign runs until every genuinely automatable task is exhausted. An
+empty PR queue is not completion, a blocked task is not a blocked campaign, a campaign is called idle only after the eight-item idle check
+in `decision-delegation`, unavailable evidence is NOT_VERIFIED, and unavoidable owner-only steps go to the owner as one packet. This policy
+relaxes no security, admission, review, merge or release requirement.
+
 ## 2. Which concern is handled by which mechanism
 
 | Concern | Mechanism | Deterministic? |
