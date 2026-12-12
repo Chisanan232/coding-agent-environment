@@ -18,6 +18,7 @@ PRIORITY_AT = 140 * GIB          # below: priority reclamation (the 100 GiB admi
 COOLDOWN_S = {'maintenance': 12 * 3600, 'priority': 3 * 3600}
 REFUSED_RETRY_S = 3600
 BACKOFF_S = 24 * 3600
+REGROWTH_DROP = 15 * GIB             # free fell this much since the previous sample: builds are refilling the cache, so the yield-based backoff lapses
 SMALL_RECLAIM_KB = 2 * 1024 * 1024   # a DONE attempt that frees less than 2 GiB counts as small; two in a row trigger the backoff
 ACTION_TIMEOUT_S = 5400              # heavy-run's own wait is capped below; the reclaim job holds at most 1 h
 MAX_WAIT_S = 900
@@ -149,8 +150,28 @@ def append_sample(state_dir, sample):
         handle.write(json.dumps(sample, separators=(',', ':')) + '\n')
 
 
-def next_eligible(state, tier, now):
-    """(epoch seconds after which an attempt is allowed, reason)."""
+def last_sample_free(state_dir):
+    """`free_bytes` of the newest sample on disk (before this tick appends its own), or None. The samples are df readings only."""
+    try:
+        with open(os.path.join(state_dir, 'samples.jsonl'), 'rb') as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 4096))
+            lines = handle.read().decode('utf-8', 'replace').splitlines()
+        for line in reversed(lines):
+            try:
+                value = json.loads(line).get('free_bytes')
+            except ValueError:
+                continue
+            if _finite(value) and value >= 0:
+                return value
+    except OSError:
+        pass
+    return None
+
+
+def next_eligible(state, tier, now, regrowing=False):
+    """(epoch seconds after which an attempt is allowed, reason). `regrowing` (free space fell by REGROWTH_DROP since the previous sample)
+    lifts only the yield-based backoff, never the normal cooldown."""
     attempts = state.get('attempts', [])
     if not attempts:
         return 0.0, 'no-previous-attempt'
@@ -160,7 +181,7 @@ def next_eligible(state, tier, now):
         wait, why = REFUSED_RETRY_S, 'refused-retry'   # a leftover PENDING attempt (crash or failed write) takes the normal cooldown below
     else:
         wait, why = COOLDOWN_S[tier], 'cooldown'
-    if len(done) >= 2 and all(a.get('reclaimed_kb', 0) < SMALL_RECLAIM_KB for a in done[-2:]):
+    if not regrowing and len(done) >= 2 and all(a.get('reclaimed_kb', 0) < SMALL_RECLAIM_KB for a in done[-2:]):
         wait, why = max(wait, BACKOFF_S), 'backoff'
     return last['ts'] + wait, why
 
@@ -214,6 +235,8 @@ def tick(dry_run=False, environ=None, isolated=None):
         except OSError:
             os.close(lock)
             return 0, dict(report, action='busy')
+    previous_free = last_sample_free(state_dir)
+    regrowing = previous_free is not None and previous_free - free >= REGROWTH_DROP
     try:
         if not dry_run:
             append_sample(state_dir, {'ts': int(now), 'free_bytes': free, 'tier': tier})
@@ -225,7 +248,7 @@ def tick(dry_run=False, environ=None, isolated=None):
             state = read_state(state_dir, now)
         except StateCorrupt as exc:
             return 3, dict(report, action='state-corrupt', reason=str(exc))
-        allowed_at, why = next_eligible(state, tier, now)
+        allowed_at, why = next_eligible(state, tier, now, regrowing)
         if now < allowed_at:
             return 0, dict(report, action='cooldown', reason=why, next_eligible_ts=int(allowed_at))
         argv = action_argv(canonical, home, hooks)
