@@ -187,14 +187,14 @@ owning session's own ticket. A granted or claimed queue entry that expired uncla
 by its owner and never recorded as done.
 
 Failed or missing evidence. A failed validation is investigated and fixed (root cause, remediation, rerun on the exact head); an
-owner-choice packet is for a decision only the owner can make, never a substitute for the fix. Evidence that is unavailable or was
+owner-choice packet is for a decision only the owner can make, never a substitute for the fix (the standing contract's DEFER, WAIVE or REMOVE proposal for a non-core criterion is the one owner route for a criterion, and a core failure stays blocking). Evidence that is unavailable or was
 not produced is NOT_VERIFIED, never PASS. Remaining risks are stated in the ticket and the PR.
 
 Quiet status. Report only a change: compare with the previous record and send nothing when state is unchanged (the scheduler
 observer's `NO_CHANGE` and the stall monitor's de-duplication are the model). Do not re-investigate what an earlier record settled.
 
-Owner-only operations. Collect every unavoidable owner-only step of a campaign (installs, permission or host settings, credentials,
-a host ASK) into one packet: the exact operation, why only the owner can do it, what it unblocks and the rollback. Do not send them
+Owner-only operations. Collect every unavoidable owner-only step of a campaign (installs, permission or host settings, credentials) into one
+packet; a host ASK or denial keeps its own path (`ask-pending.py` record, reported once with the exact operation) and is never held back for the packet. The packet is: the exact operation, why only the owner can do it, what it unblocks and the rollback. Do not send them
 one at a time. Everything not in the packet keeps running. Routine technical choices, an existing owner decision, and ordinary
 uncertainty are not packet items: decide, reuse the recorded decision, or investigate.
 

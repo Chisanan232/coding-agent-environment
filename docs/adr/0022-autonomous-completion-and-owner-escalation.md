@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (founder directive, 2026-12-12; SPE-251). Extends the campaign-completion contract of SPE-144 and the Level 0-4 decision model of
+Accepted (founder directive in chat, 2026-12-12, recorded verbatim in the description of SPE-251). Extends the campaign-completion contract of SPE-144 and the Level 0-4 decision model of
 `decision-delegation`; it does not replace them.
 
 ## Context
