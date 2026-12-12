@@ -139,7 +139,7 @@ class Text(unittest.TestCase):
             for phrase in ["an empty PR queue", "Before calling a campaign idle, run the skill's idle check",
                            "A blocked task is not a blocked campaign", "names a concrete prerequisite",
                            "Prefer passive event-driven waiting to model polling", "never repeat an unchanged status",
-                           "Routine engineering decisions are agent-owned; reuse an existing owner decision",
+                           "Routine (Level 0-1) engineering decisions are agent-owned; reuse an existing owner decision",
                            "failed validation call for investigation and remediation, not an owner packet",
                            "Unavailable evidence is NOT_VERIFIED, never PASS", "as one consolidated packet"]:
                 with self.subTest(host=host, phrase=phrase):
@@ -150,7 +150,7 @@ class Text(unittest.TestCase):
                        "Blocked-item register", "Missed or lost signals", "A notification is never the only way a prerequisite is learned",
                        "recorded on the ticket as NOT_DELIVERED", "expired unclaimed means the work did not run",
                        "Evidence that is unavailable or was not produced is NOT_VERIFIED, never PASS", "Report only a change",
-                       "Collect every unavoidable owner-only step of a campaign", "Nothing here weakens a security, resource admission"]:
+                       "Collect every unavoidable owner-only step of a campaign", "a host ASK or denial keeps its own path", "Nothing here weakens a security, resource admission"]:
             with self.subTest(phrase):
                 self.assertIn(phrase, self.skill)
 
