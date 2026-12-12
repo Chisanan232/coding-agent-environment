@@ -153,6 +153,16 @@ class ActionTests(Base):
         code, rep = self.tick(130)
         self.assertEqual((code, rep['action']), (0, 'ran'))
 
+    def test_huge_integers_in_samples_or_state_do_not_raise(self):
+        huge = '9' * 400
+        os.makedirs(self.state_dir)
+        Path(self.state_dir, 'samples.jsonl').write_text('{"ts": 5, "free_bytes": %s}\n{"ts": %s, "free_bytes": 5}\n' % (huge, huge))
+        code, rep = self.tick(130)
+        self.assertEqual((code, rep['action']), (0, 'ran'))
+        Path(self.state_dir, 'state.json').write_text('{"attempts": [{"ts": %s, "result": "DONE"}]}' % huge)
+        code, rep = self.tick(130, T0 + 10 * 3600)
+        self.assertEqual((code, rep['action']), (3, 'state-corrupt'))      # fail closed, not a crash
+
     def test_an_old_reference_sample_does_not_count_as_regrowth(self):
         self.outcome = {'result': 'DONE', 'reclaimed_kb_by_df': KB_PER_GIB}
         self.tick(130)
