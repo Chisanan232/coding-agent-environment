@@ -156,6 +156,50 @@ founder to do by hand, and neither stops independent work.
 Respect an explicit single-run limit, spend cap, host restriction and the final
 release approval. Do not re-ask for already-authorized work.
 
+### Idle check and blocked items (autonomous completion and owner escalation, SPE-251)
+
+The aim is to run until every genuinely automatable task of the authorized campaign is exhausted. An empty PR queue, an
+empty heavy queue, a quiet inbox and a finished status report are not proof of that. A blocked task is not a blocked campaign.
+
+Idle check. Before calling a campaign idle (stopped, waiting or ready for the owner), verify each item and cite its evidence:
+
+1. The whole authorized Jira backlog is reconciled (every open child, linked and follow-up ticket has a current status, owner and next action).
+2. Every applicable roadmap branch and open PR of the campaign has been checked.
+3. No actionable implementation remains.
+4. No actionable test or evidence collection remains (a test that can run now, or an evidence file that can be produced now).
+5. No actionable review or merge remains.
+6. No actionable documentation work remains.
+7. No independent work can proceed around a blocker.
+8. Every remaining blocker is genuinely external or needs a material owner decision, and has a concrete prerequisite.
+
+If any item is false, continue executing; do not report idle. A report that claims idle lists the eight results.
+
+Blocked-item register. Record each blocked item on its ticket (or the campaign record) with: the blocker, the concrete prerequisite
+(the exact external event or owner decision that ends it), the independent work still proceeding, the real watcher (identifier,
+trigger, expiry) and the resume action. Prefer a passive, event-driven wait to model polling: a Monitor `until` loop on the
+prerequisite state, a `campaign-resume.py` or SPE-96 event (`pr_merged`, `file_exists`, `not_before`), an admission queue grant, an
+`ask-pending.py` record for a host ASK. Never invent a watcher; a wait with none is armed or reported as unwatched.
+
+Missed or lost signals. A notification is never the only way a prerequisite is learned. Watch the state itself (queue status, PR
+state, a file, a Jira field), not receipt of a message. A cross-session message that was held, refused or expired is recorded on the
+ticket as NOT_DELIVERED; it is not resent while held, the prerequisite stays on the register, and the same fact is placed on the
+owning session's own ticket. A granted or claimed queue entry that expired unclaimed means the work did not run: it is resubmitted
+by its owner and never recorded as done.
+
+Failed or missing evidence. A failed validation is investigated and fixed (root cause, remediation, rerun on the exact head); an
+owner-choice packet is for a decision only the owner can make, never a substitute for the fix. Evidence that is unavailable or was
+not produced is NOT_VERIFIED, never PASS. Remaining risks are stated in the ticket and the PR.
+
+Quiet status. Report only a change: compare with the previous record and send nothing when state is unchanged (the scheduler
+observer's `NO_CHANGE` and the stall monitor's de-duplication are the model). Do not re-investigate what an earlier record settled.
+
+Owner-only operations. Collect every unavoidable owner-only step of a campaign (installs, permission or host settings, credentials,
+a host ASK) into one packet: the exact operation, why only the owner can do it, what it unblocks and the rollback. Do not send them
+one at a time. Everything not in the packet keeps running. Routine technical choices, an existing owner decision, and ordinary
+uncertainty are not packet items: decide, reuse the recorded decision, or investigate.
+
+Nothing here weakens a security, resource admission, review, merge or release requirement.
+
 ## Resource and data safety
 
 Preserve active or ambiguously owned worktrees, branches, background processes,
