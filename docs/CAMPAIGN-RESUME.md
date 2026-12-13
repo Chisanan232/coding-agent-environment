@@ -73,6 +73,10 @@ cross-harness claim is made.
 ## Limits
 
 - It resumes only while the launchd agent is loaded. Without it nothing resumes.
+- `register` asks launchd whether the agent is loaded and prints a `WARNING: could not confirm a loaded campaign-resume agent` line when it is not
+  (or launchd cannot say). The checkpoint is still written, because the reference engine and a later install need it, but a session that
+  registers here and ends is not woken (live case 2026-12-13: `aasm-rc8-I3-e1` sat in `WAIT_DEPENDENCY` with no agent loaded). Until the
+  Ownership decision changes, keep a real watcher on the event or hand the wait to the canonical coordinator or an operator.
 - Do not install the agent (see Ownership). Installing it would be an operator action; `campaign-resume.py plist` prints
   the definition and installs nothing:
 
