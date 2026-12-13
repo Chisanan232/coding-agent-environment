@@ -481,10 +481,11 @@ def worktree_admin_dir(root):
         text = (Path(root) / '.git').read_text()
         if not text.startswith('gitdir:'):
             return None
-        admin = Path(text.split(':', 1)[1].strip())
+        # git 2.48+ may write relative paths (worktree.useRelativePaths): anchor them to the file that holds them, never to the cwd.
+        admin = Path(os.path.normpath(os.path.join(str(root), text.split(':', 1)[1].strip())))
         if admin.parent.name != 'worktrees' or not admin.is_dir() or admin.is_symlink():
             return None
-        back = (admin / 'gitdir').read_text().strip()
+        back = os.path.normpath(os.path.join(str(admin), (admin / 'gitdir').read_text().strip()))
         return admin if os.path.realpath(back) == os.path.realpath(str(Path(root) / '.git')) else None
     except OSError:
         return None
@@ -496,6 +497,8 @@ def unregister_worktree(admin, path):
     admin = Path(admin)
     if os.path.lexists(path) or admin.parent.name != 'worktrees' or admin.is_symlink() or not admin.is_dir():
         return False
+    if (admin / 'locked').exists():
+        return False   # `git worktree lock` is an owner's explicit keep; prune honours it and so do we
     shutil.rmtree(admin)
     return True
 
@@ -552,6 +555,10 @@ def classify(rec, ctx):
         why.append('owner-unattributed')
     if kind == 'worktree' and rec.get('worktree_state') != 'clean-reconciled':
         why.append('worktree-' + str(rec.get('worktree_state')))
+    if kind == 'worktree':
+        admin = worktree_admin_dir(root)
+        if admin is not None and (admin / 'locked').exists():
+            why.append('worktree-locked')   # removing the directory would bypass `git worktree lock`
     if kind == 'unknown':
         why.append('unknown-kind')
     # A directory below a Cargo target that is itself a build directory (its own .rustc_info.json) is a piece of that one
@@ -874,7 +881,10 @@ def apply(args):
                         record['action'] = 'removed'
                         removed += 1
                         if admin is not None:
-                            record['unregistered'] = unregister_worktree(admin, entry['path'])
+                            try:
+                                record['unregistered'] = unregister_worktree(admin, entry['path'])
+                            except OSError as error:   # the directory is already gone: do not report the removal as failed
+                                record['unregistered'] = 'failed:%s' % type(error).__name__
                     except (OSError, SystemExit) as error:
                         record['action'] = 'failed:%s' % type(error).__name__
                     finally:
