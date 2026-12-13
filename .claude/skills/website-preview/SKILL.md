@@ -50,6 +50,9 @@ and holidays, and after a host restart. The URL and slot stay the same. Rules:
 - End it when the owner accepts, withdraws, or the candidate is retired: `preview review SLOT --end --reason accepted` (stops renewal; the
   lease then lapses naturally). `preview revoke SLOT` removes it immediately. A pinned PR that is closed or merged stops renewing by itself.
 - Ordinary (non-review) previews are never renewed: they expire after their lease (7 days by default) and free the slot.
+- An automatic revocation (expired lease, damaged state) keeps the content in a private trash for 7 days: `preview restore SLOT` brings it back. An explicit `revoke` deletes it for good.
+- `preview verify [SLOT]` (on the preview host) checks the real chain: lease, site job, socket, tunnel ingress and audience, connector, non-empty HTML and every file served by the origin, plus the Access boundary. A 302 alone is not proof a preview works.
+- NEVER test expiry, revocation or state handling against the live preview root. Use a scratch `PREVIEW_ROOT` and disposable artifacts (the test suite refuses to run against the live root).
 - The lease is separate from the owner's Cloudflare Access login (24 h, MFA); never try to change either to keep a page "available".
 
 ## Lifecycle
