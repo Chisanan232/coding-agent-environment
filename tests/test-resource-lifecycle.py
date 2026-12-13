@@ -334,6 +334,12 @@ class WorktreeHousekeeping(Fixture):
         audit = [json.loads(l) for l in (out / "gc-audit.jsonl").read_text().splitlines()]
         self.assertEqual((audit[0]["action"], audit[0]["unregistered"]), ("removed", "failed:PermissionError"))
 
+    def test_a_corrupt_git_file_is_unknown_not_an_inventory_abort(self):
+        git, main = self.repo()
+        wt = self.worktree(git, main, "wt")
+        (wt / ".git").write_bytes(b"gitdir: \xff\xfe\n")
+        self.assertIsNone(rl.worktree_admin_dir(wt))
+
     def test_a_stale_registration_of_another_session_is_left_alone(self):
         git, main = self.repo()
         gone = self.worktree(git, main, "gone")
