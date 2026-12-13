@@ -14,7 +14,7 @@ MFA); do not try to bypass or test it with the owner's credentials, and never pa
 ## Mode A - live development preview (no commit, push or PR needed)
 
 ```sh
-preview publish-dev --src path/to/build-output --label my-feature   # -> p-dev-N slot, 1-day lease
+preview publish-dev --src path/to/build-output --label my-feature --review   # -> p-dev-N slot, 7-day lease
 preview refresh p-dev-1                                              # re-snapshot the recorded source after edits
 ```
 
@@ -37,15 +37,31 @@ preview publish-pin --repo OWNER/REPO --commit FULL_SHA [--pr N] [--build-dir pu
   The repository must be listed in `approved-repos.json` (owner/engineering approval).
 - Content is exported with `git archive` from the exact commit, then passes the same snapshot policy.
 
+## Owner review (persistent, automatic)
+
+When the owner is going to review, test or accept the preview (the normal case for anything you publish for them), publish with `--review`
+(or run `preview review SLOT` on an existing slot). The preview host then renews it by itself with rolling 7-day leases (a launchd
+sweep every 15 minutes, no agent, no LLM, outside the request path), including while your session is idle, closed or offline, over weekends
+and holidays, and after a host restart. The URL and slot stay the same. Rules:
+
+- Always use the project's stable `--label` (for example `horonom-website-dev`); a slot is reused by label and another label's active
+  preview is never overwritten (`--slot` onto someone else's live slot is refused).
+- `refresh` keeps the review state. A review is capped at 30 days without re-confirmation: any later `--review` publish or `preview review SLOT` re-confirms it.
+- End it when the owner accepts, withdraws, or the candidate is retired: `preview review SLOT --end --reason accepted` (stops renewal; the
+  lease then lapses naturally). `preview revoke SLOT` removes it immediately. A pinned PR that is closed or merged stops renewing by itself.
+- Ordinary (non-review) previews are never renewed: they expire after their lease (7 days by default) and free the slot.
+- The lease is separate from the owner's Cloudflare Access login (24 h, MFA); never try to change either to keep a page "available".
+
 ## Lifecycle
 
 ```sh
 preview list [--json]            # active previews, slots, labels, hours left
 preview renew SLOT [--days N]    # extend the lease (never beyond 7 days from now)
+preview review SLOT [--end [--reason R]]   # start / confirm / end owner-review (auto-renewal)
 preview revoke SLOT              # immediate: the slot serves a "no preview" page and the files are deleted
 ```
 
-Leases expire automatically (swept by launchd every 15 minutes, outside the request path). There are 4 dev and 4 pin slots;
+Leases expire automatically unless in owner review (swept by launchd every 15 minutes and at load, outside the request path). There are 4 dev and 4 pin slots;
 a slot is reused when the label matches. Revoke previews you no longer need.
 
 ## Remote Macs (one-time setup, SPE-221)
@@ -54,6 +70,14 @@ Run `preview-remote-install.sh` once on the other Mac. It pins the preview host'
 generates a dedicated key, installs `preview-remote` and hands the public key to the preview host, where an engineer authorizes it with
 `preview-enroll LABEL < key.pub`. The authorized key is `restrict`ed to a forced command that accepts only the `preview` verbs above, from
 the Tailscale address range only: no shell, no terminal, no port forwarding. `preview-enroll --list` and `--remove LABEL` manage keys.
+
+### Private repositories over SSH
+
+`preview-remote publish-pin` works for private approved repositories. A forced SSH command cannot read the owner's GitHub login
+(it lives in the macOS keyring, which needs the GUI security session), so the SSH side only validates and queues the request in
+`state/pin-queue` (0700) and the LaunchAgent `run.horonom.spe203.pinworker` (template `preview-static/launchd/`) runs the real pin in the
+owner's session with the existing `gh` login. No credential is copied or stored. The call waits up to 15 minutes for the answer.
+Verify the whole path with `sh preview-static/e2e-restricted-ssh.sh OWNER/REPO` on the preview host.
 
 ## Rules
 
