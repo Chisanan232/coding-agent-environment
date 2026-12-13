@@ -233,5 +233,5 @@ pieces are enough, and removal stays an ASK.
 4. `apply` removes the directory and then only that worktree's registration (`.git/worktrees/<name>`, verified two-way before it is
    deleted). It never runs `git worktree prune`, which would also drop another session's registration whose directory is momentarily
    missing. The branch ref is kept. Registrations of worktrees removed by other means stay stale until their owner removes them.
-5. Dirty, unpushed, credential-marked or live-session worktrees stay class C and are never offered.
+5. Dirty, unpushed, credential-marked, live-session or `git worktree lock`ed worktrees stay class C and are never offered.
 
