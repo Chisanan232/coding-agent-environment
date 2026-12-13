@@ -101,7 +101,7 @@ class Checkpoints(unittest.TestCase):
 
     def test_cli_register_status_and_invalid_exit(self):
         out = io.StringIO()
-        with redirect_stdout(out):
+        with mock.patch.object(cr, 'resumer_loaded', return_value=True), redirect_stdout(out):
             code = cr.run(['register', '--campaign', 'c1', '--session-id', SESSION, '--cwd', '/tmp',
                            '--pr-merged', 'Chisanan232/coding-agent-environment#76'], directory=self.dir, now=NOW)
         self.assertEqual(code, 0)
@@ -112,6 +112,24 @@ class Checkpoints(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(cr.run(['register', '--campaign', 'c2', '--session-id', 'bad', '--cwd', '/tmp',
                                      '--not-before', '2026-10-18T00:00:00Z'], directory=self.dir, now=NOW), 2)
+
+
+    def test_register_warns_when_no_resumer_is_loaded(self):
+        argv = ['register', '--campaign', 'c1', '--session-id', SESSION, '--cwd', '/tmp', '--file-exists', '/tmp/marker']
+        for loaded, expect in ((False, True), (True, False)):
+            out = io.StringIO()
+            with mock.patch.object(cr, 'resumer_loaded', return_value=loaded), redirect_stdout(out):
+                self.assertEqual(cr.run(argv, directory=self.dir, now=NOW), 0)
+            self.assertIn('registered c1', out.getvalue())
+            self.assertEqual('nothing will resume this campaign' in out.getvalue(), expect)
+
+    def test_resumer_loaded_needs_launchd_to_confirm_it(self):
+        ok = mock.Mock(returncode=0)
+        missing = mock.Mock(returncode=113)
+        self.assertTrue(cr.resumer_loaded(run=mock.Mock(return_value=ok)))
+        self.assertFalse(cr.resumer_loaded(run=mock.Mock(return_value=missing)))
+        self.assertFalse(cr.resumer_loaded(run=mock.Mock(side_effect=FileNotFoundError())))   # no launchctl: unverified is not loaded
+        self.assertFalse(cr.resumer_loaded(run=mock.Mock(side_effect=subprocess.TimeoutExpired('launchctl', 10))))
 
 
 class Engine(unittest.TestCase):
