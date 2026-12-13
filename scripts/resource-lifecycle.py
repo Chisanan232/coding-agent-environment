@@ -487,7 +487,7 @@ def worktree_admin_dir(root):
             return None
         back = os.path.normpath(os.path.join(str(admin), (admin / 'gitdir').read_text().strip()))
         return admin if os.path.realpath(back) == os.path.realpath(str(Path(root) / '.git')) else None
-    except OSError:
+    except (OSError, ValueError):   # ValueError: undecodable bytes; one corrupt file must not abort a whole inventory
         return None
 
 
