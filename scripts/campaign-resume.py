@@ -507,6 +507,23 @@ def tick(directory, now, execute, pr_state=gh_pr_state, admit=admission_admits, 
     return started
 
 
+RESUMER_LABEL = 'com.coding-agent-environment.campaign-resume'
+
+
+def resumer_loaded(run=subprocess.run):
+    """True only when launchd confirms the resume agent is loaded for this user. Registering a wait is not resuming: without the
+    agent no `tick` ever runs (the Ownership decision keeps it uninstalled), so a session that registers and ends is never woken."""
+    try:
+        return run(['launchctl', 'print', 'gui/%d/%s' % (os.getuid(), RESUMER_LABEL)], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+NO_RESUMER = ('WARNING: no campaign-resume agent is loaded (%s), so nothing will resume this campaign by itself. Keep the session '
+              'alive on a real watcher for the event (a Monitor until-loop on the marker, or `gh pr view` for a merge), or hand the wait '
+              'to the canonical coordinator or an operator; do not end the session assuming it will be woken.' % RESUMER_LABEL)
+
+
 def build_plist(python, script):
     """launchd user agent: interval tick, no KeepAlive, so a failure cannot respawn in a loop."""
     return plistlib.dumps({
@@ -576,6 +593,8 @@ def main(argv=None, directory=None, now=None):
             record = register(directory, args.campaign, args.session_id, args.cwd, parse_events(args), now,
                               args.max_resumes, args.cooldown_s, args.timeout_s, args.weight)
             print('registered %s: %d event(s), budget %d' % (record['campaign'], len(record['events']), record['max_resumes']))
+            if not resumer_loaded():
+                print(NO_RESUMER)
             return 0
         if args.command == 'reset':
             reset(directory, args.campaign, now)
