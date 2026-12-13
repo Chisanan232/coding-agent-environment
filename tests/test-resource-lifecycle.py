@@ -212,6 +212,116 @@ class ClassificationTests(Fixture):
         self.assertEqual(self.classify(wt, kind="worktree")[0][0], "B")
 
 
+class WorktreeHousekeeping(Fixture):
+    """SPE-217: a removed worktree must also drop its own registration, and the class B ask says whether it is merged."""
+
+    def repo(self):
+        env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+        def git(*a, cwd):
+            return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=cwd, check=True,
+                                  capture_output=True, text=True, env=env)
+        remote = self.root / "remote.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True, env=env)
+        main = self.root / "main"
+        git("init", "-q", "-b", "main", str(main), cwd=self.root)
+        git("commit", "-q", "--allow-empty", "-m", "x", cwd=main)
+        git("remote", "add", "origin", str(remote), cwd=main)
+        git("push", "-q", "-u", "origin", "main", cwd=main)
+        git("remote", "set-head", "origin", "main", cwd=main)
+        return git, main
+
+    def inventory_manifest(self, names):
+        spec = [["worktree", [str(self.root / n) for n in names]]]
+        consumers = self.root / "consumers.json"
+        consumers.write_text(json.dumps(spec))
+        self.patch(rl, "default_consumers", lambda tmp=None: spec)   # apply re-derives the same configured scope
+        out = self.root / "state"
+        code, _ = self.run_cli("inventory", "--self-session", SELF, "--consumers", str(consumers), "--out", str(out),
+                               "--sessions-dir", str(self.sessions))
+        self.assertEqual(code, 0)
+        return next(out.glob("manifest-B-*.json")), out
+
+    def worktree(self, git, main, name, commit=False):
+        wt = self.root / name
+        git("worktree", "add", "-q", "-b", name, str(wt), cwd=main)
+        if commit:
+            git("commit", "-q", "--allow-empty", "-m", "topic work", cwd=wt)
+        git("push", "-q", "-u", "origin", name, cwd=wt)
+        return wt
+
+    def test_branch_merged_distinguishes_merged_unmerged_and_unknown(self):
+        git, main = self.repo()
+        merged = self.worktree(git, main, "merged")
+        live = self.worktree(git, main, "live", commit=True)
+        self.assertEqual(rl.branch_merged(merged), "merged")
+        self.assertEqual(rl.branch_merged(live), "not-merged")
+        local_only = self.root / "local"
+        git("worktree", "add", "-q", "-b", "local", str(local_only), cwd=main)
+        self.assertEqual(rl.branch_merged(local_only), "unknown")     # no upstream: nothing to compare with
+
+    def test_class_b_reason_names_the_merge_evidence_without_widening_the_class(self):
+        git, main = self.repo()
+        merged = self.worktree(git, main, "merged")
+        live = self.worktree(git, main, "live", commit=True)
+        (cls, why), _ = self.classify(merged, kind="worktree")
+        self.assertEqual(cls, "B")
+        self.assertIn("branch-merged-into-default", why)
+        (cls, why), _ = self.classify(live, kind="worktree")
+        self.assertEqual(cls, "B")
+        self.assertIn("branch-merge-unverified", why)
+        self.assertNotIn("branch-merged-into-default", why)
+
+    def test_removal_unregisters_only_that_worktree(self):
+        git, main = self.repo()
+        gone = self.worktree(git, main, "gone")
+        other = self.worktree(git, main, "other")
+        admin = rl.worktree_admin_dir(gone)
+        self.assertIsNotNone(admin)
+        fingerprint = rl.fingerprint(gone)
+        rl.safe_remove(gone, fingerprint)
+        self.assertTrue(rl.unregister_worktree(admin, gone))
+        listed = git("worktree", "list", "--porcelain", cwd=main).stdout
+        self.assertNotIn(str(gone), listed)
+        self.assertIn(str(other), listed)
+        self.assertTrue(rl.worktree_admin_dir(other).is_dir())
+
+    def test_apply_removes_the_worktree_and_its_registration_end_to_end(self):
+        git, main = self.repo()
+        wt = self.worktree(git, main, "wt")
+        manifest, out = self.inventory_manifest(("wt",))
+        entry = json.loads(manifest.read_text())["entries"][0]
+        self.assertIn("branch-merged-into-default", entry["reasons"])
+        code, _ = self.run_cli("apply", "--manifest", str(manifest), "--self-session", SELF, "--out", str(out), "--ids", entry["id"])
+        self.assertEqual(code, 0)
+        self.assertFalse(wt.exists())
+        self.assertNotIn(str(wt), git("worktree", "list", "--porcelain", cwd=main).stdout)
+        audit = [json.loads(l) for l in (out / "gc-audit.jsonl").read_text().splitlines()]
+        self.assertEqual((audit[0]["action"], audit[0]["unregistered"]), ("removed", True))
+
+    def test_a_stale_registration_of_another_session_is_left_alone(self):
+        git, main = self.repo()
+        gone = self.worktree(git, main, "gone")
+        stale = self.worktree(git, main, "stale")
+        stale_admin = rl.worktree_admin_dir(stale)
+        shutil.rmtree(stale)                      # someone else's directory vanished: not ours to prune
+        admin = rl.worktree_admin_dir(gone)
+        rl.safe_remove(gone, rl.fingerprint(gone))
+        self.assertTrue(rl.unregister_worktree(admin, gone))
+        self.assertTrue(stale_admin.is_dir())
+
+    def test_unregister_refuses_while_the_directory_exists_or_the_link_is_not_two_way(self):
+        git, main = self.repo()
+        wt = self.worktree(git, main, "wt")
+        admin = rl.worktree_admin_dir(wt)
+        self.assertFalse(rl.unregister_worktree(admin, wt))           # directory still there
+        self.assertTrue(admin.is_dir())
+        (wt / ".git").write_text("gitdir: %s\n" % (self.root / "elsewhere"))
+        self.assertIsNone(rl.worktree_admin_dir(wt))
+        plain = self.make("plain")
+        self.assertIsNone(rl.worktree_admin_dir(plain))
+        self.assertFalse(rl.unregister_worktree(plain, self.root / "missing"))   # not a worktrees/ admin directory
+
+
 class ProcessTests(Fixture):
     def table(self):
         hour = 3600
