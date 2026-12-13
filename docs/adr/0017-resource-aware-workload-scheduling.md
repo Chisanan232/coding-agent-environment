@@ -860,6 +860,33 @@ bounded cumulative-ledger authorization (60 GiB, not recurring), and per-ticket 
 
 No `build-crate`, `build-workspace`, `build-cold-isolated` or `container-suite` value; the 100 GiB heavy floor, the lane caps and ceilings, the margins, backfill, the exclusion-key logic and the hysteresis; the owner-merge evidence format and hash. A pinned `uvx` run carrying any `--with` stays `build-crate` (never light, never `python-gate`): an extra package without a host wheel builds from source, possibly Rust, and light skips admission entirely; only `uvx --from pytest==X pytest <files>` with no `--with` is light. Residual risk, accepted for the lane-taking `python-gate` step only: argv cannot show a pytest suite or `conftest.py` that runs cargo, so such a repo must declare its own class; the trust file is read by `classify-step.py` without the gate's ownership checks, as before.
 
+## Revision 19: backfill grant memory margin (HORO-2959)
+
+Evidence (live, 2026-12-12 09:00 to 09:19Z, receipts of `~/.cache/coding-agent-environment/admission/queue`): eight entries (q001902 to q001909) were
+backfilled behind head q001899 with its exclusion-key blocker q001898 still running. Each `backfill` receipt shows the head's projected memory
+at 96,181-96,208 MB against a limit of 96,207,267,430 B: 5 to 100 MB of margin, band GREEN. Each grant was revoked 13 to 25 s later at claim time
+(`backfill-revoked kind=head-unprotected`, then `claim-refused`) when the host memory sample moved by a few MB. The wrapper re-queued, was granted
+again within a minute and revoked again; q001909 reached `BACKFILL_REQUEUE_MAX` (3) and its waiter exited 77, which is the Circinus exit 77
+recorded under HORO-2959. Across the 44 backfill grants on record, 7 of 9 with under 1 GiB of memory margin were revoked, against 5 of 35 with 1 GiB
+or more (those five were revoked for other causes).
+
+Cause: revision 13 gave the grant a disk margin (`BACKFILL_HYSTERESIS`) but the memory half of head protection (`budget_decision` on the head with
+the candidate granted) had none, so a grant could pass on a margin smaller than the sampling noise between grant and claim.
+
+Change: `BACKFILL_MEM_HYSTERESIS = 1 GiB`. `_protects_head` takes `mem_hysteresis` (default 0); `_backfill_candidate`, the only grant-time caller,
+passes it, so a new backfill grant needs the head's projected bytes at least 1 GiB under its limit. A refusal caused only by that margin goes
+through the existing `hysteresis_refused` flag and is logged `head-unprotected-hysteresis` (no new reason). `math` in receipts gains `mem_hysteresis`
+and `mem_margin`. `_backfill_protection_lost` (claim time) keeps the default 0, the plain limit.
+
+Value: 1 GiB is about 1.1% of the 89.6 GiB limit and separates the observed populations (revoked at 5 to 100 MB; claimed at 0.78 GiB and up except one
+0.016 GiB claim that held by luck). It was read from the receipts, not fitted past them.
+
+Only tightens: no grant is made that revision 18 refused, no threshold, floor, lane cap, strict FIFO or head-protection test is loosened, and
+non-backfill admissions never pass this path. Effect, stated plainly: a candidate that would leave the head within 1 GiB of its memory limit now
+waits in order behind the head instead of being granted and revoked, so it stops burning requeues and the head is not delayed by churn.
+
+Rollback: set `BACKFILL_MEM_HYSTERESIS = 0` (or revert the pull request).
+
 ## Version history
 
 | Rev | Change |
@@ -887,3 +914,4 @@ No `build-crate`, `build-workspace`, `build-cold-isolated` or `container-suite` 
 | 17 | Allowlisted `maintenance` workload class (SPE-217): pre-pass grant without a lane or the byte floor for an exact argv with a pinned script sha256 before `not_after`, only while no reservation, GRANTED or CLAIMED entry (classless counts) shares its fixed exclusion key; same-key ordinary entries held back with `maintenance-drain` while it waits (2 h cap) or runs, strict FIFO otherwise; floor, lane caps, backfill and the memory gate unchanged; direct `run`/`reserve` refuse it; one entry, ends 2026-12-12; rollback is reverting the pull request |
 | 17a | Standing, bounded (to 2027-03-10) allowlist entry for the incremental reclaim class and the `scripts/disk-lifecycle.py` tick (thresholds 200/160/140 GiB, cooldowns, backoff); floor, lanes, other classes unchanged (SPE-217) |
 | 18 | `python-gate` class (2 GiB, 2 jobs, 4 GiB, no exclusion key); whole-suite pytest to it, focused pytest and plain mypy light, every other shape unchanged; optional trust-file `class` for the local-CI recorder; no existing class value, floor or lane cap changed (SPE-216) |
+| 19 | Backfill grant memory margin: a new backfill grant needs `BACKFILL_MEM_HYSTERESIS` (1 GiB) between the head's projected memory and its limit; claim-time recheck unchanged; reuses `head-unprotected-hysteresis`; only tightens (HORO-2959) |

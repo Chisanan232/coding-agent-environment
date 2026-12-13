@@ -1031,6 +1031,90 @@ class Hysteresis(Base):
         self.assertNotIn('backfilled', out)
 
 
+BACKFILL_MEM = da.BACKFILL_MEM_HYSTERESIS
+
+
+class MemoryHysteresis(Base):
+    """HORO-2959 revision 19: a NEW backfill grant needs BACKFILL_MEM_HYSTERESIS between the head's projected memory and its limit.
+
+    Live 2026-12-12: grants with 5-100 MB of memory margin were revoked at claim time 13-25 s later. The claim-time recheck keeps margin 0."""
+
+    def setup_args(self):
+        self.running('blocker', 'build-workspace', [SHARED], 25)
+        self.enqueue('head', 'build-workspace', [SHARED], 25)
+        cand = self.enqueue('cand', 'container-suite', ['docker'], 32)
+        entries = self.entries()
+        head = dict(entries[next(i for i, e in entries.items() if e['label'] == 'head')])
+        live, _ = da.live_reservations(self.path, self.now)
+        return (self.host(), head, dict(entries[cand]), [{'label': 'blocker'}], live, [], [], self.now, 'wide', 400 * GIB, 25 * 10 ** 9, 1, 3)
+
+    def with_margin(self, margin, **overrides):
+        """_protects_head's budget verdict with the head `margin` bytes under its limit (the real verdict otherwise)."""
+        real = da.budget_decision
+
+        def shifted(*args, **kwargs):
+            verdict = real(*args, **kwargs)
+            return dict(verdict, projected_bytes=verdict['limit_bytes'] - margin, **overrides)
+        return unittest.mock.patch.object(da, 'budget_decision', shifted)
+
+    def test_the_shipped_margin_is_one_gib(self):
+        self.assertEqual(da.BACKFILL_MEM_HYSTERESIS, GIB)
+
+    def test_a_grant_on_a_sliver_of_memory_margin_is_refused_as_hysteresis(self):
+        args = self.setup_args()
+        for margin in (5 * 10 ** 6, 100 * 10 ** 6, GIB - 1):
+            with self.subTest(margin=margin), self.with_margin(margin):
+                ok, math = da._protects_head(*args, hysteresis=da.BACKFILL_HYSTERESIS, mem_hysteresis=da.BACKFILL_MEM_HYSTERESIS)
+                self.assertFalse(ok)
+                self.assertTrue(math['hysteresis_refused'])
+                self.assertEqual(math['mem_margin'], margin)
+                self.assertEqual(da._head_unprotected_part(math, [{'label': 'blocker'}]), 'head-unprotected-hysteresis')
+
+    def test_a_grant_with_the_full_memory_margin_is_admitted(self):
+        args = self.setup_args()
+        with self.with_margin(da.BACKFILL_MEM_HYSTERESIS):
+            ok, math = da._protects_head(*args, hysteresis=da.BACKFILL_HYSTERESIS, mem_hysteresis=da.BACKFILL_MEM_HYSTERESIS)
+        self.assertTrue(ok, math)
+        self.assertFalse(math['hysteresis_refused'])
+
+    def test_the_claim_time_recheck_keeps_the_plain_limit(self):
+        args = self.setup_args()
+        with self.with_margin(5 * 10 ** 6):
+            ok, math = da._protects_head(*args)
+        self.assertTrue(ok, math)
+        self.assertEqual(math['mem_hysteresis'], 0)
+
+    def test_a_negative_margin_with_a_green_band_is_not_a_sliver(self):
+        """A legacy head projects past its limit with band GREEN: neither grant time nor claim time may refuse it for the margin."""
+        args = self.setup_args()
+        with self.with_margin(-GIB):
+            for kwargs in ({}, {'hysteresis': da.BACKFILL_HYSTERESIS, 'mem_hysteresis': da.BACKFILL_MEM_HYSTERESIS}):
+                ok, math = da._protects_head(*args, **kwargs)
+                self.assertTrue(ok, math)
+                self.assertFalse(math['hysteresis_refused'])
+
+    def test_the_grant_path_passes_the_memory_margin(self):
+        self.historical()
+        seen = []
+        real = da._protects_head
+
+        def spy(*args, **kwargs):
+            seen.append((args, kwargs))
+            return real(*args, **kwargs)
+        with backfill(), unittest.mock.patch.object(da, '_protects_head', spy):
+            self.advance(free=400 * GIB)
+        self.assertTrue(seen)
+        self.assertTrue(all(BACKFILL_MEM in (a + tuple(k.values())) for a, k in seen))
+
+    def test_a_projection_over_the_limit_stays_refused_for_the_budget_not_the_margin(self):
+        args = self.setup_args()
+        with self.with_margin(-GIB, band='RED', resource_reasons=['memory']):
+            ok, math = da._protects_head(*args, hysteresis=da.BACKFILL_HYSTERESIS, mem_hysteresis=da.BACKFILL_MEM_HYSTERESIS)
+        self.assertFalse(ok)
+        self.assertFalse(math['hysteresis_refused'])
+        self.assertNotEqual(da._head_unprotected_part(math, [{'label': 'blocker'}]), 'head-unprotected-hysteresis')
+
+
 class DecisionLog(Base):
     """`backfill-decision` receipts (SPE-176): the candidate, the head, and the one closed-vocabulary reason, logged once per change."""
 
