@@ -4006,7 +4006,10 @@ def _protects_head(host, head, cand, blockers, live, orphans, granted, now, lane
                 cpu_limit=verdict['cpu_limit'], band_after=verdict['band'])
     ok = ok and not verdict['resource_reasons'] and verdict['band'] == 'GREEN' and not verdict['cap_reason']
     math['mem_margin'] = verdict['limit_bytes'] - verdict['projected_bytes']
-    if ok and (math['disk_left'] < HEAVY_FLOOR + hysteresis or math['mem_margin'] < mem_hysteresis):
+    # A legacy head (no class, mem_bytes or cpu_slots) projects past its limit with a GREEN band; that margin is not a sliver, so only a
+    # non-negative margin under the requested one counts, and the claim-time default of 0 never refuses.
+    mem_sliver = mem_hysteresis > 0 and 0 <= math['mem_margin'] < mem_hysteresis
+    if ok and (math['disk_left'] < HEAVY_FLOOR + hysteresis or mem_sliver):
         math['hysteresis_refused'] = True
         ok = False
     return ok, math
