@@ -1645,6 +1645,12 @@ BACKFILL_MAX = 1
 # grant on a sliver of margin is wasted. 4 GiB is roughly ten times that jitter and small against the 25-40 GiB declared jobs. Grant time
 # only: the claim-time recheck keeps the plain floor. It only tightens; nothing is ever granted that was refused before.
 BACKFILL_HYSTERESIS = 4 * 1024 ** 3
+# SPE-176 / HORO-2959 (ADR 0017 revision 19): the same grant-time margin for the head's MEMORY budget. Live 2026-12-12: seven backfill grants
+# (q001902-q001909) were issued with 5-100 MB between the head's projected memory and its limit (96.19 of 96.21 GB), then revoked
+# `head-unprotected` 13-25 s later at claim time when the host sample moved by a few MB; each chain used up BACKFILL_REQUEUE_MAX and the waiter
+# exited 77. Of the 44 grants on record, 7 of 9 with under 1 GiB of margin were revoked against 5 of 35 with 1 GiB or more. Grant time only;
+# the claim-time recheck keeps the plain limit. It only tightens: nothing is granted that was refused before.
+BACKFILL_MEM_HYSTERESIS = 1024 ** 3
 # SPE-188 (ADR 0017 revision 15, owner decision 2026-11-24): while a head waits for free space alone (it could not start on an empty queue),
 # backfilled jobs may take at most this much usable space from it, counted from the first pass that saw it floor-blocked. The floor itself
 # is never breached; this bounds how much farther from fitting the head can be pushed by jobs that keep their output. Measured against the
@@ -3951,7 +3957,7 @@ def _excl_id_set(entry):
 
 
 def _protects_head(host, head, cand, blockers, live, orphans, granted, now, lane_tier, free, reserved, in_use, lanes, latch=False,
-                   hysteresis=0):
+                   hysteresis=0, mem_hysteresis=0):
     """(ok, math): would `head` still be admitted once its blockers release, with `cand` granted beside everything else? Pure.
 
     Declared reservations only: the disk check counts every current reservation, the blockers included (a release is not credited
@@ -3965,13 +3971,16 @@ def _protects_head(host, head, cand, blockers, live, orphans, granted, now, lane
 
     `hysteresis` (bytes) is extra disk headroom required above HEAVY_FLOOR. A new grant passes BACKFILL_HYSTERESIS so free-space jitter
     between grant and claim cannot revoke it; the claim-time recheck keeps the default 0 (the plain floor). It only ever refuses more.
-    math['hysteresis_refused'] is True when that margin was the sole reason for the refusal."""
+    math['hysteresis_refused'] is True when that margin was the sole reason for the refusal.
+
+    `mem_hysteresis` (bytes) is the same margin for memory: the head's projected bytes must sit at least that far under its limit. It is
+    reported through the same hysteresis_refused flag, with math['mem_margin'] holding limit minus projection."""
     projected_free = free - reserved - cand['bytes']
     tier_after = tier(projected_free)
     lanes_after = heavy_lane_cap(tier_after, next_latch(projected_free, {'latch': latch}))
     math = {'free': free, 'reserved': reserved, 'cand_bytes': cand['bytes'], 'head_bytes': head['bytes'], 'floor': HEAVY_FLOOR,
             'disk_left': free - reserved - cand['bytes'] - head['bytes'], 'in_use': in_use, 'lanes': lanes,
-            'tier_after': tier_after, 'lanes_after': lanes_after, 'hysteresis': hysteresis, 'hysteresis_refused': False, 'head_stamped': _stamped(head), 'cap': None, 'band_after': None,
+            'tier_after': tier_after, 'lanes_after': lanes_after, 'hysteresis': hysteresis, 'mem_hysteresis': mem_hysteresis, 'mem_margin': None, 'hysteresis_refused': False, 'head_stamped': _stamped(head), 'cap': None, 'band_after': None,
             'head_projected': None, 'head_limit': None, 'head_cpu': None, 'cpu_limit': None}
     cap = math['cap'] = min(lanes, lanes_after, heavy_lane_cap(lane_tier, latch))
     ok = math['disk_left'] >= HEAVY_FLOOR and in_use + 1 - len(blockers) < cap
@@ -3996,7 +4005,8 @@ def _protects_head(host, head, cand, blockers, live, orphans, granted, now, lane
                 head_cpu=verdict['cpu_slots_used'] + (head.get('cpu_slots') or 0),
                 cpu_limit=verdict['cpu_limit'], band_after=verdict['band'])
     ok = ok and not verdict['resource_reasons'] and verdict['band'] == 'GREEN' and not verdict['cap_reason']
-    if ok and math['disk_left'] < HEAVY_FLOOR + hysteresis:
+    math['mem_margin'] = verdict['limit_bytes'] - verdict['projected_bytes']
+    if ok and (math['disk_left'] < HEAVY_FLOOR + hysteresis or math['mem_margin'] < mem_hysteresis):
         math['hysteresis_refused'] = True
         ok = False
     return ok, math
@@ -4097,7 +4107,7 @@ def _backfill_candidate(state_path, cand, backfill, host, result, live, orphans,
                     reason = 'cumulative-loss-cap'   # SPE-188: no baseline to count from, or the head would end up too far from fitting
             else:
                 ok, math = _protects_head(host, backfill['head'], cand, backfill['blockers'], live, orphans, granted, now, result['tier'],
-                                          free, reserved, in_use, lanes, result['latch'], BACKFILL_HYSTERESIS)
+                                          free, reserved, in_use, lanes, result['latch'], BACKFILL_HYSTERESIS, BACKFILL_MEM_HYSTERESIS)
                 if not ok:
                     reason = _head_unprotected_part(math, backfill['blockers'])
     if reason:
