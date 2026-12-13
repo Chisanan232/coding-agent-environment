@@ -298,6 +298,42 @@ class WorktreeHousekeeping(Fixture):
         audit = [json.loads(l) for l in (out / "gc-audit.jsonl").read_text().splitlines()]
         self.assertEqual((audit[0]["action"], audit[0]["unregistered"]), ("removed", True))
 
+    def test_a_locked_worktree_is_class_c_and_never_unregistered(self):
+        git, main = self.repo()
+        wt = self.worktree(git, main, "wt")
+        git("worktree", "lock", str(wt), cwd=main)
+        (cls, why), _ = self.classify(wt, kind="worktree")
+        self.assertEqual(cls, "C")
+        self.assertIn("worktree-locked", why)
+        admin = rl.worktree_admin_dir(wt)
+        shutil.rmtree(wt)
+        self.assertFalse(rl.unregister_worktree(admin, wt))
+        self.assertTrue(admin.is_dir())
+
+    def test_a_relative_gitdir_resolves_against_the_worktree_not_the_cwd(self):
+        git, main = self.repo()
+        wt = self.worktree(git, main, "wt")
+        admin = rl.worktree_admin_dir(wt)
+        (wt / ".git").write_text("gitdir: %s\n" % os.path.relpath(admin, wt))
+        (admin / "gitdir").write_text("%s\n" % os.path.relpath(wt / ".git", admin))
+        old = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, old)
+        self.assertEqual(rl.worktree_admin_dir(wt), admin)
+
+    def test_an_unregister_failure_does_not_turn_a_removal_into_a_failure(self):
+        git, main = self.repo()
+        wt = self.worktree(git, main, "wt")
+        manifest, out = self.inventory_manifest(("wt",))
+        entry = json.loads(manifest.read_text())["entries"][0]
+        def boom(*a):
+            raise PermissionError("no")
+        self.patch(rl, "unregister_worktree", boom)
+        self.run_cli("apply", "--manifest", str(manifest), "--self-session", SELF, "--out", str(out), "--ids", entry["id"])
+        self.assertFalse(wt.exists())
+        audit = [json.loads(l) for l in (out / "gc-audit.jsonl").read_text().splitlines()]
+        self.assertEqual((audit[0]["action"], audit[0]["unregistered"]), ("removed", "failed:PermissionError"))
+
     def test_a_stale_registration_of_another_session_is_left_alone(self):
         git, main = self.repo()
         gone = self.worktree(git, main, "gone")
