@@ -519,7 +519,7 @@ def resumer_loaded(run=subprocess.run):
         return False
 
 
-NO_RESUMER = ('WARNING: no campaign-resume agent is loaded (%s), so nothing will resume this campaign by itself. Keep the session '
+NO_RESUMER = ('WARNING: could not confirm a loaded campaign-resume agent (%s; not loaded, or launchd cannot say), so nothing will resume this campaign by itself. Keep the session '
               'alive on a real watcher for the event (a Monitor until-loop on the marker, or `gh pr view` for a merge), or hand the wait '
               'to the canonical coordinator or an operator; do not end the session assuming it will be woken.' % RESUMER_LABEL)
 

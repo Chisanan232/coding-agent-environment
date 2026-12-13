@@ -101,7 +101,7 @@ class Checkpoints(unittest.TestCase):
 
     def test_cli_register_status_and_invalid_exit(self):
         out = io.StringIO()
-        with redirect_stdout(out):
+        with mock.patch.object(cr, 'resumer_loaded', return_value=True), redirect_stdout(out):
             code = cr.run(['register', '--campaign', 'c1', '--session-id', SESSION, '--cwd', '/tmp',
                            '--pr-merged', 'Chisanan232/coding-agent-environment#76'], directory=self.dir, now=NOW)
         self.assertEqual(code, 0)
