@@ -1031,6 +1031,9 @@ class Hysteresis(Base):
         self.assertNotIn('backfilled', out)
 
 
+BACKFILL_MEM = da.BACKFILL_MEM_HYSTERESIS
+
+
 class MemoryHysteresis(Base):
     """HORO-2959 revision 19: a NEW backfill grant needs BACKFILL_MEM_HYSTERESIS between the head's projected memory and its limit.
 
@@ -1080,6 +1083,28 @@ class MemoryHysteresis(Base):
             ok, math = da._protects_head(*args)
         self.assertTrue(ok, math)
         self.assertEqual(math['mem_hysteresis'], 0)
+
+    def test_a_negative_margin_with_a_green_band_is_not_a_sliver(self):
+        """A legacy head projects past its limit with band GREEN: neither grant time nor claim time may refuse it for the margin."""
+        args = self.setup_args()
+        with self.with_margin(-GIB):
+            for kwargs in ({}, {'hysteresis': da.BACKFILL_HYSTERESIS, 'mem_hysteresis': da.BACKFILL_MEM_HYSTERESIS}):
+                ok, math = da._protects_head(*args, **kwargs)
+                self.assertTrue(ok, math)
+                self.assertFalse(math['hysteresis_refused'])
+
+    def test_the_grant_path_passes_the_memory_margin(self):
+        self.historical()
+        seen = []
+        real = da._protects_head
+
+        def spy(*args, **kwargs):
+            seen.append((args, kwargs))
+            return real(*args, **kwargs)
+        with backfill(), unittest.mock.patch.object(da, '_protects_head', spy):
+            self.advance(free=400 * GIB)
+        self.assertTrue(seen)
+        self.assertTrue(all(BACKFILL_MEM in (a + tuple(k.values())) for a, k in seen))
 
     def test_a_projection_over_the_limit_stays_refused_for_the_budget_not_the_margin(self):
         args = self.setup_args()
