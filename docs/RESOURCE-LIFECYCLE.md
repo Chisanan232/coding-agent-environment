@@ -155,7 +155,7 @@ any inconsistency.
 | Trigger | Action |
 |---|---|
 | Task or PR finished | The creator removes only what it made and receipted, through `apply`. Worktrees: owned, inactive, clean, fully reconciled only (never a broad prune). |
-| Obsolete worktree | Appears as class B (clean, upstream-reconciled) in the next inventory; removed on an ASK for that exact entry. |
+| Obsolete worktree | Appears as class B (clean, upstream-reconciled) in the next inventory; removed on an ASK for that exact entry. Its reasons say `branch-merged-into-default` (HEAD is an ancestor of the remote default branch, local refs only) or `branch-merge-unverified` (not an ancestor, or no upstream to compare with: open work, or a squash or rebase merge that ancestry cannot see). Ask first for the `branch-merged-into-default` entries; a `branch-merge-unverified` entry needs the PR state checked before it goes into an `--ids` list. |
 | Expired QA scratch | Scratch of a dead session is class B and may hold unique evidence. Evidence worth keeping belongs under `~/.local/state/` or in the repository, not `/private/tmp`. |
 | Pressure tier `low` or lower | Run `inventory`, use the class B manifest for the ASK, never improvise `rm`. |
 
@@ -218,3 +218,20 @@ empty `s-*-*.lock` regular files, with no symlink anywhere. Only then are the tw
 `cargo_incremental`. A crate dir with only lock files is accepted because 6,139 real ones are exactly that. Any deviation, unreadable entry or exhausted entry (1,000,000) or time (20 s) budget keeps the old behaviour for the whole
 directory. `keep-marker`, escaping symlinks, `.ca-keep`, open handles, live sessions, build locks and protected roots are unchanged,
 as are `cargo_target` and every other kind, the `evidence_free` receipt rule, `apply` and revalidation.
+
+## Routine worktree housekeeping (SPE-217)
+
+Worktrees accumulate because `post-merge-close` only runs when a ticket completes the full loop, and the 2026-12-13 inventory found 961
+clean upstream-reconciled and 270 unpushed worktrees (about 129 GiB each) across the development tree. There is no new daemon: the existing
+pieces are enough, and removal stays an ASK.
+
+1. Run `inventory --only worktree` as its own background pass (about one second per worktree, so roughly 20 minutes for 1,200; the load
+   gate applies). Do it when the disk tier is `watch` or lower, or about weekly, not on a timer that reads the whole tree.
+2. Take the class B manifest. Select entries whose reasons include `branch-merged-into-default`; for the rest, check the PR state first.
+3. `apply --manifest ... --ids <comma list>` is the single ASK for that exact list. Each removal is revalidated (identity, handles,
+   markers, live session) and audited in `gc-audit.jsonl`.
+4. `apply` removes the directory and then only that worktree's registration (`.git/worktrees/<name>`, verified two-way before it is
+   deleted). It never runs `git worktree prune`, which would also drop another session's registration whose directory is momentarily
+   missing. The branch ref is kept. Registrations of worktrees removed by other means stay stale until their owner removes them.
+5. Dirty, unpushed, credential-marked, live-session or `git worktree lock`ed worktrees stay class C and are never offered.
+

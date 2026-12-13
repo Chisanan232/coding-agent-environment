@@ -452,6 +452,57 @@ def worktree_state(root):
         return 'unknown'
 
 
+def branch_merged(root):
+    """'merged' | 'not-merged' | 'unknown': is the worktree's HEAD already contained in its remote's default branch?
+
+    Local refs only (no fetch), so a stale remote ref can only under-report. Ancestry cannot see a squash or rebase merge, which
+    reports 'not-merged'; that is a missing proof, never a claim that the work is live. Informational: it labels the class B ask
+    and never widens what may be removed."""
+    def git(*a):
+        return subprocess.run(['git', '-C', str(root), '--no-optional-locks'] + list(a), capture_output=True, text=True, timeout=60)
+    try:
+        up = git('rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}')
+        remote = up.stdout.strip().split('/', 1)[0] if up.returncode == 0 and '/' in up.stdout else ''
+        if not remote:
+            return 'unknown'
+        default = git('symbolic-ref', '--quiet', 'refs/remotes/%s/HEAD' % remote)
+        if default.returncode != 0 or not default.stdout.strip():
+            return 'unknown'
+        merged = git('merge-base', '--is-ancestor', 'HEAD', default.stdout.strip())
+        return {0: 'merged', 1: 'not-merged'}.get(merged.returncode, 'unknown')
+    except (OSError, subprocess.TimeoutExpired):
+        return 'unknown'
+
+
+def worktree_admin_dir(root):
+    """The `.git/worktrees/<name>` directory that registers this linked worktree, or None unless the link is verifiably two-way:
+    `<root>/.git` names the admin directory and the admin directory's `gitdir` file names `<root>/.git` back."""
+    try:
+        text = (Path(root) / '.git').read_text()
+        if not text.startswith('gitdir:'):
+            return None
+        # git 2.48+ may write relative paths (worktree.useRelativePaths): anchor them to the file that holds them, never to the cwd.
+        admin = Path(os.path.normpath(os.path.join(str(root), text.split(':', 1)[1].strip())))
+        if admin.parent.name != 'worktrees' or not admin.is_dir() or admin.is_symlink():
+            return None
+        back = os.path.normpath(os.path.join(str(admin), (admin / 'gitdir').read_text().strip()))
+        return admin if os.path.realpath(back) == os.path.realpath(str(Path(root) / '.git')) else None
+    except (OSError, ValueError):   # ValueError: undecodable bytes; one corrupt file must not abort a whole inventory
+        return None
+
+
+def unregister_worktree(admin, path):
+    """Drop only this worktree's registration once its directory is gone. `git worktree prune` is deliberately not used: it
+    would also drop every other session's registration whose directory is momentarily missing."""
+    admin = Path(admin)
+    if os.path.lexists(path) or admin.parent.name != 'worktrees' or admin.is_symlink() or not admin.is_dir():
+        return False
+    if (admin / 'locked').exists():
+        return False   # `git worktree lock` is an owner's explicit keep; prune honours it and so do we
+    shutil.rmtree(admin)
+    return True
+
+
 def fingerprint(root):
     st = os.lstat(root)
     return {'dev': st.st_dev, 'ino': st.st_ino, 'mtime': int(st.st_mtime)}
@@ -504,6 +555,10 @@ def classify(rec, ctx):
         why.append('owner-unattributed')
     if kind == 'worktree' and rec.get('worktree_state') != 'clean-reconciled':
         why.append('worktree-' + str(rec.get('worktree_state')))
+    if kind == 'worktree':
+        admin = worktree_admin_dir(root)
+        if admin is not None and (admin / 'locked').exists():
+            why.append('worktree-locked')   # removing the directory would bypass `git worktree lock`
     if kind == 'unknown':
         why.append('unknown-kind')
     # A directory below a Cargo target that is itself a build directory (its own .rustc_info.json) is a piece of that one
@@ -526,7 +581,8 @@ def classify(rec, ctx):
         if kind in ('session_scratch', 'tmp_tree'):
             reason = ['owner-session-not-alive', 'may-hold-unique-evidence']
         elif kind == 'worktree':
-            reason = ['worktree-clean-reconciled-needs-ask']
+            reason = ['worktree-clean-reconciled-needs-ask',
+                      'branch-merged-into-default' if rec.get('branch_merged') == 'merged' else 'branch-merge-unverified']
         return 'B', reason
     return 'C', ['not-classifiable']
 
@@ -564,6 +620,7 @@ def measure(path, kind, ctx):
            'receipt': read_receipt(path), 'fingerprint': fingerprint(path), 'realpath': os.path.realpath(path)}
     if kind == 'worktree':
         rec['worktree_state'] = worktree_state(path)
+        rec['branch_merged'] = branch_merged(path) if rec['worktree_state'] == 'clean-reconciled' else 'unknown'
     return rec
 
 
@@ -818,10 +875,16 @@ def apply(args):
                     record['why'] = why = [blocked]
                 else:
                     before = free_bytes()
+                    admin = worktree_admin_dir(entry['path']) if entry['kind'] == 'worktree' else None
                     try:
                         safe_remove(entry['path'], entry['fingerprint'])
                         record['action'] = 'removed'
                         removed += 1
+                        if admin is not None:
+                            try:
+                                record['unregistered'] = unregister_worktree(admin, entry['path'])
+                            except OSError as error:   # the directory is already gone: do not report the removal as failed
+                                record['unregistered'] = 'failed:%s' % type(error).__name__
                     except (OSError, SystemExit) as error:
                         record['action'] = 'failed:%s' % type(error).__name__
                     finally:
