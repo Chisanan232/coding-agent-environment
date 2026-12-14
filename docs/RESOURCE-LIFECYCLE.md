@@ -39,7 +39,7 @@ pass; a full inventory also walks worktrees and caches and can exceed the load g
 For a worktree that is clean and fully pushed, the two name markers (`credential-name`, `evidence-name`) are ignored for files git
 tracks in the normal state: the remote holds that content, so the name says nothing about local-only data (in the 2026-12-14
 inventory this one rule was what kept 859 clean worktrees, 121.5 GiB, in class C). An untracked or ignored file with such a name,
-a `skip-worktree` or `assume-unchanged` entry, a directory holding anything not tracked, a `.ca-keep`, an escaping symlink, a dirty
+a `skip-worktree` or `assume-unchanged` entry, a submodule (a gitlink is not a file), a branch whose upstream is a local branch rather than a remote, a symlinked or unreadable directory, a directory holding anything not tracked, a `.ca-keep`, an escaping symlink, a dirty
 or unpushed worktree, or a git failure keeps the marker and the class C.
 
 Age alone is never a reason. Unknowns fail closed to C. A receipt may waive only the name-based evidence guess
