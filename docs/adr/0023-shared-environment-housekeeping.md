@@ -29,8 +29,9 @@ cross-session messages were held by receivers in a different permission mode. Th
    (`docker rmi -- ref`, never `-f`). Private or other-organisation pulls, dangling images and local builds are reported with an owner.
    A volume is removed only by exact name, never by `prune`, and only after a content audit (scratch copy mounted read-only with no
    network, Postgres single-user catalog listing, `pg_controldata` last activity) whose result is kept with the Jira record and,
-   optionally, a local copy under `~/.local/state/coding-agent-environment/docker-audit/` (2026-12-14: 66 Postgres volumes and 15
-   empty ones removed, 46 kept). The criteria used on 2026-12-14 are an owner audit policy, not enforced by a tool: unattached and
+   optionally, a local copy under `~/.local/state/coding-agent-environment/docker-audit/` (2026-12-14, owner-reported and not verifiable from this
+   repository: of the 127 unattached anonymous volumes audited, 66 Postgres volumes and 14 empty ones were removed and 46 Postgres
+   volumes kept). The criteria used on 2026-12-14 are an owner audit policy, not enforced by a tool: unattached and
    anonymous, every database name in a test allowlist, at most 1000 estimated rows, idle 14 days or more. A product-named database,
    a recent, large, attached or unaudited volume stays.
 4. **Honest continuation.** A wait that no loaded agent can resume must say so: `campaign-resume.py register` prints a warning unless
@@ -52,6 +53,6 @@ worktrees and non-test volumes need an owner or PR check, and the CIB host needs
 
 ## Rollback
 
-Revert this ADR, `docs/RESOURCE-LIFECYCLE.md`, `docs/CAMPAIGN-RESUME.md` and the tools; nothing here installs a service. Removed Docker
+Revert this ADR, `docs/RESOURCE-LIFECYCLE.md` and the tools (the `campaign-resume.py register` warning is already on main; removing it means reverting that script and `docs/CAMPAIGN-RESUME.md` too); nothing here installs a service. Removed Docker
 volumes and locally built images cannot be recreated from this repository: the audit record lists what was removed, and public images
 come back with `docker pull`.
