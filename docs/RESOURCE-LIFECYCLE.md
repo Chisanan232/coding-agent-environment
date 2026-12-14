@@ -235,3 +235,30 @@ pieces are enough, and removal stays an ASK.
    missing. The branch ref is kept. Registrations of worktrees removed by other means stay stale until their owner removes them.
 5. Dirty, unpushed, credential-marked, live-session or `git worktree lock`ed worktrees stay class C and are never offered.
 
+## Docker Desktop storage (SPE-217)
+
+Docker's disk image is not under `resource-lifecycle` (its contents are not paths on the host), and it has its own ownership
+problem: anonymous volumes and test images outlive the session that made them. `scripts/docker-inventory.py report` is read-only
+and classifies what `docker system df -v` already lists.
+
+| Resource | Class | Handling |
+|---|---|---|
+| Image used by any container, running or stopped | in-use | Never removed. |
+| Image from docker.io, mcr.microsoft.com or quay.io with a registry digest, unused | public-pulled | Re-pullable. The only class with a removal line (`docker rmi <ref>`, no `-f`). |
+| Image from ghcr.io, `*.pkg.dev` or any other registry | private-pulled | Reported only: re-pulling needs credentials and a private tag may have moved. |
+| Untagged image | dangling | Reported only: a QA record may still cite its id. Search the evidence locations for the id first. |
+| Image built here (no registry digest) | local-build | Reported with its owner (Eridanus, Horologium, Fornax, Circinus, Libra, AASM, Local Agent, NDA by name); the owner decides. |
+| Volume referenced by a container | attached | Never removed; it is that container's data. |
+| Anonymous volume (64-hex name) with no container | anonymous | Can still hold a database. Never removed without the content audit below. |
+| Named volume | named | Created on purpose (compose project, cargo cache, QA target). Reported with its owner. |
+
+**Content audit before removing any volume.** Copy the volume into a scratch volume (`alpine cp -a`, source mounted `:ro`, no network),
+then for a Postgres data directory start nothing: run `postgres --single -D /data -j template1` from the matching major image
+(version from `PG_VERSION`) to list databases and, per database, user tables with `reltuples`; add `pg_controldata` for the time
+of the last checkpoint. Keep the resulting audit file (database names, table names, row estimates, last activity) with the
+Jira record before deleting. A volume whose databases or tables look like retained evidence, or which belongs to a running
+campaign, stays. Nothing here removes a volume by age alone.
+
+**Host free space lags.** Docker Desktop returns freed blocks to macOS lazily; judge a reclaim by host free space measured later,
+not by `docker system df` alone.
+
