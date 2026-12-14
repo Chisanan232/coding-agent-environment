@@ -329,11 +329,13 @@ exactly the intermediate bases for the duration of the chain and removes them ag
 
 1. **Phase A.** The owner installs a candidate of the policy that adds only the exact intermediate bases (`A`, `B`, `C`) for that one
    repository, after checking that its only difference from the installed baseline is those entries (record both sha256 values and the
-   owner's authorization on the ticket). The agent never writes the file. Merge in order, `#11`, then `#10`, then `#9`, each through the
+   owner's authorization on the ticket). The agent never writes the file. While the entries exist, any other PR of that repository whose
+   base is one of them also stops being refused for its base (it still has to pass every other gate), so keep phase A short. Merge in order, `#11`, then `#10`, then `#9`, each through the
    normal sequence (independent review at the exact current head, `check`, evidence, `merge_command`, `verify`). A PR whose head is the
-   previous base has a new head after that merge, so its review record is renewed for the new head; the reviewed tree may be checked against
-   the approved one.
-2. **Phase B.** Before the final merge the owner restores the baseline (its recorded sha256 must come back). The last PR's head `C` is
+   previous base has a new head after that merge, so its review record is renewed for the new head (the reviewer can confirm that the new
+   head's tree equals the tree `git merge-tree` predicted for the approved stack).
+2. **Phase B.** Before the final merge the owner restores the baseline (its recorded sha256 must come back; if there was no baseline file,
+   or none for this repository, phase B is removing the file or the repository entry again). The last PR's head `C` is
    still a listed integration branch while the entries exist, so with them in place the gate correctly refuses it with
    `FUTURE_VERSION_INTO_MAIN`; once they are removed it is an ordinary PR into the default branch and passes the same gates as any other.
 3. Never list the final head permanently, never list a prefix to cover the chain, and never bypass the merge runner. A draft PR is
@@ -341,7 +343,8 @@ exactly the intermediate bases for the duration of the chain and removes them ag
 
 `tests/test-owner-merge-gate.py` pins both phases (`test_one_time_stacked_chain_is_listed_then_delisted_before_the_final_merge`) and that a listed
 base authorizes only that exact branch. The merge runner has its own per-repository allowlist (`~/.claude/owner-merge-runner-allowlist.json`):
-the repository must already be listed there on the host that merges.
+the repository must already be listed there on the host that merges, and it must use the default `merge` method: a repository opted into
+`merge_method=squash` refuses non-ticket heads such as these with `SQUASH_KEY_MISSING`, so check its allowlist entry before phase A.
 
 ## Independent AI review (founder correction 2026-10-31)
 
