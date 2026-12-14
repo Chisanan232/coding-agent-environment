@@ -261,8 +261,8 @@ and classifies what `docker system df -v` already lists.
 **Content audit before removing any volume.** Copy the volume into a scratch volume (`alpine cp -a`, source mounted `:ro`, no network),
 then for a Postgres data directory start nothing: run `postgres --single -D /data -j template1` from the matching major image
 (version from `PG_VERSION`) to list databases and, per database, user tables with `reltuples`; add `pg_controldata` for the time
-of the last checkpoint. Keep the resulting audit file (database names, table names, row estimates, last activity) with the
-Jira record before deleting. A volume whose databases or tables look like retained evidence, or which belongs to a running
+of the last checkpoint. Keep the resulting audit (database names, table names, row estimates, last activity) with the
+Jira record before deleting; a local copy may also go under `~/.local/state/coding-agent-environment/docker-audit/`. A volume whose databases or tables look like retained evidence, or which belongs to a running
 campaign, stays. Nothing here removes a volume by age alone.
 
 **Host free space lags.** Docker Desktop returns freed blocks to macOS lazily; judge a reclaim by host free space measured later,
