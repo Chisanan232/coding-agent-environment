@@ -497,6 +497,40 @@ class VersionBranches(unittest.TestCase):
         self.refused(Fake(headRefName="mvp-4.0/HORO-2046/integration"), "FUTURE_VERSION_INTO_MAIN")
         self.refused(Fake(headRefName="mvp-6.0/HORO-2087/path_boundary_experiment"), "FUTURE_VERSION_INTO_MAIN")
 
+    # A one-time stacked chain (SPE-257): each PR's head is the next PR's base and the last PR targets the default branch. The ordinary
+    # listing mechanism handles it in two phases; there is deliberately no permanent allowlist and no stack inference.
+    STACK = ("feat/atlas-product-narrative", "feat/atlas-visible-galaxy-arm", "phase/0.2-celestial-atlas")
+    CHAIN = (("feat/atlas-reference-icons", "feat/atlas-product-narrative"), ("feat/atlas-product-narrative", "feat/atlas-visible-galaxy-arm"),
+             ("feat/atlas-visible-galaxy-arm", "phase/0.2-celestial-atlas"), ("phase/0.2-celestial-atlas", "main"))
+
+    def stack_policy(self, branches):
+        return {"schema": 1, "repos": {"Chisanan232/r": {"branches": [{"branch": b} for b in branches]}}}
+
+    def test_one_time_stacked_chain_is_listed_then_delisted_before_the_final_merge(self):
+        phase_a, baseline = self.stack_policy(self.STACK), {"schema": 1, "repos": {}}
+        for head, base in self.CHAIN[:3]:                       # phase A: the three exact bases are mergeable, nothing else changes
+            v, reasons, _ = self.evaluate(Fake(headRefName=head, baseRefName=base), phase_a)
+            self.assertEqual((v, reasons), ("PASS", []), base)
+            self.refused(Fake(headRefName=head, baseRefName=base), "BASE_NOT_DEFAULT_OR_DEPLOY", baseline)
+        head, base = self.CHAIN[3]                              # the final PR cannot go while its head is still listed ...
+        self.refused(Fake(headRefName=head, baseRefName=base), "FUTURE_VERSION_INTO_MAIN", phase_a)
+        v, reasons, _ = self.evaluate(Fake(headRefName=head, baseRefName=base), baseline)   # ... and is ordinary once the entries are removed
+        self.assertEqual((v, reasons), ("PASS", []))
+
+    def test_listing_a_stack_base_authorizes_only_that_exact_branch(self):
+        phase_a = self.stack_policy(self.STACK)
+        for base in ("feat/atlas-other", "phase/0.2-other", "phase/0.2-celestial-atlas/x", "Phase/0.2-celestial-atlas", "main2"):
+            self.refused(Fake(baseRefName=base), "BASE_NOT_DEFAULT_OR_DEPLOY", phase_a)
+        self.refused(Fake(baseRefName="feat/atlas-product-narrative"), "BASE_NOT_DEFAULT_OR_DEPLOY",
+                     {"schema": 1, "repos": {"Chisanan232/other": phase_a["repos"]["Chisanan232/r"]}})
+
+    def test_a_listed_stack_still_needs_every_ordinary_gate(self):
+        phase_a = self.stack_policy(self.STACK)
+        base = "feat/atlas-product-narrative"
+        self.refused(Fake(baseRefName=base, headRefOid="c" * 40), "REVIEW_STALE", phase_a)        # a moved head needs a fresh review
+        self.refused(Fake(baseRefName=base, comments=[]), "NO_REVIEW_EVIDENCE", phase_a)
+        self.refused(Fake(baseRefName=base, isDraft=True), "DRAFT", phase_a)
+
     def test_ordinary_default_branch_merge_is_unchanged(self):
         v, reasons, facts = self.evaluate(Fake())
         self.assertEqual((v, reasons), ("PASS", []))
