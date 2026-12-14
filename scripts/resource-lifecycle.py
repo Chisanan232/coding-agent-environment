@@ -337,9 +337,10 @@ WORKTREE_SKIP = frozenset(('node_modules', 'target', '.venv', 'venv', '__pycache
 WORKTREE_DEPTH = 6
 
 
-def scan_markers(root, shallow, limit=None, seconds=None, max_depth=None, skip=()):
+def scan_markers(root, shallow, limit=None, seconds=None, max_depth=None, skip=(), paths=None):
     """Protective markers and symlink escapes. Shallow kinds look two levels deep only. Returns (markers, complete);
-    complete is False when the entry or time budget ran out, which classifies the resource C."""
+    complete is False when the entry or time budget ran out, which classifies the resource C. When `paths` is a dict, the
+    entries behind the two name markers are recorded in it (kind -> [path])."""
     limit = SCAN_LIMIT if limit is None else limit
     deadline = time.monotonic() + (SCAN_SECONDS if seconds is None else seconds)
     markers, count = set(), 0
@@ -362,8 +363,12 @@ def scan_markers(root, shallow, limit=None, seconds=None, max_depth=None, skip=(
                 markers.add('keep-marker')
             if CREDENTIAL.search(name):
                 markers.add('credential-name')
+                if paths is not None:
+                    paths.setdefault('credential-name', []).append(e.path)
             if EVIDENCE.search(name):
                 markers.add('evidence-name')
+                if paths is not None:
+                    paths.setdefault('evidence-name', []).append(e.path)
             if e.is_symlink():
                 target = os.path.realpath(e.path)
                 if not (target == real_root or target.startswith(real_root + '/')):
@@ -503,6 +508,76 @@ def unregister_worktree(admin, path):
     return True
 
 
+WORKTREE_TRACKED_WALK = 5000
+
+
+def trusted_tracked_files(root):
+    """Absolute paths of regular files git tracks in this worktree in the normal state, or None when git cannot say.
+
+    `ls-files -v` tags assume-unchanged (h) and skip-worktree (S) entries differently from a normal one (H): those can hide a
+    local modification from `git status`, so they are not trusted to be what the remote holds. A gitlink (mode 160000, a
+    submodule) is not a file: its own history can hold commits that were never pushed anywhere, so it is never trusted."""
+    def listing(*args):
+        try:
+            out = subprocess.run(['git', '-C', str(root), '--no-optional-locks', 'ls-files', *args, '-z'], capture_output=True,
+                                 timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return out.stdout if out.returncode == 0 else None
+    tagged, staged = listing('-v'), listing('-s')
+    if tagged is None or staged is None:
+        return None
+    gitlinks = set()
+    for entry in staged.split(b'\0'):
+        meta, _, name = entry.partition(b'\t')
+        if meta[:6] == b'160000':
+            gitlinks.add(os.path.join(str(root), os.fsdecode(name)))
+    files = set()
+    for entry in tagged.split(b'\0'):
+        if entry[:2] == b'H ':
+            path = os.path.join(str(root), os.fsdecode(entry[2:]))
+            if path not in gitlinks:
+                files.add(path)
+    return files
+
+
+def upstream_is_remote(root):
+    """True when the current branch's upstream is a configured remote, not a local branch (`branch.<b>.remote = .`): a local
+    upstream proves nothing about what has been pushed."""
+    try:
+        head = subprocess.run(['git', '-C', str(root), '--no-optional-locks', 'symbolic-ref', '-q', 'HEAD'], capture_output=True,
+                              text=True, timeout=60)
+        if head.returncode != 0:
+            return False
+        out = subprocess.run(['git', '-C', str(root), '--no-optional-locks', 'for-each-ref', '--format=%(upstream:remotename)',
+                              head.stdout.strip()], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return out.returncode == 0 and out.stdout.strip() not in ('', '.')
+
+
+def name_markers_all_tracked(paths, trusted):
+    """True when every entry behind a name marker is a trusted tracked file, or a directory holding only trusted tracked files.
+    An untracked, ignored or skip-worktree file with such a name is local content the remote does not have. Anything the walk
+    cannot read, and any symlinked directory, counts as not tracked."""
+    unreadable = []
+    for path in paths:
+        if os.path.isdir(path) and not os.path.islink(path):
+            seen = 0
+            for base, dirs, names in os.walk(path, onerror=unreadable.append):
+                if unreadable or any(os.path.islink(os.path.join(base, d)) for d in dirs):
+                    return False
+                for name in names:
+                    seen += 1
+                    if seen > WORKTREE_TRACKED_WALK or os.path.join(base, name) not in trusted:
+                        return False
+            if unreadable:   # os.walk reports a directory it could not list after the parent was already yielded
+                return False
+        elif path not in trusted:
+            return False
+    return True
+
+
 def fingerprint(root):
     st = os.lstat(root)
     return {'dev': st.st_dev, 'ino': st.st_ino, 'mtime': int(st.st_mtime)}
@@ -602,7 +677,17 @@ def measure(path, kind, ctx):
     elif kind == 'worktree':
         # Ignored local files (.env.local, a sqlite database) are invisible to `git status`: scan deep, skipping the
         # reproducible dependency and build trees.
-        markers, complete = scan_markers(path, False, max_depth=WORKTREE_DEPTH, skip=WORKTREE_SKIP, seconds=scan_s)
+        marker_paths = {}
+        markers, complete = scan_markers(path, False, max_depth=WORKTREE_DEPTH, skip=WORKTREE_SKIP, seconds=scan_s, paths=marker_paths)
+        wt_state = worktree_state(path)
+        # A name-only guess (credential-like or evidence-like file name) says nothing about a file that git tracks, has no
+        # local change to, and has already pushed: the remote holds that content. Only a clean, fully pushed worktree gets this,
+        # and only the two name markers; keep-marker, escaping links, unreadable entries and any untracked or ignored file with
+        # such a name still protect it.
+        if wt_state == 'clean-reconciled' and complete and marker_paths and upstream_is_remote(path):
+            trusted = trusted_tracked_files(path)
+            if trusted is not None:
+                markers -= {kind for kind, found in marker_paths.items() if name_markers_all_tracked(found, trusted)}
     else:
         markers, complete = scan_markers(path, shallow, seconds=scan_s)
     logical = du_kb(path, apparent=True, timeout=_remaining(deadline, DU_TIMEOUT))
@@ -619,7 +704,7 @@ def measure(path, kind, ctx):
            'rebuild_cost': KINDS.get(kind, KINDS['unknown'])[1], 'markers': sorted(markers), 'scan_complete': complete,
            'receipt': read_receipt(path), 'fingerprint': fingerprint(path), 'realpath': os.path.realpath(path)}
     if kind == 'worktree':
-        rec['worktree_state'] = worktree_state(path)
+        rec['worktree_state'] = wt_state
         rec['branch_merged'] = branch_merged(path) if rec['worktree_state'] == 'clean-reconciled' else 'unknown'
     return rec
 

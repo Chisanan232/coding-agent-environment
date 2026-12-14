@@ -35,6 +35,8 @@ on:
       - 'tests/test-heavy-run.py'
       - 'tests/test-admission-backfill.py'
       - 'scripts/resource-lifecycle.py'
+      - 'scripts/docker-inventory.py'
+      - 'tests/test-docker-inventory.py'
       - 'scripts/hook-rollout.py'
       - 'scripts/owner-merge-gate.py'
       - 'docs/ENGINEERING-CONSTITUTION.md'
@@ -199,6 +201,7 @@ jobs:
           python3 tests/test-adoption-coverage.py
           python3 tests/test-build-baseline.py
           python3 tests/test-resource-lifecycle.py
+          python3 tests/test-docker-inventory.py
           python3 tests/test-cargo-deps-reclaim.py
           python3 tests/test-target-receipt.py
           python3 tests/test-class-env.py
