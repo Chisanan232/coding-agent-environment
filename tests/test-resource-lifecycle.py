@@ -212,7 +212,7 @@ class ClassificationTests(Fixture):
         self.assertEqual(self.classify(wt, kind="worktree")[0][0], "B")
 
 
-class WorktreeHousekeeping(Fixture):
+class GitFixture(Fixture):
     """SPE-217: a removed worktree must also drop its own registration, and the class B ask says whether it is merged."""
 
     def repo(self):
@@ -230,6 +230,19 @@ class WorktreeHousekeeping(Fixture):
         git("remote", "set-head", "origin", "main", cwd=main)
         return git, main
 
+    def worktree(self, git, main, name, commit=False):
+        wt = self.root / name
+        git("worktree", "add", "-q", "-b", name, str(wt), cwd=main)
+        if commit:
+            git("commit", "-q", "--allow-empty", "-m", "topic work", cwd=wt)
+        git("push", "-q", "-u", "origin", name, cwd=wt)
+        return wt
+
+
+
+class WorktreeHousekeeping(GitFixture):
+    """SPE-217: a removed worktree must also drop its own registration, and the class B ask says whether it is merged."""
+
     def inventory_manifest(self, names):
         spec = [["worktree", [str(self.root / n) for n in names]]]
         consumers = self.root / "consumers.json"
@@ -240,14 +253,6 @@ class WorktreeHousekeeping(Fixture):
                                "--sessions-dir", str(self.sessions))
         self.assertEqual(code, 0)
         return next(out.glob("manifest-B-*.json")), out
-
-    def worktree(self, git, main, name, commit=False):
-        wt = self.root / name
-        git("worktree", "add", "-q", "-b", name, str(wt), cwd=main)
-        if commit:
-            git("commit", "-q", "--allow-empty", "-m", "topic work", cwd=wt)
-        git("push", "-q", "-u", "origin", name, cwd=wt)
-        return wt
 
     def test_branch_merged_distinguishes_merged_unmerged_and_unknown(self):
         git, main = self.repo()
@@ -362,6 +367,97 @@ class WorktreeHousekeeping(Fixture):
         plain = self.make("plain")
         self.assertIsNone(rl.worktree_admin_dir(plain))
         self.assertFalse(rl.unregister_worktree(plain, self.root / "missing"))   # not a worktrees/ admin directory
+
+
+class TrackedMarkers(GitFixture):
+    """SPE-217: a credential- or evidence-looking NAME on a tracked, unmodified, pushed file is not local-only content."""
+
+    def pushed(self, name, files, ignore=()):
+        git, main = self.repo()
+        wt = self.root / name
+        git("worktree", "add", "-q", "-b", name, str(wt), cwd=main)
+        for rel, text in files.items():
+            (wt / rel).parent.mkdir(parents=True, exist_ok=True)
+            (wt / rel).write_text(text)
+        if ignore:
+            (wt / ".gitignore").write_text("\n".join(ignore) + "\n")
+        git("add", "-A", cwd=wt)
+        git("commit", "-q", "-m", "files", cwd=wt)
+        git("push", "-q", "-u", "origin", name, cwd=wt)
+        return git, wt
+
+    def klass(self, wt):
+        (cls, why), rec = self.classify(wt, kind="worktree")
+        return cls, why, rec
+
+    def test_tracked_credential_and_evidence_names_do_not_block_a_clean_pushed_worktree(self):
+        _, wt = self.pushed("a", {"src/credentials.rs": "x", "docs/evidence_log.md": "y", "secrets/readme.md": "z"})
+        cls, why, rec = self.klass(wt)
+        self.assertEqual(cls, "B", why)
+        self.assertNotIn("credential-name", rec["markers"])
+        self.assertNotIn("evidence-name", rec["markers"])
+
+    def test_an_ignored_local_file_with_a_credential_name_still_protects(self):
+        _, wt = self.pushed("b", {"src/a.rs": "x"}, ignore=[".env.local"])
+        (wt / ".env.local").write_text("local only")
+        cls, why, rec = self.klass(wt)
+        self.assertEqual(rec["worktree_state"], "clean-reconciled")      # git status sees nothing
+        self.assertEqual(cls, "C")
+        self.assertIn("credential-name", rec["markers"])
+
+    def test_a_skip_worktree_file_whose_content_changed_still_protects(self):
+        git, wt = self.pushed("c", {"token.txt": "pushed"})
+        git("update-index", "--skip-worktree", "token.txt", cwd=wt)
+        (wt / "token.txt").write_text("changed locally, invisible to git status")
+        cls, why, rec = self.klass(wt)
+        self.assertEqual(rec["worktree_state"], "clean-reconciled")
+        self.assertEqual(cls, "C")
+        self.assertIn("credential-name", rec["markers"])
+
+    def test_an_assume_unchanged_file_still_protects(self):
+        git, wt = self.pushed("d", {"evidence.md": "pushed"})
+        git("update-index", "--assume-unchanged", "evidence.md", cwd=wt)
+        (wt / "evidence.md").write_text("changed locally")
+        cls, _, rec = self.klass(wt)
+        self.assertEqual(cls, "C")
+        self.assertIn("evidence-name", rec["markers"])
+
+    def test_a_marker_named_directory_with_an_untracked_file_inside_still_protects(self):
+        _, wt = self.pushed("e", {"secrets/readme.md": "tracked"}, ignore=["secrets/local.dat"])
+        (wt / "secrets" / "local.dat").write_text("ignored, local only")
+        cls, _, rec = self.klass(wt)
+        self.assertEqual(cls, "C")
+        self.assertIn("credential-name", rec["markers"])
+
+    def test_keep_marker_and_unpushed_work_are_never_relaxed(self):
+        git, wt = self.pushed("f", {".ca-keep": "", "credentials.rs": "x"})
+        main = self.root / "main"
+        cls, _, rec = self.klass(wt)
+        self.assertEqual(cls, "C")
+        self.assertIn("keep-marker", rec["markers"])
+        other = self.root / "g"
+        git("worktree", "add", "-q", "-b", "g", str(other), cwd=main)
+        (other / "credentials.rs").write_text("x")
+        git("add", "-A", cwd=other)
+        git("commit", "-q", "-m", "unpushed", cwd=other)
+        cls, why, rec = self.klass(other)
+        self.assertEqual(rec["worktree_state"], "unpushed")
+        self.assertEqual(cls, "C")
+        self.assertIn("credential-name", rec["markers"])
+
+    def test_a_dirty_worktree_stays_class_c(self):
+        _, wt = self.pushed("h", {"credentials.rs": "x"})
+        (wt / "credentials.rs").write_text("edited")
+        cls, why, _ = self.klass(wt)
+        self.assertEqual(cls, "C")
+        self.assertIn("worktree-dirty", why)
+
+    def test_when_git_cannot_list_files_the_markers_stay(self):
+        _, wt = self.pushed("i", {"credentials.rs": "x"})
+        self.patch(rl, "trusted_tracked_files", lambda root: None)
+        cls, _, rec = self.klass(wt)
+        self.assertEqual(cls, "C")
+        self.assertIn("credential-name", rec["markers"])
 
 
 class ProcessTests(Fixture):
