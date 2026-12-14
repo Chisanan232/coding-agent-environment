@@ -512,37 +512,69 @@ WORKTREE_TRACKED_WALK = 5000
 
 
 def trusted_tracked_files(root):
-    """Absolute paths of files git tracks in this worktree in the normal state, or None when git cannot say.
+    """Absolute paths of regular files git tracks in this worktree in the normal state, or None when git cannot say.
 
     `ls-files -v` tags assume-unchanged (h) and skip-worktree (S) entries differently from a normal one (H): those can hide a
-    local modification from `git status`, so they are not trusted to be what the remote holds."""
-    try:
-        out = subprocess.run(['git', '-C', str(root), '--no-optional-locks', 'ls-files', '-v', '-z'], capture_output=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired):
+    local modification from `git status`, so they are not trusted to be what the remote holds. A gitlink (mode 160000, a
+    submodule) is not a file: its own history can hold commits that were never pushed anywhere, so it is never trusted."""
+    def listing(*args):
+        try:
+            out = subprocess.run(['git', '-C', str(root), '--no-optional-locks', 'ls-files', *args, '-z'], capture_output=True,
+                                 timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return out.stdout if out.returncode == 0 else None
+    tagged, staged = listing('-v'), listing('-s')
+    if tagged is None or staged is None:
         return None
-    if out.returncode != 0:
-        return None
+    gitlinks = set()
+    for entry in staged.split(b'\0'):
+        meta, _, name = entry.partition(b'\t')
+        if meta[:6] == b'160000':
+            gitlinks.add(os.path.join(str(root), os.fsdecode(name)))
     files = set()
-    for entry in out.stdout.split(b'\0'):
+    for entry in tagged.split(b'\0'):
         if entry[:2] == b'H ':
-            files.add(os.path.join(str(root), os.fsdecode(entry[2:])))
+            path = os.path.join(str(root), os.fsdecode(entry[2:]))
+            if path not in gitlinks:
+                files.add(path)
     return files
+
+
+def upstream_is_remote(root):
+    """True when the current branch's upstream is a configured remote, not a local branch (`branch.<b>.remote = .`): a local
+    upstream proves nothing about what has been pushed."""
+    try:
+        head = subprocess.run(['git', '-C', str(root), '--no-optional-locks', 'symbolic-ref', '-q', 'HEAD'], capture_output=True,
+                              text=True, timeout=60)
+        if head.returncode != 0:
+            return False
+        out = subprocess.run(['git', '-C', str(root), '--no-optional-locks', 'for-each-ref', '--format=%(upstream:remotename)',
+                              head.stdout.strip()], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return out.returncode == 0 and out.stdout.strip() not in ('', '.')
 
 
 def name_markers_all_tracked(paths, trusted):
     """True when every entry behind a name marker is a trusted tracked file, or a directory holding only trusted tracked files.
-    An untracked, ignored or skip-worktree file with such a name is local content the remote does not have."""
+    An untracked, ignored or skip-worktree file with such a name is local content the remote does not have. Anything the walk
+    cannot read, and any symlinked directory, counts as not tracked."""
+    unreadable = []
     for path in paths:
-        if path in trusted:
-            continue
-        if not os.path.isdir(path) or os.path.islink(path):
-            return False
-        seen = 0
-        for base, dirs, names in os.walk(path):
-            for name in names:
-                seen += 1
-                if seen > WORKTREE_TRACKED_WALK or os.path.join(base, name) not in trusted:
+        if os.path.isdir(path) and not os.path.islink(path):
+            seen = 0
+            for base, dirs, names in os.walk(path, onerror=unreadable.append):
+                if unreadable or any(os.path.islink(os.path.join(base, d)) for d in dirs):
                     return False
+                for name in names:
+                    seen += 1
+                    if seen > WORKTREE_TRACKED_WALK or os.path.join(base, name) not in trusted:
+                        return False
+            if unreadable:   # os.walk reports a directory it could not list after the parent was already yielded
+                return False
+        elif path not in trusted:
+            return False
     return True
 
 
@@ -652,7 +684,7 @@ def measure(path, kind, ctx):
         # local change to, and has already pushed: the remote holds that content. Only a clean, fully pushed worktree gets this,
         # and only the two name markers; keep-marker, escaping links, unreadable entries and any untracked or ignored file with
         # such a name still protect it.
-        if wt_state == 'clean-reconciled' and complete and marker_paths:
+        if wt_state == 'clean-reconciled' and complete and marker_paths and upstream_is_remote(path):
             trusted = trusted_tracked_files(path)
             if trusted is not None:
                 markers -= {kind for kind, found in marker_paths.items() if name_markers_all_tracked(found, trusted)}
