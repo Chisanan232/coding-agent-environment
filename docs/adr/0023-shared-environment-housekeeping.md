@@ -30,8 +30,8 @@ cross-session messages were held by receivers in a different permission mode. Th
    A volume is removed only by exact name, never by `prune`, and only after a content audit (scratch copy mounted read-only with no
    network, Postgres single-user catalog listing, `pg_controldata` last activity) whose result is kept with the Jira record and,
    optionally, a local copy under `~/.local/state/coding-agent-environment/docker-audit/` (2026-12-14, owner-reported and not verifiable from this
-   repository: of the 127 unattached anonymous volumes audited, 66 Postgres volumes and 14 empty ones were removed and 46 Postgres
-   volumes kept). The criteria used on 2026-12-14 are an owner audit policy, not enforced by a tool: unattached and
+   repository: of the 127 unattached anonymous volumes surveyed, 112 held Postgres data and were audited by catalog: 66 were removed and 46
+   kept; 14 empty ones were also removed). The criteria used on 2026-12-14 are an owner audit policy, not enforced by a tool: unattached and
    anonymous, every database name in a test allowlist, at most 1000 estimated rows, idle 14 days or more. A product-named database,
    a recent, large, attached or unaudited volume stays.
 4. **Honest continuation.** A wait that no loaded agent can resume must say so: `campaign-resume.py register` prints a warning unless
