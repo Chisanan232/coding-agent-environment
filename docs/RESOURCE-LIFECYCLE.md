@@ -243,9 +243,9 @@ and classifies what `docker system df -v` already lists.
 
 | Resource | Class | Handling |
 |---|---|---|
-| Image used by any container, running or stopped | in-use | Never removed. |
-| Image from docker.io, mcr.microsoft.com or quay.io with a registry digest, unused | public-pulled | Re-pullable. The only class with a removal line (`docker rmi <ref>`, no `-f`). |
-| Image from ghcr.io, `*.pkg.dev` or any other registry | private-pulled | Reported only: re-pulling needs credentials and a private tag may have moved. |
+| Image used by any container, running or stopped, or whose count Docker did not report | in-use | Never removed; unknown counts fail safe. |
+| Image with a registry digest for that repository:tag, unused, in `PUBLIC_NAMESPACES` (Docker official images, mcr.microsoft.com, quay.io/pypa, quay.io/keycloak) | public-pulled | Re-pullable. The only class with a removal line (`docker rmi -- <ref>`, no `-f`, ref checked against Docker's grammar). |
+| Any other pulled image (another Docker Hub organisation, ghcr.io, `*.pkg.dev`, `localhost`, ...) | other-pulled | Reported only: a private repo or a moved tag cannot be re-pulled. |
 | Untagged image | dangling | Reported only: a QA record may still cite its id. Search the evidence locations for the id first. |
 | Image built here (no registry digest) | local-build | Reported with its owner (Eridanus, Horologium, Fornax, Circinus, Libra, AASM, Local Agent, NDA by name); the owner decides. |
 | Volume referenced by a container | attached | Never removed; it is that container's data. |
