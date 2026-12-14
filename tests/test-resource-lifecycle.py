@@ -452,6 +452,60 @@ class TrackedMarkers(GitFixture):
         self.assertEqual(cls, "C")
         self.assertIn("worktree-dirty", why)
 
+    def test_a_submodule_with_a_marker_name_is_never_a_tracked_file(self):
+        git, main = self.repo()
+        sub = self.root / "sub.git"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(sub)], check=True, capture_output=True)
+        git("commit", "-q", "--allow-empty", "-m", "s", cwd=sub)
+        wt = self.root / "j"
+        git("worktree", "add", "-q", "-b", "j", str(wt), cwd=main)
+        git("-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "secrets", cwd=wt)
+        git("commit", "-q", "-m", "add submodule", cwd=wt)
+        git("push", "-q", "-u", "origin", "j", cwd=wt)
+        trusted = rl.trusted_tracked_files(wt)
+        self.assertNotIn(str(wt / "secrets"), trusted)
+        (cls, why), rec = self.classify(wt, kind="worktree")
+        self.assertEqual(rec["worktree_state"], "clean-reconciled")
+        self.assertEqual(cls, "C")
+        self.assertIn("credential-name", rec["markers"])
+
+    def test_a_local_branch_upstream_is_not_proof_of_a_push(self):
+        git, main = self.repo()
+        wt = self.root / "k"
+        git("worktree", "add", "-q", "-b", "k", str(wt), cwd=main)
+        (wt / "credentials.rs").write_text("never pushed anywhere")
+        git("add", "-A", cwd=wt)
+        git("commit", "-q", "-m", "local only", cwd=wt)
+        git("branch", "same", cwd=wt)                          # a local branch at the same commit
+        git("branch", "--set-upstream-to=same", cwd=wt)        # upstream is local: nothing ahead, nothing pushed
+        self.assertFalse(rl.upstream_is_remote(wt))
+        cls, _, rec = self.klass(wt)
+        self.assertEqual(rec["worktree_state"], "clean-reconciled")      # the existing check is satisfied ...
+        self.assertEqual(cls, "C")                                       # ... but the name marker is not relaxed
+        self.assertIn("credential-name", rec["markers"])
+
+    def test_a_real_remote_upstream_is_recognised(self):
+        git, wt = self.pushed("n", {"a.rs": "x"})
+        self.assertTrue(rl.upstream_is_remote(wt))
+
+    def test_a_symlinked_directory_inside_a_marker_directory_still_protects(self):
+        git, wt = self.pushed("l", {"secrets/readme.md": "tracked"}, ignore=["secrets/cache"])
+        (wt / "elsewhere").mkdir()
+        os.symlink(wt / "elsewhere", wt / "secrets" / "cache")
+        cls, _, rec = self.klass(wt)
+        self.assertEqual(cls, "C")
+        self.assertIn("credential-name", rec["markers"])
+
+    def test_an_unreadable_directory_inside_a_marker_directory_fails_closed(self):
+        git, wt = self.pushed("m", {"secrets/readme.md": "tracked"}, ignore=["secrets/locked"])
+        locked = wt / "secrets" / "locked"
+        locked.mkdir()
+        (locked / "f").write_text("x")
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        trusted = rl.trusted_tracked_files(wt)
+        self.assertFalse(rl.name_markers_all_tracked([str(wt / "secrets")], trusted))
+
     def test_when_git_cannot_list_files_the_markers_stay(self):
         _, wt = self.pushed("i", {"credentials.rs": "x"})
         self.patch(rl, "trusted_tracked_files", lambda root: None)
