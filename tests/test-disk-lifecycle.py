@@ -28,17 +28,19 @@ class Base(unittest.TestCase):
         self.calls = []
         self.outcome = {'result': 'DONE', 'reclaimed_kb_by_df': 50 * KB_PER_GIB}
 
-    def env(self, free_gib, now=T0):
-        return {'CAE_LIFECYCLE_TEST_ROOT': self.home, 'CAE_LIFECYCLE_TEST_DF_KB': str(int(free_gib * KB_PER_GIB)),
-                'CAE_LIFECYCLE_TEST_NOW': str(now)}
+    def env(self, free_gib, now=T0, **extra):
+        env = {'CAE_LIFECYCLE_TEST_ROOT': self.home, 'CAE_LIFECYCLE_TEST_DF_KB': str(int(free_gib * KB_PER_GIB)),
+               'CAE_LIFECYCLE_TEST_NOW': str(now)}
+        env.update({'CAE_LIFECYCLE_TEST_' + k: str(v) for k, v in extra.items()})
+        return env
 
     def fake_exec(self, argv, timeout):
         self.calls.append(argv)
         return 0, 'heavy-run: granted\n' + json.dumps(self.outcome) + '\n'
 
-    def tick(self, free_gib, now=T0, dry_run=False, exec_=None):
+    def tick(self, free_gib, now=T0, dry_run=False, exec_=None, **extra):
         with unittest.mock.patch.object(lc, '_exec', exec_ or self.fake_exec):
-            return lc.tick(dry_run=dry_run, environ=self.env(free_gib, now), isolated=False)
+            return lc.tick(dry_run=dry_run, environ=self.env(free_gib, now, **extra), isolated=False)
 
     def samples(self):
         path = os.path.join(self.state_dir, 'samples.jsonl')
@@ -65,6 +67,70 @@ class TierTests(Base):
     def test_sample_content(self):
         self.tick(170)
         self.assertEqual(self.samples(), [{'ts': int(T0), 'free_bytes': 170 * GIB, 'tier': 'watch'}])
+
+
+class NonInterferenceTests(Base):
+    """Founder directive 2026-12-14: maintenance never competes with active development; a busy host defers and later resumes by itself."""
+
+    def test_a_busy_host_defers_without_recording_an_attempt_or_running_anything(self):
+        for label, extra in (('load', {'LOAD': 40}), ('memory pressure', {'PRESSURE': 2}), ('critical pressure', {'PRESSURE': 4})):
+            with self.subTest(label):
+                code, rec = self.tick(130, **extra)
+                self.assertEqual((code, rec['action']), (0, 'deferred-busy'))
+                self.assertIn(rec['reason'].split()[0], ('load', 'memory'))
+                self.assertEqual(self.calls, [])
+                self.assertFalse(os.path.exists(os.path.join(self.state_dir, 'state.json')))
+
+    def test_the_next_idle_tick_resumes_without_any_cooldown(self):
+        self.assertEqual(self.tick(130, now=T0, LOAD=40)[1]['action'], 'deferred-busy')
+        code, rec = self.tick(130, now=T0 + lc.INTERVAL_S, LOAD=0.5)
+        self.assertEqual((code, rec['action']), (0, 'ran'))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_load_at_or_below_the_threshold_is_not_busy(self):
+        self.assertEqual(self.tick(130, LOAD=lc.MAX_LOAD_PER_CORE)[1]['action'], 'ran')
+
+    def test_near_the_floor_a_busy_host_no_longer_defers(self):
+        code, rec = self.tick(110, LOAD=40, PRESSURE=4)
+        self.assertEqual((code, rec['action']), (0, 'ran'))
+        self.assertEqual(self.tick(lc.EMERGENCY_AT / GIB - 1, now=T0 + 99999, LOAD=40)[1]['action'], 'ran')
+        self.assertEqual(self.tick(lc.EMERGENCY_AT / GIB, now=T0 + 199999, LOAD=40)[1]['action'], 'deferred-busy')
+
+    def test_dry_run_reports_the_deferral_and_still_writes_nothing(self):
+        code, rec = self.tick(130, dry_run=True, LOAD=40)
+        self.assertEqual(rec['action'], 'deferred-busy')
+        self.assertFalse(os.path.exists(self.state_dir))
+
+    def test_a_cooldown_still_wins_over_the_busy_check(self):
+        self.tick(130, now=T0)
+        self.assertEqual(self.tick(130, now=T0 + 60, LOAD=40)[1]['action'], 'cooldown')
+
+    def test_the_real_host_reading_uses_loadavg_and_one_sysctl_and_nothing_else(self):
+        seen = []
+
+        def fake(argv, timeout):
+            seen.append(argv)
+            return 0, '1\n'
+        with unittest.mock.patch.object(lc, '_exec', fake), unittest.mock.patch('os.getloadavg', return_value=(40.0, 30.0, 20.0)), \
+                unittest.mock.patch('os.cpu_count', return_value=16):
+            self.assertIn('load 2.50', lc.host_busy({}))
+        with unittest.mock.patch.object(lc, '_exec', fake), unittest.mock.patch('os.getloadavg', return_value=(4.0, 4.0, 4.0)), \
+                unittest.mock.patch('os.cpu_count', return_value=16):
+            self.assertIsNone(lc.host_busy({}))
+        self.assertEqual(seen, [[lc.SYSCTL, '-n', 'kern.memorystatus_vm_pressure_level']] * 2)
+        with unittest.mock.patch.object(lc, '_exec', lambda a, t: (0, '4\n')), unittest.mock.patch('os.getloadavg', return_value=(1.0, 1.0, 1.0)), \
+                unittest.mock.patch('os.cpu_count', return_value=16):
+            self.assertIn('memory pressure level 4', lc.host_busy({}))
+        with unittest.mock.patch.object(lc, '_exec', lambda a, t: (1, '')), unittest.mock.patch('os.getloadavg', return_value=(1.0, 1.0, 1.0)), \
+                unittest.mock.patch('os.cpu_count', return_value=16):
+            self.assertIsNone(lc.host_busy({}))   # an unreadable sysctl is no evidence of work
+
+    def test_the_launchd_agent_stays_background_nice_and_session_free(self):
+        text = lc.plist('/canonical/scripts/disk-lifecycle.py')
+        for needle in ('<key>ProcessType</key><string>Background</string>', '<key>Nice</key><integer>10</integer>', '<key>LowPriorityIO</key><true/>',
+                       '<string>-I</string>', '<string>tick</string>'):
+            self.assertIn(needle, text)
+        self.assertNotIn('claude', text.lower())
 
 
 class ActionTests(Base):
