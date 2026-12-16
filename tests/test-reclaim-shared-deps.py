@@ -549,38 +549,38 @@ class AllowlistPin(unittest.TestCase):
 
 
 class ShippedAuthorization(Base):
-    """The real constants: a 100 GiB cumulative authorization that starts empty, separate from Option A's ledger."""
+    """The real constants: a 77 GiB cumulative authorization that starts empty, separate from the earlier ledgers."""
     def setUp(self):
         super().setUp()
         unittest.mock.patch.stopall()
         unittest.mock.patch.object(rd, 'MIN_PRODUCTIVE_GIB', 0.0).start()
         self.addCleanup(unittest.mock.patch.stopall)
-        self.marker().write_text(json.dumps({'authorization': rd.AUTHORIZATION_ID, 'cap_gib': 100.0, 'started': '2026-12-11T14:30:00Z'}))
+        self.marker().write_text(json.dumps({'authorization': rd.AUTHORIZATION_ID, 'cap_gib': 77.0, 'started': '2026-12-14T14:30:00Z'}))
 
     def test_the_shipped_limits(self):
-        self.assertEqual((rd.CAP_GIB, rd.MIN_AGE_HOURS, rd.VERDICT, rd.SEED_CHARGED_GIB), (100.0, 72.0, 'no-recorded-root', 0.0))
-        self.assertEqual(rd.AUTHORIZATION_ID, 'horo2679-founder-100gib-2026-12-11')
+        self.assertEqual((rd.CAP_GIB, rd.MIN_AGE_HOURS, rd.VERDICT, rd.SEED_CHARGED_GIB), (77.0, 72.0, 'no-recorded-root', 0.0))
+        self.assertEqual(rd.AUTHORIZATION_ID, 'horo2679-founder-77gib-2026-12-14')
 
-    def test_the_first_ledger_is_empty_and_the_whole_100_gib_remains(self):
+    def test_the_first_ledger_is_empty_and_the_whole_77_gib_remains(self):
         rd.reserve(str(self.out), 'r1', 2 ** 30)
         ledger = self.ledger()
-        self.assertEqual(ledger['total_bytes'], 100 * 2 ** 30)
+        self.assertEqual(ledger['total_bytes'], 77 * 2 ** 30)
         self.assertEqual([c['run_id'] for c in ledger['charges']], ['r1'])
-        self.assertEqual(rd.remaining_bytes(ledger), 99 * 2 ** 30)
+        self.assertEqual(rd.remaining_bytes(ledger), 76 * 2 ** 30)
 
     def test_earlier_authorization_evidence_does_not_block_the_first_ledger(self):
-        (self.out / 'deps-evidence-20261210T131940Z.json').write_text(json.dumps({'result': 'DONE', 'dry_run': False}))
+        (self.out / 'deps-evidence-20261211T131940Z.json').write_text(json.dumps({'result': 'DONE', 'dry_run': False}))
         rd.reserve(str(self.out), 'r1', 2 ** 30)
         self.assertEqual(len(self.ledger()['charges']), 1)
 
     def test_real_run_evidence_after_the_start_blocks_a_reseed(self):
-        (self.out / 'deps-evidence-20261211T150000Z.json').write_text(json.dumps({'result': 'DONE', 'dry_run': False}))
+        (self.out / 'deps-evidence-20261214T150000Z.json').write_text(json.dumps({'result': 'DONE', 'dry_run': False}))
         with self.assertRaises(rd.Refused):
             rd.reserve(str(self.out), 'r1', 2 ** 30)
         self.assertFalse((self.out / ('deps-budget-%s.json' % rd.AUTHORIZATION_ID)).exists())
 
     def test_a_marker_without_a_valid_start_refuses(self):
-        self.marker().write_text(json.dumps({'authorization': rd.AUTHORIZATION_ID, 'cap_gib': 100.0}))
+        self.marker().write_text(json.dumps({'authorization': rd.AUTHORIZATION_ID, 'cap_gib': 77.0}))
         with self.assertRaises(rd.Refused):
             rd.reserve(str(self.out), 'r1', 2 ** 30)
 
