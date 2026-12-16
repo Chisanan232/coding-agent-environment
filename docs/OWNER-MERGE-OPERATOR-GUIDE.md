@@ -147,7 +147,7 @@ is recorded with `owner-merge-gate.py host-denied` and never rerouted.
 
 ## 6. What a merge looks like end to end
 
-1. The agent opens the PR, waits for CI, runs the independent review, and posts the `OWNER-MERGE-REVIEW head=<sha> ...` record (`evidence-line`).
+1. The agent opens the PR, waits for CI, runs the independent review, and posts the `OWNER-MERGE-REVIEW head=<sha> ...` record (`evidence-line`; the reviewer is a role id, the review run goes in `--harness`/`--session`, see the workflow doc's reviewer section).
 2. `owner-merge-gate.py check ... --settings ~/.claude/settings.json` prints `decision.outcome`.
 3. ALLOW: run the printed pinned command. ASK: read `asks[].resolver`; for `host_prompt` the agent runs the pinned command and you answer the prompt;
    for `owner_github_approval` you submit a genuine GitHub review (class B/C); for anything else the named party resolves it and the agent re-runs `check`.
