@@ -7,7 +7,13 @@ The reclaim script itself refuses while a build or any consumer is open; this to
 Anything broader than that one class is report-only and needs its own explicit authorization (docs/RESOURCE-ADMISSION.md).
 
 Test hooks (CAE_LIFECYCLE_TEST_ROOT, _DF_KB, _NOW, _HEAVY_RUN) are honored only when the interpreter is NOT isolated; the launchd agent
-runs `python3 -I`, so it never honors them, whatever the environment says."""
+runs `python3 -I`, so it never honors them, whatever the environment says.
+
+Non-interference (founder directive 2026-12-14): before it records an attempt or submits anything, a tick checks that the host is not busy
+(1-minute load per core above MAX_LOAD_PER_CORE, or the kernel's memory-pressure level at warning or above). A busy host DEFERS the tick:
+no attempt is recorded, so no cooldown starts, and the next 15-minute tick re-checks, which is the automatic resume once the host is idle.
+Only near the 100 GiB heavy floor (below EMERGENCY_AT) does a busy host not defer; the reclaim script still refuses while any build holds
+its lock or any consumer has a path open, and nothing here ever kills, pauses or restarts a workload."""
 import argparse, fcntl, json, math, os, pwd, subprocess, sys, tempfile, time
 from pathlib import Path
 
@@ -28,6 +34,10 @@ HISTORY_KEEP = 10
 INTERVAL_S = 900
 LABEL = 'com.coding-agent-environment.disk-lifecycle'
 HEAVY_LABEL = 'ncc-lifecycle-incremental'
+MAX_LOAD_PER_CORE = 1.25              # 1-minute load average divided by logical cores; above it the host is busy and the tick defers
+EMERGENCY_AT = 115 * GIB              # below this a busy host no longer defers: the 100 GiB heavy floor is close
+PRESSURE_LEVEL_BUSY = 2               # kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical
+SYSCTL = '/usr/sbin/sysctl'
 DF = '/bin/df'
 VOLUME = '/System/Volumes/Data'
 
@@ -57,7 +67,7 @@ def environment(environ=None, isolated=None):
     root = environ.get('CAE_LIFECYCLE_TEST_ROOT')
     testing = bool(root) and not isolated and os.path.isabs(root)
     home = root if testing else pwd.getpwuid(os.getuid()).pw_dir
-    hooks = {k: environ.get('CAE_LIFECYCLE_TEST_' + k) for k in ('DF_KB', 'NOW', 'HEAVY_RUN')} if testing else {}
+    hooks = {k: environ.get('CAE_LIFECYCLE_TEST_' + k) for k in ('DF_KB', 'NOW', 'HEAVY_RUN', 'LOAD', 'PRESSURE')} if testing else {}
     return home, os.path.join(home, '.cache/coding-agent-environment/lifecycle'), hooks
 
 
@@ -88,6 +98,29 @@ def free_bytes(hooks):
     if code != 0:
         raise RuntimeError('df failed')
     return int(out.split('\n')[1].split()[3]) * 1024
+
+
+def host_busy(hooks):
+    """A short reason string when the host is busy with other work, else None. Read-only: one getloadavg and one sysctl, no process listing,
+    no command lines. Under test hooks the readings come from the hooks only (absent means idle), so a test never depends on the host."""
+    if 'DF_KB' in hooks:
+        load, level = hooks.get('LOAD'), hooks.get('PRESSURE')
+        cores = 1
+    else:
+        try:
+            load, cores = os.getloadavg()[0], os.cpu_count() or 1
+        except OSError:
+            load, cores = None, 1
+        code, out = _exec([SYSCTL, '-n', 'kern.memorystatus_vm_pressure_level'], 10)
+        level = out.strip() if code == 0 else None
+    try:
+        if load is not None and float(load) / cores > MAX_LOAD_PER_CORE:
+            return 'load %.2f per core above %.2f' % (float(load) / cores, MAX_LOAD_PER_CORE)
+        if level is not None and int(level) >= PRESSURE_LEVEL_BUSY:
+            return 'memory pressure level %s' % int(level)
+    except ValueError:
+        return None   # an unreadable reading is not evidence of work; the reclaim script's own guards still apply
+    return None
 
 
 def _finite(value):
@@ -262,6 +295,9 @@ def tick(dry_run=False, environ=None, isolated=None):
         allowed_at, why = next_eligible(state, tier, now, regrowing)
         if now < allowed_at:
             return 0, dict(report, action='cooldown', reason=why, next_eligible_ts=int(allowed_at))
+        busy = host_busy(hooks) if free >= EMERGENCY_AT else None
+        if busy:
+            return 0, dict(report, action='deferred-busy', reason=busy)   # no attempt recorded: the next tick re-checks and resumes by itself
         argv = action_argv(canonical, home, hooks)
         if dry_run:
             return 0, dict(report, action='would-run', command=argv)
