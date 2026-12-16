@@ -111,6 +111,15 @@ def apply_reviewer_provenance(texts, head, facts, reasons):
         facts["review_provenance"] = prov
 
 
+def runner_reviewer_reasons(home, repo, facts):
+    """allowlist_reviewer_reasons, but only where the owner-merge-runner would be the executor (installed, repo enrolled, no standing admin
+    merge): the direct `gh pr merge` path never consults the runner's reviewer list, so it must not start refusing."""
+    installed, repos = runner_available(home)
+    if facts.get("standing_admin_merge") or not installed or repo.lower() not in repos:
+        return []
+    return allowlist_reviewer_reasons(home, repo, facts)
+
+
 def allowlist_reviewer_reasons(home, repo, facts):
     """Reasons when the runner allowlist lists this repo but not the recorded reviewer id, so the failure surfaces before the runner is run."""
     reviewer = facts.get("reviewer")
@@ -2100,7 +2109,7 @@ def queue_report(run, repo, prs, owners, ci_unavailable=False, settings=None, ve
             lines.append(f"#{n} ERROR  {type(e).__name__}: {str(e)[:200]}")
             continue
         if verdict == "PASS":
-            early = allowlist_reviewer_reasons(os.path.expanduser("~"), repo, facts)
+            early = runner_reviewer_reasons(os.path.expanduser("~"), repo, facts)
             if early:
                 verdict, reasons = "REFUSE", reasons + early
         sel = select_executor(settings, facts, os.path.expanduser("~"), *runner_available(os.path.expanduser("~"))) if verdict == "PASS" else None
@@ -2237,7 +2246,7 @@ def main(argv=None, run=None):
             verdict, reasons, facts = evaluate(run, a.repo, a.pr, owners, a.ci_unavailable, version_policy=policy, ci_exception=a.ci_exception,
                                                local_first=read_local_first(a))
             if verdict == "PASS":
-                early = allowlist_reviewer_reasons(os.path.expanduser("~"), a.repo, facts)
+                early = runner_reviewer_reasons(os.path.expanduser("~"), a.repo, facts)
                 if early:
                     verdict, reasons = "REFUSE", reasons + early
             out = {"verdict": verdict, "reasons": reasons, **{k: v for k, v in facts.items() if k != "_squash"}}

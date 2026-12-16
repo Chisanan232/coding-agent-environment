@@ -2215,6 +2215,33 @@ class ReviewerRoleIdentity(unittest.TestCase):
         self.assertEqual((ev["reviewer"], ev["reviewer_harness"], ev["reviewer_session"]), (self.CODEX, "codex", "019e4a6c-run"))
         self.assertNotIn("reviewer_harness", omg.evidence_json("o/r", 7, "main", HEAD, self.CODEX))
 
+    def test_the_allowlist_precheck_applies_only_where_the_runner_is_the_executor(self):
+        import os, stat, tempfile
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(os.path.join(home, ".claude", "bin"))
+            with open(os.path.join(home, omg.ALLOWLIST_REL), "w") as fh:
+                json.dump({"repos": {"Chisanan232/r": {"required_checks": ["ci"], "reviewers": [self.CLAUDE]}}}, fh)
+            facts = {"reviewer": self.CODEX}
+            self.assertEqual(omg.runner_reviewer_reasons(home, "Chisanan232/r", facts), [])          # runner not installed: direct gh path
+            runner = os.path.join(home, omg.RUNNER_REL)
+            with open(runner, "w") as fh:
+                fh.write("#!/bin/sh\n")
+            os.chmod(runner, stat.S_IRWXU)
+            self.assertTrue(omg.runner_reviewer_reasons(home, "Chisanan232/r", facts)[0].startswith("REVIEWER_NOT_ALLOWLISTED"))
+            self.assertEqual(omg.runner_reviewer_reasons(home, "Chisanan232/r", {**facts, "standing_admin_merge": True}), [])
+            self.assertEqual(omg.runner_reviewer_reasons(home, "Other/repo", facts), [])
+            self.assertEqual(omg.runner_reviewer_reasons(home, "Chisanan232/r", {"reviewer": self.CLAUDE}), [])
+
+    def test_provenance_in_a_code_fence_or_from_another_author_is_ignored(self):
+        prov = f"OWNER-MERGE-PROVENANCE head={HEAD} reviewer={self.CLAUDE} harness=claude session=abc123"
+        fenced = self.fake_with(self.post(self.CLAUDE) + "\n```\n" + prov + "\n```")
+        self.assertNotIn("review_provenance", run(fenced)[2])
+        other = Fake(comments=[{**self.MINE, "body": self.post(self.CLAUDE)},
+                               {"author": {"login": "someone-else"}, "createdAt": "2026-11-14T01:00:00Z", "body": prov}])
+        v, _, facts = run(other)
+        self.assertEqual(v, "PASS")
+        self.assertNotIn("review_provenance", facts)
+
     def test_a_reviewer_missing_from_the_runner_allowlist_is_reported_by_the_gate_not_the_runner(self):
         import os, tempfile
         with tempfile.TemporaryDirectory() as home:
