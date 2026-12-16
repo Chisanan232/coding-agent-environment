@@ -5,7 +5,7 @@
   (check and queue also take [--version-policy FILE]: founder-approved version integration branches, see docs/OWNER-MERGE-WORKFLOW.md)
   owner-merge-gate.py verify --repo OWNER/REPO --pr N --head SHA
   owner-merge-gate.py queue  --repo OWNER/REPO --prs 5,6 --owners a,b      (print-only plan)
-  owner-merge-gate.py evidence-line --head SHA --reviewer ID               (prints the record line)
+  owner-merge-gate.py evidence-line --head SHA --reviewer ROLE-ID [--harness claude|codex|human --session RUN-ID]   (prints the record line; ROLE-ID is a stable reviewer role such as claude-independent-agent, never a run id)
   (controlled script reviews also pass --base-sha, --recipe-sha256, --scope project-scripts and --authorization standing-project-work)
   owner-merge-gate.py evidence-json --repo R --pr N --head SHA --reviewer ID [--from-review-comment]   (prints the JSON file the owner-merge-runner reads)
 
@@ -59,6 +59,80 @@ CONTROLLED_REVIEW_RE = re.compile(
     r"authorization=standing-project-work$")
 # Reviewer ids that name the author or the coordinator, never an independent reviewer (the authenticated login is added at each use).
 NOT_INDEPENDENT_IDS = ("self", "author", "coordinator")
+# `reviewer=` names a stable reviewer ROLE (the id the runner allowlist lists), never a particular run. Which subagent or session actually
+# did the review is provenance and goes on its own OWNER-MERGE-PROVENANCE line (SPE-152). The canonical role per harness:
+REVIEWER_ROLES = {"claude": "claude-independent-agent", "codex": "codex-independent"}
+PROVENANCE_HARNESSES = ("claude", "codex", "human")
+PROVENANCE_RE = re.compile(r"^OWNER-MERGE-PROVENANCE head=([0-9a-f]{40}) reviewer=(\S+) harness=(claude|codex|human) session=([A-Za-z0-9._:-]{3,64})\s*$", re.M)
+# An id that embeds a subagent word or a run/session-looking hex suffix or a UUID names one run, not a role.
+EPHEMERAL_ID_RE = re.compile(r"(?i)sub-?agent|(?:^|[-_.:])(?:agent|task|run|session|job|worker)[-_.:]?[0-9a-f]{6,}(?:$|[-_.:])|[-_.:][0-9a-f]{8,}$|[0-9a-f]{8}-[0-9a-f]{4}-")
+
+
+def reviewer_id_problem(reviewer):
+    """A reason string when `reviewer` looks like one run's identifier rather than a stable reviewer role id, else None."""
+    if EPHEMERAL_ID_RE.search(reviewer or ""):
+        return ("REVIEWER_ID_NOT_A_ROLE: reviewer id names one run or subagent; use the stable role id (%s) and record the run on an "
+                "OWNER-MERGE-PROVENANCE line (--harness/--session)" % ", ".join(REVIEWER_ROLES.values()))
+    return None
+
+
+def provenance_problem(reviewer, harness, session):
+    """A reason string when a provenance triple is malformed or contradicts the canonical role of its harness, else None."""
+    if harness not in PROVENANCE_HARNESSES or not re.fullmatch(r"[A-Za-z0-9._:-]{3,64}", session or ""):
+        return "REVIEW_PROVENANCE_MISMATCH: harness must be claude, codex or human and session a plain 3-64 character token"
+    if reviewer in REVIEWER_ROLES.values() and reviewer != REVIEWER_ROLES.get(harness):
+        return "REVIEW_PROVENANCE_MISMATCH: reviewer role %s does not match harness %s" % (reviewer, harness)
+    return None
+
+
+def review_provenance(texts, head, reviewer):
+    """(facts, reasons) from the viewer's OWNER-MERGE-PROVENANCE lines for this head. Optional: none means no provenance recorded."""
+    found = [m for t in texts for m in PROVENANCE_RE.findall(t) if m[0] == head]
+    if not found:
+        return None, []
+    _, role, harness, session = found[-1]
+    if role != reviewer:
+        return None, ["REVIEW_PROVENANCE_MISMATCH: the provenance line names a different reviewer id than the review record"]
+    problem = provenance_problem(role, harness, session)
+    return ({"harness": harness, "session": session}, []) if problem is None else (None, [problem])
+
+
+def apply_reviewer_provenance(texts, head, facts, reasons):
+    """Shared by both review branches of evaluate: the role-id and provenance checks on facts['reviewer']."""
+    reviewer = facts.get("reviewer")
+    if not reviewer:
+        return
+    problem = reviewer_id_problem(reviewer)
+    if problem:
+        reasons.append(problem)
+    prov, bad = review_provenance(texts, head, reviewer)
+    reasons.extend(bad)
+    if prov:
+        facts["review_provenance"] = prov
+
+
+def runner_reviewer_reasons(home, repo, facts):
+    """allowlist_reviewer_reasons, but only where the owner-merge-runner would be the executor (installed, repo enrolled, no standing admin
+    merge): the direct `gh pr merge` path never consults the runner's reviewer list, so it must not start refusing."""
+    installed, repos = runner_available(home)
+    if facts.get("standing_admin_merge") or not installed or repo.lower() not in repos:
+        return []
+    return allowlist_reviewer_reasons(home, repo, facts)
+
+
+def allowlist_reviewer_reasons(home, repo, facts):
+    """Reasons when the runner allowlist lists this repo but not the recorded reviewer id, so the failure surfaces before the runner is run."""
+    reviewer = facts.get("reviewer")
+    try:
+        with open(os.path.join(home, ALLOWLIST_REL)) as fh:
+            cfg = {k.lower(): v for k, v in json.load(fh)["repos"].items()}.get(repo.lower())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+    listed = cfg.get("reviewers") if isinstance(cfg, dict) else None
+    if not reviewer or not isinstance(listed, list) or reviewer in listed:
+        return []
+    return ["REVIEWER_NOT_ALLOWLISTED: reviewer id %s is not in this repository's runner allowlist (%s); record the review again with a listed role id"
+            % (reviewer, ", ".join(str(x) for x in listed))]
 REVIEW_LINE_RE = re.compile(r"^OWNER-MERGE-REVIEW\b[^\r\n]*$", re.M)
 CI_RE = re.compile(r"^OWNER-MERGE-CI-UNAVAILABLE head=([0-9a-f]{40}) cause=(billing|quota|outage) local_equivalent=(\w+)\s*$", re.M)
 NOCI_RE = re.compile(r"^OWNER-MERGE-CI-EXCEPTION head=([0-9a-f]{40}) basis=no-hosted-ci local_equivalent=(\w+)\s*$", re.M)
@@ -1323,6 +1397,7 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
             else:
                 facts["reviewer"] = match.group(4)
                 facts["review_kind"] = "controlled project-script review, self-attested by the authenticated identity (not a GitHub approval)"
+                apply_reviewer_provenance(texts, head, facts, reasons)
     else:
         found = [m for t in texts for m in REVIEW_RE.findall(t)]
         at_head = [m for m in found if m[0] == head]
@@ -1341,6 +1416,7 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
             facts["review_kind"] = "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)"
             if at_head[-1][3].lower() in (me.lower(), *NOT_INDEPENDENT_IDS):
                 reasons.append("REVIEW_NOT_INDEPENDENT: reviewer id is the author or coordinator")
+            apply_reviewer_provenance(texts, head, facts, reasons)
     checks = hosted_checks
     failed = [c.get("name") or c.get("context") for c in checks
               if (c.get("conclusion") or c.get("state") or "").upper() in FAIL]
@@ -1782,6 +1858,9 @@ REASON_TABLE = {
     "NO_REVIEW_EVIDENCE": (ASK, "agent_runs_independent_review", "ENGINEERING_GATE"),
     "REVIEW_STALE": (ASK, "agent_runs_independent_review", "ENGINEERING_GATE"),
     "REVIEW_NOT_INDEPENDENT": (ASK, "agent_runs_independent_review", "ENGINEERING_GATE"),
+    "REVIEWER_ID_NOT_A_ROLE": (ASK, "agent_reissues_review_with_role_id", "ENGINEERING_GATE"),
+    "REVIEW_PROVENANCE_MISMATCH": (ASK, "agent_reissues_review_with_role_id", "ENGINEERING_GATE"),
+    "REVIEWER_NOT_ALLOWLISTED": (ASK, "agent_reissues_review_with_role_id", "ENGINEERING_GATE"),
     "CONTROLLED_REVIEW_REQUIRED": (ASK, "agent_runs_independent_review", "ENGINEERING_GATE"),
     "CONTROLLED_REVIEW_STALE": (ASK, "agent_runs_independent_review", "ENGINEERING_GATE"),
     "CONTROLLED_REVIEW_INVALID": (ASK, "agent_runs_independent_review", "ENGINEERING_GATE"),
@@ -1896,24 +1975,34 @@ def host_denied(repo, pr, head, message, home=None):
 
 
 def evidence_line(head, reviewer, verdict="PASS", blocking=0, *, base_sha=None, recipe_sha256=None,
-                  scope=None, authorization=None):
+                  scope=None, authorization=None, harness=None, session=None):
+    """The record line (and, with harness and session, a second OWNER-MERGE-PROVENANCE line). `reviewer` is the stable role id."""
     if not re.fullmatch(r"[0-9a-f]{40}", head) or not re.fullmatch(r"[A-Za-z0-9._:-]{3,64}", reviewer):
         raise ValueError("head must be a full 40-hex sha and reviewer a plain identifier")
+    if reviewer_id_problem(reviewer):
+        raise ValueError(reviewer_id_problem(reviewer))
+    if (harness is None) != (session is None):
+        raise ValueError("--harness and --session go together")
+    provenance = ""
+    if harness is not None:
+        if provenance_problem(reviewer, harness, session):
+            raise ValueError(provenance_problem(reviewer, harness, session))
+        provenance = f"\nOWNER-MERGE-PROVENANCE head={head} reviewer={reviewer} harness={harness} session={session}"
     if verdict not in ("PASS", "FAIL") or blocking < 0:
         raise ValueError("verdict must be PASS or FAIL and blocking >= 0")
     line = f"OWNER-MERGE-REVIEW head={head} verdict={verdict} blocking={blocking} reviewer={reviewer}"
     extension = (base_sha, recipe_sha256, scope, authorization)
     if all(value is None for value in extension):
-        return line
+        return line + provenance
     if (not re.fullmatch(r"[0-9a-f]{40}", str(base_sha or ""))
             or not re.fullmatch(r"[0-9a-f]{64}", str(recipe_sha256 or ""))
             or scope != "project-scripts" or authorization != "standing-project-work"):
         raise ValueError("controlled review requires a full base sha, recipe digest, project-scripts scope and standing-project-work authorization")
     return (f"{line} base_sha={base_sha} recipe_sha256={recipe_sha256} "
-            f"scope=project-scripts authorization=standing-project-work")
+            f"scope=project-scripts authorization=standing-project-work" + provenance)
 
 
-def evidence_json(repo, pr, base, head, reviewer, kind="independent-agent", now=None, reviewed_at=None):
+def evidence_json(repo, pr, base, head, reviewer, kind="independent-agent", now=None, reviewed_at=None, harness=None, session=None):
     """The review-evidence record the validating runner reads (see owner-merge-runner.py load_evidence). Print-only; unsigned.
 
     It records that an independent review of this exact head passed. It is never a GitHub approval, and the runner (not this
@@ -1925,6 +2014,10 @@ def evidence_json(repo, pr, base, head, reviewer, kind="independent-agent", now=
             or not re.fullmatch(r"[A-Za-z0-9._/-]{1,200}", base) or not re.fullmatch(r"[A-Za-z0-9._:-]{3,64}", reviewer) \
             or kind not in ("human", "independent-agent"):
         raise ValueError("repo, pr, base, head (40-hex), reviewer and kind (human|independent-agent) must be well formed")
+    if reviewer_id_problem(reviewer):
+        raise ValueError(reviewer_id_problem(reviewer))
+    if (harness is None) != (session is None) or (harness is not None and provenance_problem(reviewer, harness, session)):
+        raise ValueError("--harness and --session go together and must match the reviewer role")
     current = time.time() if now is None else now
     if reviewed_at is not None:
         if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", str(reviewed_at)):
@@ -1932,8 +2025,11 @@ def evidence_json(repo, pr, base, head, reviewer, kind="independent-agent", now=
         import calendar
         if calendar.timegm(time.strptime(reviewed_at, "%Y-%m-%dT%H:%M:%SZ")) > current + 60:
             raise ValueError("reviewed_at is in the future")
-    return {"repo": repo, "pr": int(pr), "base": base, "head": head, "verdict": "PASS", "reviewer": reviewer, "reviewer_kind": kind,
-            "reviewed_at": reviewed_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(current))}
+    record = {"repo": repo, "pr": int(pr), "base": base, "head": head, "verdict": "PASS", "reviewer": reviewer, "reviewer_kind": kind,
+              "reviewed_at": reviewed_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(current))}
+    if harness is not None:
+        record.update(reviewer_harness=harness, reviewer_session=session)   # provenance only; the runner decides on `reviewer`
+    return record
 
 
 def review_comment(run, repo, pr, head, local_first=None):
@@ -1978,6 +2074,8 @@ def review_comment(run, repo, pr, head, local_first=None):
         at, m = applicable[0]
         if m.group(4).lower() in rejected:
             raise ValueError("REVIEW_NOT_INDEPENDENT: reviewer id is the author or coordinator")
+        if reviewer_id_problem(m.group(4)):
+            raise ValueError(reviewer_id_problem(m.group(4)))
         if not at:
             raise ValueError("the review comment has no creation time")
         return at, m.group(4)
@@ -1989,6 +2087,8 @@ def review_comment(run, repo, pr, head, local_first=None):
     at, m = found[-1]
     if m[3].lower() in rejected:
         raise ValueError("REVIEW_NOT_INDEPENDENT: reviewer id is the author or coordinator")
+    if reviewer_id_problem(m[3]):
+        raise ValueError(reviewer_id_problem(m[3]))
     if not at:
         raise ValueError("the review comment has no creation time")
     return at, m[3]
@@ -2008,6 +2108,10 @@ def queue_report(run, repo, prs, owners, ci_unavailable=False, settings=None, ve
         except Exception as e:
             lines.append(f"#{n} ERROR  {type(e).__name__}: {str(e)[:200]}")
             continue
+        if verdict == "PASS":
+            early = runner_reviewer_reasons(os.path.expanduser("~"), repo, facts)
+            if early:
+                verdict, reasons = "REFUSE", reasons + early
         sel = select_executor(settings, facts, os.path.expanduser("~"), *runner_available(os.path.expanduser("~"))) if verdict == "PASS" else None
         try:
             verdict, reasons, sel = apply_squash(run, os.path.expanduser("~"), repo, verdict, reasons, facts, sel)
@@ -2082,6 +2186,8 @@ def main(argv=None, run=None):
     e.add_argument("--recipe-sha256")
     e.add_argument("--scope", choices=("project-scripts",))
     e.add_argument("--authorization", choices=("standing-project-work",))
+    e.add_argument("--harness", choices=PROVENANCE_HARNESSES, help="which harness ran the review (writes an OWNER-MERGE-PROVENANCE line)")
+    e.add_argument("--session", help="the subagent or session id of this review run; provenance only, never put it in --reviewer")
     ce = sub.add_parser("ci-exception-line")
     ce.add_argument("--head", required=True)
     ej = sub.add_parser("evidence-json")
@@ -2091,6 +2197,8 @@ def main(argv=None, run=None):
     ej.add_argument("--head", required=True)
     ej.add_argument("--reviewer", required=True)
     ej.add_argument("--kind", default="independent-agent")
+    ej.add_argument("--harness", choices=PROVENANCE_HARNESSES)
+    ej.add_argument("--session")
     ej.add_argument("--reviewed-at", help="review completion time, UTC; default now")
     ej.add_argument("--from-review-comment", action="store_true",
                     help="take reviewed_at from the authenticated user's OWNER-MERGE-REVIEW comment for this head (refuses without one)")
@@ -2104,11 +2212,12 @@ def main(argv=None, run=None):
                 lf = read_owner_file(LOCAL_FIRST_DEFAULT, False, load_local_first, "local-first CI config",
                                      os.path.dirname(os.path.expanduser(LOCAL_FIRST_DEFAULT)))
                 at = review_completed_at(run, a.repo, a.pr, a.head, lf)
-            print(json.dumps(evidence_json(a.repo, a.pr, a.base, a.head, a.reviewer, a.kind, reviewed_at=at), indent=1))
+            print(json.dumps(evidence_json(a.repo, a.pr, a.base, a.head, a.reviewer, a.kind, reviewed_at=at, harness=a.harness, session=a.session), indent=1))
             return 0
         if a.cmd == "evidence-line":
             print(evidence_line(a.head, a.reviewer, a.verdict, a.blocking, base_sha=a.base_sha,
-                                recipe_sha256=a.recipe_sha256, scope=a.scope, authorization=a.authorization))
+                                recipe_sha256=a.recipe_sha256, scope=a.scope, authorization=a.authorization,
+                                harness=a.harness, session=a.session))
             return 0
         if a.cmd == "ci-exception-line":
             if not re.fullmatch(r"[0-9a-f]{40}", a.head):
@@ -2136,6 +2245,10 @@ def main(argv=None, run=None):
             policy = read_version_policy(a.version_policy or VERSION_POLICY_DEFAULT, bool(a.version_policy))
             verdict, reasons, facts = evaluate(run, a.repo, a.pr, owners, a.ci_unavailable, version_policy=policy, ci_exception=a.ci_exception,
                                                local_first=read_local_first(a))
+            if verdict == "PASS":
+                early = runner_reviewer_reasons(os.path.expanduser("~"), a.repo, facts)
+                if early:
+                    verdict, reasons = "REFUSE", reasons + early
             out = {"verdict": verdict, "reasons": reasons, **{k: v for k, v in facts.items() if k != "_squash"}}
             sel = None
             if verdict == "PASS":

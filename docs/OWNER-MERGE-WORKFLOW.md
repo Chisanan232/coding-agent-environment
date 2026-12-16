@@ -10,8 +10,9 @@ protection, host authorization, gate verdict).
    reviewer is a separate context, never the author or coordinator:
 
    ```bash
-   python3 scripts/owner-merge-gate.py evidence-line --head <full sha> --reviewer <reviewer-id>
-   # post the printed line as one PR comment with `gh pr comment`
+   python3 scripts/owner-merge-gate.py evidence-line --head <full sha> \
+       --reviewer claude-independent-agent --harness claude --session <review subagent or session id>
+   # post the printed lines (the record plus its provenance line) as one PR comment with `gh pr comment`
    ```
 
 2. Gate it (read-only):
@@ -351,6 +352,25 @@ the repository must already be listed there on the host that merges, and it must
 A second human reviewer is not required for the founder's owner-controlled repositories. The review before an agent-performed merge may come from another AI agent or session, as long as it is genuinely independent of the author and the coordinator.
 
 - Runner evidence uses a stable reviewer id that the repository's allowlist lists under `reviewers`: by convention `claude-independent-agent` (or `codex-independent` for a Codex session), with kind `independent-agent`. The id names a reviewer type, not a person and not a particular run.
+
+### Reviewer role id and run provenance (SPE-152)
+
+Two different facts are recorded in two different places, and neither may stand in for the other:
+
+| Fact | Where | Value |
+|---|---|---|
+| Reviewer **role** (what the runner allowlist authorizes) | `reviewer=` on the `OWNER-MERGE-REVIEW` line, `reviewer` in the evidence JSON | A stable id the repository's allowlist lists: `claude-independent-agent` for a Claude review, `codex-independent` for a Codex review, or another listed id such as `independent-review-agent` |
+| Review **run** (which subagent or session actually did it) | `OWNER-MERGE-PROVENANCE head=<sha> reviewer=<role> harness=<claude\|codex\|human> session=<opaque id>` line in the same comment; `reviewer_harness` and `reviewer_session` in the evidence JSON | The subagent id, session id or run id; free of secrets |
+
+The supported way to record a genuine independent review:
+
+1. The coordinator launches a fresh, read-only review of the exact head in a context that did not write the change (a Claude review subagent, or a Codex session through `qa-handoff.py`), and reads its PASS/FAIL result.
+2. The coordinator runs `owner-merge-gate.py evidence-line --head <full sha> --reviewer <role id> --harness <claude|codex> --session <run id>` and posts the printed lines as one PR comment. The run id belongs in `--session`, never in `--reviewer`.
+3. `check` reports the recorded role and provenance. After `check`, `evidence-json --repo <owner/repo> --pr <n> --head <full sha> --from-review-comment --reviewer <role id> --harness <h> --session <id>` writes the runner file (use the same harness and session as the comment; they are carried, never authority).
+
+Detected before the final runner call, not by it: `evidence-line`, `evidence-json` and `check` refuse a `reviewer` that looks like one run (it embeds `subagent`, a run/session/agent id, a UUID or a long hex suffix: `REVIEWER_ID_NOT_A_ROLE`); `check` refuses a provenance line that names another reviewer or a harness that contradicts the role (`REVIEW_PROVENANCE_MISMATCH`); and `check` compares the recorded role with the repository's runner-allowlist `reviewers` when the owner-merge-runner is installed and the repository is enrolled (`REVIEWER_NOT_ALLOWLISTED`; the direct `gh pr merge` and standing admin-merge paths never consult that list, so they are not affected). The fix for each is to record the review again with a listed role id; the runner still refuses an id that is not on its allowlist, whatever provenance accompanies it.
+
+Unchanged: `self`, `author`, `coordinator` and the authenticated login are never independent; the record is bound to the exact head and must be PASS with `blocking=0`; provenance is self-attested like the record itself, is never authority, and an absent provenance line does not block a merge (the role id is what the allowlist authorizes). A reviewer that is not independent of the author, or an id invented to match the allowlist without a real review, is a process violation that the gate cannot prove from GitHub; the evidence trail (role, harness, session) is what lets a later audit check it.
 - If a repository's allowlist sets `independent_github_reviewers`, the runner additionally requires a real GitHub APPROVED review at the exact head from one of those other logins; this rule does not remove that option.
 - Optional per-repository `required_local_checks` (list of unique non-empty strings): when set, the runner refuses unless the review evidence carries a `local_ci` block (`LOCAL_EQUIVALENT_PASS`, `head` equal to the expected head, fresh `run_at`) that lists every named check with `exit_code` 0. It applies whether or not `local_equivalent_ci` is on, and it only adds a requirement; it never exempts a hosted check. `required_checks` may be `[]` only when `required_local_checks` is non-empty and `require_server_side_protection` is not false (the local gate then replaces the hosted gate); both empty, or `required_checks` missing or not a list, is refused. `reviewers` stays required, server-side protection is still verified, and every hosted check present in the rollup still has to be green (a non-required SKIPPED entry is tolerated as before). Evidence for another repo, PR or head is already refused by the evidence checks.
 - Provenance stays in the review comment: the actual agent, session or run identifier, the exact reviewed SHA, the findings and the evidence. If a later commit lands after the review, say what changed and whether it was re-reviewed. Never relabel a self-review as independent and never invent an identity.

@@ -2126,5 +2126,136 @@ class TimelineCommentSource(unittest.TestCase):
                 omg.read_only(("api", "graphql", *bad))
 
 
+class ReviewerRoleIdentity(unittest.TestCase):
+    """SPE-152: `reviewer=` is a stable role id; the run that did the review is provenance on its own line."""
+
+    CLAUDE, CODEX = "claude-independent-agent", "codex-independent"
+    MINE = {"author": {"login": "chisanan232"}, "createdAt": "2026-11-14T00:00:00Z"}
+
+    def fake_with(self, *bodies):
+        fake = Fake(comments=[{**self.MINE, "body": b} for b in bodies])
+        return fake
+
+    def rc_fake(self, *bodies):
+        fake = Fake(comments=[{"author": self.MINE["author"], "body": b, "createdAt": f"2026-11-14T0{i}:00:00Z"} for i, b in enumerate(bodies)])
+        fake.pr["files"] = []
+        return fake
+
+    def post(self, reviewer, harness=None, session=None):
+        return omg.evidence_line(HEAD, reviewer, harness=harness, session=session)
+
+    def test_claude_and_codex_roles_with_provenance_pass_the_gate_and_record_the_run_separately(self):
+        for harness, role, session in (("claude", self.CLAUDE, "a0816cb3b8b0e75bc"), ("codex", self.CODEX, "019e4a6c-run")):
+            with self.subTest(harness):
+                v, reasons, facts = run(self.fake_with(self.post(role, harness, session)))
+                self.assertEqual((v, reasons), ("PASS", []))
+                self.assertEqual(facts["reviewer"], role)
+                self.assertEqual(facts["review_provenance"], {"harness": harness, "session": session})
+
+    def test_a_record_without_provenance_still_passes_for_both_roles(self):
+        for role in (self.CLAUDE, self.CODEX):
+            self.assertEqual(run(self.fake_with(self.post(role)))[0], "PASS")
+
+    def test_the_fornax_365_shape_is_refused_before_the_runner(self):
+        line = f"OWNER-MERGE-REVIEW head={HEAD} verdict=PASS blocking=0 reviewer=independent-subagent-a470e4a8"
+        v, reasons, _ = run(self.fake_with(line))
+        self.assertEqual(v, "REFUSE")
+        self.assertTrue(any(r.startswith("REVIEWER_ID_NOT_A_ROLE") for r in reasons), reasons)
+
+    def test_ephemeral_looking_ids_are_refused_everywhere_a_record_is_made_or_read(self):
+        for bad in ("independent-subagent-a470e4a8", "subagent-1", "agent-a0816cb3b8b0e75bc", "reviewer-deadbeef12",
+                    "claude-7f3a9c2e-1b4d-4e5f", "run-0123456789ab"):
+            with self.subTest(bad):
+                with self.assertRaisesRegex(ValueError, "REVIEWER_ID_NOT_A_ROLE"):
+                    omg.evidence_line(HEAD, bad)
+                with self.assertRaisesRegex(ValueError, "REVIEWER_ID_NOT_A_ROLE"):
+                    omg.evidence_json("o/r", 7, "main", HEAD, bad)
+                line = f"OWNER-MERGE-REVIEW head={HEAD} verdict=PASS blocking=0 reviewer={bad}"
+                with self.assertRaisesRegex(ValueError, "REVIEWER_ID_NOT_A_ROLE"):
+                    omg.review_comment(self.rc_fake(line), "Chisanan232/r", 7, HEAD)
+
+    def test_stable_role_ids_are_never_mistaken_for_ephemeral(self):
+        for ok in (self.CLAUDE, self.CODEX, "independent-agent-1", "independent-review-agent", "runner-recorded-review", "independent-1"):
+            self.assertIsNone(omg.reviewer_id_problem(ok), ok)
+
+    def test_provenance_that_contradicts_the_role_or_the_record_is_refused(self):
+        for label, role, harness in (("codex role on a claude harness", self.CODEX, "claude"),
+                                     ("claude role on a codex harness", self.CLAUDE, "codex"),
+                                     ("claude role claimed by a human", self.CLAUDE, "human")):
+            with self.subTest(label), self.assertRaisesRegex(ValueError, "REVIEW_PROVENANCE_MISMATCH"):
+                omg.evidence_line(HEAD, role, harness=harness, session="abc123")
+        forged = f"{self.post(self.CLAUDE)}\nOWNER-MERGE-PROVENANCE head={HEAD} reviewer={self.CODEX} harness=codex session=abc123"
+        v, reasons, _ = run(self.fake_with(forged))
+        self.assertEqual(v, "REFUSE")
+        self.assertTrue(any(r.startswith("REVIEW_PROVENANCE_MISMATCH") for r in reasons), reasons)
+        swapped = f"{self.post(self.CLAUDE)}\nOWNER-MERGE-PROVENANCE head={HEAD} reviewer={self.CLAUDE} harness=codex session=abc123"
+        self.assertEqual(run(self.fake_with(swapped))[0], "REFUSE")
+
+    def test_harness_and_session_must_come_together(self):
+        for kw in ({"harness": "claude"}, {"session": "abc123"}):
+            with self.assertRaisesRegex(ValueError, "go together"):
+                omg.evidence_line(HEAD, self.CLAUDE, **kw)
+
+    def test_self_author_coordinator_and_login_stay_refused_with_provenance(self):
+        for who in ("self", "author", "coordinator", "chisanan232"):
+            v, reasons, _ = run(self.fake_with(self.post(who, "claude", "abc123")))
+            self.assertEqual(v, "REFUSE", who)
+            self.assertTrue(any(r.startswith("REVIEW_NOT_INDEPENDENT") for r in reasons), (who, reasons))
+
+    def test_provenance_for_another_head_or_malformed_is_not_used(self):
+        other = f"OWNER-MERGE-PROVENANCE head={'c' * 40} reviewer={self.CLAUDE} harness=claude session=abc123"
+        v, _, facts = run(self.fake_with(f"{self.post(self.CLAUDE)}\n{other}"))
+        self.assertEqual(v, "PASS")
+        self.assertNotIn("review_provenance", facts)
+        bad = f"{self.post(self.CLAUDE)}\nOWNER-MERGE-PROVENANCE head={HEAD} reviewer={self.CLAUDE} harness=gemini session=abc123"
+        self.assertNotIn("review_provenance", run(self.fake_with(bad))[2])
+
+    def test_evidence_json_stores_role_and_provenance_in_separate_fields(self):
+        ev = omg.evidence_json("o/r", 7, "main", HEAD, self.CODEX, harness="codex", session="019e4a6c-run", reviewed_at="2026-11-14T02:47:00Z", now=1794624480)
+        self.assertEqual((ev["reviewer"], ev["reviewer_harness"], ev["reviewer_session"]), (self.CODEX, "codex", "019e4a6c-run"))
+        self.assertNotIn("reviewer_harness", omg.evidence_json("o/r", 7, "main", HEAD, self.CODEX))
+
+    def test_the_allowlist_precheck_applies_only_where_the_runner_is_the_executor(self):
+        import os, stat, tempfile
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(os.path.join(home, ".claude", "bin"))
+            with open(os.path.join(home, omg.ALLOWLIST_REL), "w") as fh:
+                json.dump({"repos": {"Chisanan232/r": {"required_checks": ["ci"], "reviewers": [self.CLAUDE]}}}, fh)
+            facts = {"reviewer": self.CODEX}
+            self.assertEqual(omg.runner_reviewer_reasons(home, "Chisanan232/r", facts), [])          # runner not installed: direct gh path
+            runner = os.path.join(home, omg.RUNNER_REL)
+            with open(runner, "w") as fh:
+                fh.write("#!/bin/sh\n")
+            os.chmod(runner, stat.S_IRWXU)
+            self.assertTrue(omg.runner_reviewer_reasons(home, "Chisanan232/r", facts)[0].startswith("REVIEWER_NOT_ALLOWLISTED"))
+            self.assertEqual(omg.runner_reviewer_reasons(home, "Chisanan232/r", {**facts, "standing_admin_merge": True}), [])
+            self.assertEqual(omg.runner_reviewer_reasons(home, "Other/repo", facts), [])
+            self.assertEqual(omg.runner_reviewer_reasons(home, "Chisanan232/r", {"reviewer": self.CLAUDE}), [])
+
+    def test_provenance_in_a_code_fence_or_from_another_author_is_ignored(self):
+        prov = f"OWNER-MERGE-PROVENANCE head={HEAD} reviewer={self.CLAUDE} harness=claude session=abc123"
+        fenced = self.fake_with(self.post(self.CLAUDE) + "\n```\n" + prov + "\n```")
+        self.assertNotIn("review_provenance", run(fenced)[2])
+        other = Fake(comments=[{**self.MINE, "body": self.post(self.CLAUDE)},
+                               {"author": {"login": "someone-else"}, "createdAt": "2026-11-14T01:00:00Z", "body": prov}])
+        v, _, facts = run(other)
+        self.assertEqual(v, "PASS")
+        self.assertNotIn("review_provenance", facts)
+
+    def test_a_reviewer_missing_from_the_runner_allowlist_is_reported_by_the_gate_not_the_runner(self):
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(os.path.join(home, ".claude"))
+            doc = {"repos": {"Chisanan232/r": {"required_checks": ["ci"], "reviewers": [self.CLAUDE]}}}
+            with open(os.path.join(home, omg.ALLOWLIST_REL), "w") as fh:
+                json.dump(doc, fh)
+            self.assertEqual(omg.allowlist_reviewer_reasons(home, "Chisanan232/r", {"reviewer": self.CLAUDE}), [])
+            for reviewer in (self.CODEX, "independent-agent-1"):
+                reasons = omg.allowlist_reviewer_reasons(home, "Chisanan232/r", {"reviewer": reviewer})
+                self.assertTrue(reasons and reasons[0].startswith("REVIEWER_NOT_ALLOWLISTED"), reasons)
+            self.assertEqual(omg.allowlist_reviewer_reasons(home, "Other/repo", {"reviewer": self.CODEX}), [])   # not enrolled: nothing to compare
+        self.assertEqual(omg.allowlist_reviewer_reasons("/nonexistent-home", "Chisanan232/r", {"reviewer": self.CODEX}), [])
+
+
 if __name__ == "__main__":
     unittest.main()

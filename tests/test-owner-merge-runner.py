@@ -481,6 +481,20 @@ class Refusals(Base):
         self.write_evidence(reviewer="Independent-1")  # exact match only
         self.assertRefused(FakeGh(), "not in the allowlisted reviewers")
 
+    def test_claude_and_codex_role_ids_with_separate_provenance_pass_and_the_run_id_never_decides(self):
+        """SPE-152: the runner decides on the allowlisted role id only; provenance fields are carried but never authority."""
+        self.allow.write_text(json.dumps(allow_doc(reviewers=["claude-independent-agent", "codex-independent"])))
+        for role, harness, session in (("claude-independent-agent", "claude", "a0816cb3b8b0e75bc"), ("codex-independent", "codex", "019e4a6c-run")):
+            self.write_evidence(reviewer=role, reviewer_harness=harness, reviewer_session=session)
+            self.assertEqual(self.go(FakeGh(), dry=True)[0], omr.EXIT_OK, role)
+        # the Fornax #365 shape: a per-run id in the role field is refused by the allowlist, whatever provenance accompanies it
+        self.write_evidence(reviewer="independent-subagent-a470e4a8", reviewer_harness="claude", reviewer_session="a470e4a8")
+        self.assertRefused(FakeGh(), "not in the allowlisted reviewers")
+        # a role that is not enrolled for this repository is refused even though it is a well-formed role id
+        self.allow.write_text(json.dumps(allow_doc(reviewers=["claude-independent-agent"])))
+        self.write_evidence(reviewer="codex-independent", reviewer_harness="codex", reviewer_session="abc123")
+        self.assertRefused(FakeGh(), "not in the allowlisted reviewers")
+
     def test_evidence_kind_and_timestamp_validated(self):
         self.write_evidence(reviewer_kind="self")
         self.assertRefused(FakeGh(), "reviewer_kind")
