@@ -170,6 +170,29 @@ class Observe(unittest.TestCase):
         self.assertEqual(self.run_once(), "CHANGE: queue stalled on disk-floor")
         self.assertEqual(self.run_once(), "NO_CHANGE")
 
+    def test_a_cause_change_and_a_step_in_the_same_run_are_both_reported(self):
+        self.run_once()
+        self.stall(60)
+        self.run_once()
+        self.stall(4361, cause="memory")
+        self.assertEqual(self.run_once(), "CHANGE: queue stall cause disk-floor->memory; queue stall continues over 1h")
+
+    def test_a_hostile_cause_is_sanitised_and_an_empty_one_is_unknown(self):
+        self.run_once()
+        self.stall(10, cause="../x;$(id) " + "a" * 80)
+        line = self.run_once()
+        self.assertNotRegex(line, r"[/$`\\\\|&<>]")
+        self.assertLess(len(line), 120)
+        self.stall(10, cause="")
+        self.assertTrue(self.run_once().endswith("->unknown"))
+
+    def test_a_float_duration_still_reaches_the_steps(self):
+        self.run_once()
+        self.stall(60.5)
+        self.run_once()
+        self.stall(4361.0)
+        self.assertEqual(self.run_once(), "CHANGE: queue stall continues over 1h")
+
     def test_a_state_file_written_before_stall_fields_existed_is_still_accepted(self):
         self.run_once()
         state = json.loads(Path(self.state_arg).read_text())
