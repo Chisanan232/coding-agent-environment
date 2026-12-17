@@ -27,7 +27,7 @@ Five dimensions are judged separately. A PASS in one is never a PASS in all.
 
 `ASK` names who resolves it (`resolver`): `host_prompt`, `owner_github_approval`, `agent_runs_independent_review`, `agent_reissues_review_with_role_id`, `agent_revalidates`,
 `author_fixes_findings`, `author_addresses_review`, `author_fixes_ci`, `author_resolves_threads`, `author_resolves_conflicts`, `author_marks_ready`, `founder_risk_decision`,
-`founder_authorizes_target`, `owner_review`. An ASK never simulates the answer: the agent does not submit a GitHub approval or a prompt
+`founder_authorizes_target`, `owner_review`, `owner_enrolls_local_equivalent_ci`. An ASK never simulates the answer: the agent does not submit a GitHub approval or a prompt
 approval, and an approved prompt covers exactly the one printed command at its pinned head. GitHub's rejection stays binding.
 
 `CI_FAILED` is DENY because a genuinely failed check is not waivable; remediate it. `NO_CI_EVIDENCE` (no completed checks and no qualified
