@@ -64,6 +64,12 @@ TRUSTED_RUN_EVENTS = {"pull_request", "workflow_dispatch", "push"}
 # A required check may be exempted only if it never executed (see unavailable_checks); these are the verdicts a
 # never-started hosted job shows. SKIPPED, TIMED_OUT, NEUTRAL, ACTION_REQUIRED and every other verdict stay blockers.
 NOT_EXECUTED_VERDICTS = {"FAILURE", "STARTUP_FAILURE", "CANCELLED"}
+# SPE-259: the never-started proof also needs GitHub's own billing annotation (same text as owner-merge-gate.py BILLING_TEXT).
+ANNOTATIONS_RE = re.compile(r"repos/([A-Za-z0-9-]+/[A-Za-z0-9._-]+)/check-runs/([0-9]{1,15})/annotations\?per_page=100")
+BILLING_TEXT = "recent account payments have failed or your spending limit needs to be increased"
+SIBLING_CANCEL_RE = re.compile(r'The strategy configuration was canceled because "([^"]+)" failed')
+# A hosted job name that carries an OS label is covered by a local run only on that platform (sys.platform prefix).
+HOSTED_PLATFORMS = (("macos", "darwin"), ("ubuntu", "linux"), ("linux", "linux"), ("windows", "win32"))
 LOCAL_CI_KEYS = {"classification", "head", "run_at", "checks"}
 LOCAL_CI_CHECK_KEYS = {"name", "exit_code", "tests"}
 PLAN_LIMIT_RE = re.compile(r"Upgrade to GitHub Pro or make this repository public")
@@ -255,6 +261,10 @@ def check_argv(argv):
         m = JOB_PATH_RE.fullmatch(a[1])
         if m and REPO_RE.fullmatch(m.group(1)):
             return "job"
+    if len(a) == 2 and a[0] == "api":
+        m = ANNOTATIONS_RE.fullmatch(a[1])
+        if m and REPO_RE.fullmatch(m.group(1)):
+            return "annotations"
     if len(a) == 2 and a[0] == "api":
         m = CHECK_RUNS_RE.fullmatch(a[1])
         if m and REPO_RE.fullmatch(m.group(1)):
@@ -869,8 +879,9 @@ def check_server_protection(runner, repo, base, cfg):
             "bypass": bypass, "waivers": waivers}
 
 
-def job_never_ran(runner, repo, job_id, name, head):
-    """True only when GitHub reports a completed job for this exact head and name with no steps and no runner."""
+def job_never_ran(runner, repo, job_id, name, head, run_id=None):
+    """True only when GitHub reports a completed job for this exact head and name with no steps and no runner, and (when
+    given) belonging to the workflow run its details URL names."""
     rc, out, err = runner.call(["api", f"repos/{repo}/actions/jobs/{job_id}"])
     if rc != 0:
         raise RuntimeError(gh_error(err, "job-read"))
@@ -881,7 +892,8 @@ def job_never_ran(runner, repo, job_id, name, head):
     if not isinstance(job, dict):
         raise RuntimeError("gh returned unexpected JSON shape")
     return (job.get("name") == name and job.get("head_sha") == head and job.get("status") == "completed"
-            and job.get("steps") == [] and job.get("runner_id") in (None, 0) and not job.get("runner_name"))
+            and job.get("steps") == [] and job.get("runner_id") in (None, 0) and not job.get("runner_name")
+            and (run_id is None or job.get("run_id") == int(run_id)))
 
 
 def actions_runs_of(runner, repo, head, name):
@@ -1036,35 +1048,78 @@ def path_filtered_skips(runner, repo, facts, head, cfg):
     return frozenset(ok)
 
 
+HOST_PLATFORM = sys.platform
+
+
+def hosted_platform_problem(name):
+    """A reason when the hosted job name carries an OS label this host cannot cover, else None. The local evidence is
+    recorded on this machine, so it stands in for a hosted job only on the same platform."""
+    low = name.lower()
+    for label, plat in HOSTED_PLATFORMS:
+        if label in low:
+            return None if HOST_PLATFORM.startswith(plat) else f"hosted job {name} targets {label}, local evidence is from {HOST_PLATFORM}"
+    return None
+
+
+def billing_cause(runner, repo, job_id):
+    """(billing_annotated, canceled_because_of) from the job's check-run annotations. Missing, malformed or possibly
+    truncated annotations prove nothing and count as no billing annotation."""
+    rc, out, err = runner.call(["api", f"repos/{repo}/check-runs/{job_id}/annotations?per_page=100"])
+    if rc != 0:
+        raise RuntimeError(gh_error(err, "annotations-read"))
+    try:
+        notes = json.loads(out)
+    except ValueError:
+        raise RuntimeError("gh returned unparseable JSON")
+    if not isinstance(notes, list) or not notes or len(notes) >= 100 or not all(isinstance(n, dict) for n in notes):
+        return False, None
+    messages = [str(n.get("message") or "") for n in notes]
+    if any(BILLING_TEXT in m.lower() for m in messages):
+        return True, None
+    found = {m.group(1) for t in messages for m in [SIBLING_CANCEL_RE.search(t)] if m}
+    return False, (found.pop() if len(found) == 1 else None)
+
+
 def unavailable_checks(runner, repo, facts, head, cfg, local):
-    """Checks the LOCAL_EQUIVALENT_CI exception may stand in for: every non-SUCCESS entry of the check is a hosted
-    CheckRun that GitHub itself reports as never started (CI_UNAVAILABLE_EXTERNAL), and the local evidence lists
-    the check as passed at this head. Required checks and, equally, non-required checks named in the local
-    evidence qualify (private repos without branch protection cannot allowlist path-filtered workflows). A check
-    that executed and failed is CI_FAILED and is never exempted; a required check missing from the rollup is
-    never exempted."""
+    """Checks the LOCAL_EQUIVALENT_CI exception may stand in for (SPE-259, one policy shared with owner-merge-gate.py).
+    Hosted side: every non-SUCCESS entry of the check is a GitHub Actions CheckRun of this exact head that GitHub reports
+    as never started (completed, zero steps, no runner) AND carries GitHub's billing annotation, or is a matrix job
+    cancelled because exactly one billing-blocked job of the same run failed. Local side: the evidence is fresh and
+    head-pinned (load_evidence) and either lists the hosted check by name (the owner mapped it explicitly) or the
+    repository enrolled required_local_checks, which load_evidence already proved present and passing. A job whose OS
+    label this host cannot cover is not exempted by that second route. An executed failure is CI_FAILED and never
+    exempted; a required check missing from the rollup is never exempted."""
     if local is None or not cfg["local_equivalent_ci"]:
         return frozenset()
     rollup = facts.get("statusCheckRollup")
     if not isinstance(rollup, list):
         return frozenset()
-    exempt = set()
+    by_set = bool(cfg.get("required_local_checks"))
     optional = {check_entry(c)[0] for c in rollup} - set(cfg["required_checks"])
+    cause, names = {}, {}
     for name in list(cfg["required_checks"]) + sorted(optional):
-        if name not in local:
+        if name not in local and not (by_set and not hosted_platform_problem(name)):
             continue
-        bad = []
-        for c in rollup:
-            n, verdict = check_entry(c)
-            if n == name and verdict != "SUCCESS":
-                bad.append((c, verdict))
-        if not bad:
+        bad = [(c, verdict) for c in rollup for n, verdict in [check_entry(c)] if n == name and verdict != "SUCCESS"]
+        if not bad or not only_actions_runs(runner, repo, head, name):
             continue
-        ok = only_actions_runs(runner, repo, head, name)
+        ok = True
         for c, verdict in bad:
-            m = JOB_URL_RE.fullmatch(c.get("detailsUrl") or "") if c.get("__typename") == "CheckRun" else None
-            ok = ok and verdict in NOT_EXECUTED_VERDICTS and m is not None and m.group(1).lower() == repo.lower() \
-                and job_never_ran(runner, repo, m.group(2), name, head)
+            m = JOB_RUN_URL_RE.fullmatch(c.get("detailsUrl") or "") if c.get("__typename") == "CheckRun" else None
+            if not (verdict in NOT_EXECUTED_VERDICTS and m is not None and m.group(1).lower() == repo.lower()
+                    and job_never_ran(runner, repo, m.group(3), name, head, m.group(2))):
+                ok = False
+                break
+            cause[m.group(3)] = (m.group(2), name, verdict) + billing_cause(runner, repo, m.group(3))
+        names[name] = ok
+    exempt = set()
+    for name, ok in names.items():
+        for job_id, (run_id, n, verdict, billing, sibling) in cause.items():
+            if n != name or billing:
+                continue
+            direct = [d for j, d in cause.items() if d[0] == run_id and d[3] and j != job_id
+                      and re.sub(r"[^a-z0-9]", "", d[1].lower()) == re.sub(r"[^a-z0-9]", "", str(sibling).lower())]
+            ok = ok and verdict == "CANCELLED" and sibling is not None and len(direct) == 1
         if ok:
             exempt.add(name)
     return frozenset(exempt)

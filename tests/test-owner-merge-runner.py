@@ -8,6 +8,7 @@ import contextlib
 import inspect
 import re
 import signal
+from unittest import mock
 import importlib.util
 import io
 import json
@@ -75,6 +76,7 @@ class FakeGh:
         self.protection = protection  # (rc, stdout-or-stderr) for the branch-protection read
         self.plan_limited = plan_limited
         self.runs = None  # optional callable(name) -> check-runs body
+        self.annotations = {}  # job id -> annotation messages; the default is GitHub's billing text (SPE-259)
         self.actions = {}  # "<run id>" or "<run id>/jobs?per_page=100" -> (rc, body); SPE-159 path-filter proof
         self.jobs = jobs if jobs is not None else {}  # job id -> (rc, job dict); a callable is invoked per read
         self.fetches = 0
@@ -109,6 +111,9 @@ class FakeGh:
             body = self.runs(name) if self.runs else {"total_count": 1, "check_runs": [
                 {"name": name, "head_sha": HEAD, "app": {"slug": "github-actions"}}]}
             return 0, json.dumps(body), ""
+        if argv[0] == "api" and "/annotations?" in argv[1]:
+            msgs = self.annotations.get(argv[1].split("/check-runs/")[1].split("/")[0], [omr.BILLING_TEXT.capitalize()])
+            return 0, json.dumps([{"message": m} for m in msgs]), ""
         if argv[0] == "api" and "/actions/runs/" in argv[1]:
             rc, body = self.actions.get(argv[1].split("/actions/runs/")[1], (1, None))
             return (0, json.dumps(body), "") if rc == 0 else (1, "", "HTTP 500")
@@ -1488,7 +1493,7 @@ JOB_ID = "99"
 
 def never_ran(**over):
     job = {"name": "ci", "head_sha": HEAD, "status": "completed", "conclusion": "failure", "steps": [],
-           "runner_id": 0, "runner_name": ""}
+           "runner_id": 0, "runner_name": "", "run_id": 5}
     job.update(over)
     return (0, job)
 
@@ -2210,6 +2215,166 @@ class NonRequiredNeverStarted(Base):
         code, rec = self.go(gh)
         self.assertEqual(code, omr.EXIT_REFUSED, rec)
         self.assertEqual(gh.merges(), [])
+
+
+GATE_NAMES = ["ruff", "mypy", "pytest", "web-build"]
+
+
+class NeverStartedByRequiredLocalChecks(Base):
+    """SPE-259 (Circinus PR #608 shape): the repository enrolled required_local_checks named by its own gates, so the
+    hosted job names (`test (macos-latest)`) never appear in the local evidence. The never-started billing-blocked
+    hosted job is covered by the complete local record, with the same hosted-side proof as the exact-name route."""
+
+    LOCAL = {"classification": "LOCAL_EQUIVALENT_PASS", "head": HEAD, "run_at": "2026-10-20T11:00:00Z",
+             "checks": [{"name": n, "exit_code": 0, "tests": 3} for n in GATE_NAMES]}
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(omr, "HOST_PLATFORM", "darwin")  # the local evidence is recorded on a macOS host
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.set_policy()
+        self.write_evidence(local_ci=dict(self.LOCAL))
+
+    def set_policy(self, **over):
+        cfg = dict(local_equivalent_ci=True, required_checks=[], required_local_checks=list(GATE_NAMES))
+        cfg.update(over)
+        self.allow.write_text(json.dumps(allow_doc(**cfg)))
+
+    def rollup(self, macos="FAILURE", name=CIRC_MAC):
+        def run(n, verdict, job):
+            return {"__typename": "CheckRun", "name": n, "status": "COMPLETED", "conclusion": verdict,
+                    "detailsUrl": f"https://github.com/{REPO}/actions/runs/5/job/{job}"}
+        return [run(CIRC_UBU, "SUCCESS", "91"), run(name, macos, "92")]
+
+    def gh(self, rollup=None, jobs=None, mss="UNSTABLE", **kw):
+        return FakeGh(base_pr(statusCheckRollup=rollup or self.rollup(), mergeStateStatus=mss),
+                      jobs=jobs or {"91": never_ran(name=CIRC_UBU, conclusion="success"), "92": never_ran(name=CIRC_MAC)}, **kw)
+
+    def test_hosted_names_absent_from_local_evidence_are_covered_by_the_complete_local_record(self):
+        code, rec = self.go(self.gh())
+        self.assertEqual((code, rec["outcome"]), (omr.EXIT_OK, "MERGED"), rec)
+        self.assertEqual(rec["checks"]["ci_class"], "CI_UNAVAILABLE_EXTERNAL")
+        self.assertEqual(rec["checks"]["local_equivalent"], [CIRC_MAC])
+        self.assertEqual(rec["checks"]["exempted_entries"], 1)
+
+    def test_the_unexecuted_job_is_never_reported_as_passed(self):
+        code, rec = self.go(self.gh(), dry=True)
+        self.assertEqual(code, omr.EXIT_OK, rec)
+        self.assertEqual(rec["checks"]["ci_class"], "CI_UNAVAILABLE_EXTERNAL")
+        self.assertEqual(rec["checks"]["success"], 1)
+
+    def test_without_required_local_checks_the_old_exact_name_rule_still_applies(self):
+        self.set_policy(required_local_checks=[], required_checks=[CIRC_SONAR])
+        sonar = [{"__typename": "StatusContext", "context": CIRC_SONAR, "state": "SUCCESS"}]
+        self.write_evidence(local_ci=dict(self.LOCAL))
+        self.assertRefused(self.gh(rollup=self.rollup() + sonar), f"check {CIRC_MAC} is FAILURE")
+        self.write_evidence(local_ci=dict(self.LOCAL, checks=self.LOCAL["checks"] + [{"name": CIRC_MAC, "exit_code": 0, "tests": 1}]))
+        code, rec = self.go(self.gh(rollup=self.rollup() + sonar))
+        self.assertEqual(code, omr.EXIT_OK, rec)
+
+    def test_a_missing_failed_stale_or_wrong_head_local_record_refuses(self):
+        cases = {"missing required": dict(self.LOCAL, checks=self.LOCAL["checks"][:-1]),
+                 "failed check": dict(self.LOCAL, checks=[dict(c, exit_code=1) if c["name"] == "pytest" else c for c in self.LOCAL["checks"]]),
+                 "stale": dict(self.LOCAL, run_at="2026-10-18T11:00:00Z"),
+                 "wrong head": dict(self.LOCAL, head=OTHER),
+                 "not equivalent pass": dict(self.LOCAL, classification="CI_PASS")}
+        for label, lc in cases.items():
+            with self.subTest(label):
+                self.write_evidence(local_ci=lc)
+                code, rec = self.go(self.gh())
+                self.assertEqual(code, omr.EXIT_REFUSED, rec)
+                self.assertEqual(rec["checks"], None)
+
+    def test_no_local_record_at_all_refuses(self):
+        self.write_evidence()
+        self.assertRefused(self.gh(), "required_local_checks is set but the evidence has no local_ci block")
+
+    def test_billing_annotation_is_required(self):
+        for label, notes in {"other message": ["The job was not started for some other reason"],
+                             "empty": [], "truncated": ["x"] * 100}.items():
+            with self.subTest(label):
+                gh = self.gh()
+                gh.annotations["92"] = notes
+                self.assertRefused(gh, f"check {CIRC_MAC} is FAILURE")
+
+    def test_annotation_read_failure_and_job_of_another_run_refuse(self):
+        gh = self.gh()
+        real = gh.__class__.__call__
+        gh.__class__.__call__ = lambda self, argv: (1, "", "HTTP 500") if "/annotations?" in argv[1] else real(self, argv)
+        try:
+            code, rec = self.go(gh)
+        finally:
+            gh.__class__.__call__ = real
+        self.assertNotEqual(code, omr.EXIT_OK, rec)
+        self.assertEqual(gh.merges(), [])
+        self.assertRefused(self.gh(jobs={"91": never_ran(name=CIRC_UBU, conclusion="success"), "92": never_ran(name=CIRC_MAC, run_id=6)}),
+                           f"check {CIRC_MAC} is FAILURE")
+
+    def test_executed_runner_assigned_or_forged_job_still_refuses(self):
+        for label, job in {"steps": never_ran(name=CIRC_MAC, steps=[{"name": "pytest"}]),
+                           "runner": never_ran(name=CIRC_MAC, runner_id=4),
+                           "other head": never_ran(name=CIRC_MAC, head_sha=OTHER),
+                           "in progress": never_ran(name=CIRC_MAC, status="in_progress"),
+                           "name swap": never_ran(name=CIRC_UBU)}.items():
+            with self.subTest(label):
+                self.assertRefused(self.gh(jobs={"91": never_ran(name=CIRC_UBU, conclusion="success"), "92": job}),
+                                   f"check {CIRC_MAC} is FAILURE")
+
+    def test_a_genuinely_executed_failure_is_never_waived(self):
+        for verdict in ("TIMED_OUT", "NEUTRAL", "ACTION_REQUIRED", "IN_PROGRESS"):
+            with self.subTest(verdict):
+                self.assertRefused(self.gh(rollup=self.rollup(macos=verdict)), f"check {CIRC_MAC} is {verdict}")
+
+    def test_non_actions_checks_app_cannot_borrow_the_waiver(self):
+        gh = self.gh()
+        gh.runs = lambda name: {"total_count": 2, "check_runs": [
+            {"name": name, "head_sha": HEAD, "app": {"slug": "github-actions"}},
+            {"name": name, "head_sha": HEAD, "app": {"slug": "evil-checks-app"}}]}
+        self.assertRefused(gh, "is FAILURE")
+
+    def test_platform_the_local_host_cannot_cover_is_not_exempted(self):
+        other = "test (windows-latest)"
+        gh = FakeGh(base_pr(statusCheckRollup=self.rollup(name=other), mergeStateStatus="UNSTABLE"),
+                    jobs={"91": never_ran(name=CIRC_UBU, conclusion="success"), "92": never_ran(name=other)})
+        self.assertRefused(gh, f"check {other} is FAILURE")
+
+    def test_cancelled_matrix_sibling_needs_exactly_one_billing_blocked_job_of_the_same_run(self):
+        roll = [{"__typename": "CheckRun", "name": n, "status": "COMPLETED", "conclusion": v,
+                 "detailsUrl": f"https://github.com/{REPO}/actions/runs/5/job/{j}"}
+                for n, v, j in ((CIRC_UBU, "SUCCESS", "91"), (CIRC_MAC, "FAILURE", "92"), ("test (macos-14)", "CANCELLED", "93"))]
+        jobs = {"91": never_ran(name=CIRC_UBU, conclusion="success"), "92": never_ran(name=CIRC_MAC),
+                "93": never_ran(name="test (macos-14)", conclusion="cancelled")}
+        gh = FakeGh(base_pr(statusCheckRollup=roll, mergeStateStatus="UNSTABLE"), jobs=jobs)
+        gh.annotations["93"] = ['The strategy configuration was canceled because "test (macos-latest)" failed']
+        code, rec = self.go(gh)
+        self.assertEqual(code, omr.EXIT_OK, rec)
+        self.assertEqual(rec["checks"]["local_equivalent"], ["test (macos-14)", CIRC_MAC])
+        gh = FakeGh(base_pr(statusCheckRollup=roll, mergeStateStatus="UNSTABLE"), jobs=jobs)
+        gh.annotations["93"] = ['The strategy configuration was canceled because "some other job" failed']
+        self.assertRefused(gh, "check test (macos-14) is CANCELLED")
+
+    def test_pending_or_failing_sibling_checks_still_block(self):
+        extra = {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE",
+                 "detailsUrl": f"https://github.com/{REPO}/actions/runs/5/job/93"}
+        jobs = {"91": never_ran(name=CIRC_UBU, conclusion="success"), "92": never_ran(name=CIRC_MAC),
+                "93": never_ran(name="lint", steps=[{"name": "ruff"}])}
+        self.assertRefused(self.gh(rollup=self.rollup() + [extra], jobs=jobs), "check lint is FAILURE")
+
+    def test_unstable_is_not_accepted_without_the_exemption(self):
+        self.set_policy(local_equivalent_ci=False)
+        self.assertRefused(self.gh(), "mergeStateStatus is UNSTABLE")
+
+
+class AnnotationReadShape(unittest.TestCase):
+    def test_only_the_fixed_annotation_read_reaches_gh(self):
+        self.assertEqual(omr.check_argv(["api", f"repos/{REPO}/check-runs/92/annotations?per_page=100"]), "annotations")
+        for bad in (f"repos/{REPO}/check-runs/9x/annotations?per_page=100", f"repos/{REPO}/check-runs/92/annotations",
+                    f"repos/{REPO}/check-runs/92/annotations?per_page=100&x=1", "repos/../x/check-runs/92/annotations?per_page=100"):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                omr.check_argv(["api", bad])
+        with self.assertRaises(RuntimeError):
+            omr.check_argv(["api", f"repos/{REPO}/check-runs/92/annotations?per_page=100", "-X", "POST"])
 
 
 def approval(login, oid=HEAD, state="APPROVED", assoc="COLLABORATOR"):

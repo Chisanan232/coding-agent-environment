@@ -117,7 +117,27 @@ def runner_reviewer_reasons(home, repo, facts):
     installed, repos = runner_available(home)
     if facts.get("standing_admin_merge") or not installed or repo.lower() not in repos:
         return []
-    return allowlist_reviewer_reasons(home, repo, facts)
+    return allowlist_reviewer_reasons(home, repo, facts) + allowlist_ci_reasons(home, repo, facts)
+
+
+def allowlist_ci_reasons(home, repo, facts):
+    """SPE-259: reasons when the gate waived billing-blocked hosted jobs but the runner for this repo would refuse them, so the
+    incompatibility surfaces before a merge command is printed. The runner exempts a hosted job only when the repository enrolled
+    local_equivalent_ci; with required_local_checks it also needs no hosted check name in the local evidence (same hosted-side proof as
+    the gate: exact head, zero steps, no runner, GitHub's billing annotation)."""
+    waived = facts.get("ci_unavailable_checks")
+    if not waived:
+        return []
+    try:
+        with open(os.path.join(home, ALLOWLIST_REL)) as fh:
+            cfg = {k.lower(): v for k, v in json.load(fh)["repos"].items()}.get(repo.lower())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+    if not isinstance(cfg, dict) or cfg.get("local_equivalent_ci"):
+        return []
+    names = ", ".join(sorted(str(w.get("name")) for w in waived if isinstance(w, dict)))[:200]
+    return ["RUNNER_CI_POLICY_INCOMPATIBLE: the gate waived billing-blocked hosted checks (%s) but this repository's runner allowlist has no "
+            "local_equivalent_ci, so the runner would refuse the merge; enroll local_equivalent_ci with required_local_checks or wait for hosted CI" % names]
 
 
 def allowlist_reviewer_reasons(home, repo, facts):
@@ -1861,6 +1881,7 @@ REASON_TABLE = {
     "REVIEWER_ID_NOT_A_ROLE": (ASK, "agent_reissues_review_with_role_id", "ENGINEERING_GATE"),
     "REVIEW_PROVENANCE_MISMATCH": (ASK, "agent_reissues_review_with_role_id", "ENGINEERING_GATE"),
     "REVIEWER_NOT_ALLOWLISTED": (ASK, "agent_reissues_review_with_role_id", "ENGINEERING_GATE"),
+    "RUNNER_CI_POLICY_INCOMPATIBLE": (ASK, "owner_enrolls_local_equivalent_ci", "ENGINEERING_GATE"),
     "CONTROLLED_REVIEW_REQUIRED": (ASK, "agent_runs_independent_review", "ENGINEERING_GATE"),
     "CONTROLLED_REVIEW_STALE": (ASK, "agent_runs_independent_review", "ENGINEERING_GATE"),
     "CONTROLLED_REVIEW_INVALID": (ASK, "agent_runs_independent_review", "ENGINEERING_GATE"),

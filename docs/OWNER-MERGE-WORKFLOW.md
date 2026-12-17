@@ -76,6 +76,19 @@ says `NOT_A_CI_PASS`: the verdict records that the local-equivalent evidence sta
 If the waiver is declined, `facts.ci_unavailable_refused` lists why. The record and flag are supplied by the authenticated
 identity, so the gate bounds what the record can cover; it does not independently verify the billing cause beyond GitHub's own annotation.
 
+### One eligibility policy for billing-blocked hosted jobs (SPE-259)
+
+The gate decides whether a hosted job may be waived; the runner (when it is the executor) applies the same hosted-side proof plus the structured local evidence. Both require, for every non-successful entry of a waived check:
+
+1. a GitHub Actions `CheckRun` of this exact head SHA (job id, run id, head and app `github-actions` match; no other app publishes the same name);
+2. a completed job with zero executed steps and, in the runner, no runner assigned (the gate also accepts a cancelled matrix sibling of exactly one billing-blocked job of the same run);
+3. GitHub's billing annotation on that job (the runner reads `check-runs/<id>/annotations?per_page=100`; missing, empty, truncated or unrecognised annotations prove nothing);
+4. for the runner, fresh local-equivalent evidence pinned to the head (`LOCAL_EQUIVALENT_PASS`, every check `exit_code` 0, within `max_evidence_age_hours`).
+
+Local coverage is declared by the repository's runner allowlist entry, never by a fabricated hosted check name: with `required_local_checks` the complete local record covers any such hosted job whose OS label (`macos`, `ubuntu`/`linux`, `windows`) this host can cover (local evidence is recorded on this machine); without it, the older exact rule applies and the hosted check name must be listed in the evidence. A hosted job that executed (any step, any runner), a `TIMED_OUT`, `NEUTRAL`, `ACTION_REQUIRED` or in-progress verdict, a required check missing from the rollup, a failing local check and a stale or wrong-head record all still refuse, and independent review and branch protection are unchanged. Waived jobs are reported as `CI_UNAVAILABLE_EXTERNAL` and `local_equivalent`, never as a hosted PASS.
+
+Incompatibility is detected before a merge command is printed: when the gate waived hosted jobs and the runner would be the executor but the repository's allowlist entry lacks `local_equivalent_ci`, `check` refuses with `RUNNER_CI_POLICY_INCOMPATIBLE` (resolver `owner_enrolls_local_equivalent_ci`). Repositories that enrolled `local_equivalent_ci` with `required_local_checks` (Circinus, circinus-sdk, Local Agent) follow the new route; repositories with an exact-name mapping keep it.
+
 GitHub reports `mergeStateStatus` UNSTABLE while a non-required check has failed. When the billing waiver covers every failed check and nothing is pending, the gate treats that UNSTABLE as explained (`facts.merge_state`) and does not refuse on it; any other merge state (BLOCKED, DIRTY, BEHIND, unrecognized) and any failure the waiver does not cover still refuse.
 
 ## Standing admin merge for an approved personal repository
