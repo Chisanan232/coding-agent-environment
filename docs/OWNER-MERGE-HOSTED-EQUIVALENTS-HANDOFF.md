@@ -1,0 +1,84 @@
+# Owner handoff: hosted_equivalents for one repository (SPE-259 option A)
+
+Purpose: let a billing-blocked hosted job such as `test (ubuntu-latest)` be covered by local checks that **really ran on Linux**, for one
+repository, with signed evidence. Design and runner rules: [OWNER-MERGE-WORKFLOW.md](OWNER-MERGE-WORKFLOW.md). Nothing here is applied by an agent:
+steps 1-5 change files that only the owner edits (the runner binary, the evidence key, the trust file, the allowlist). Run on the M3 Max
+for repositories whose sessions run there. The Intel Mac is a separate host: repeat the procedure there with its own paths and key.
+
+Use the checkout that holds the merged change (path on the M3 Max):
+`/Users/bryant/Bryant-Developments/coding-agent-environment-main-view` (detached at `origin/main`; `git -C ... checkout --detach origin/main` first).
+
+## 1. Install the runner (replaces the file the allow rule names)
+
+```bash
+cd /Users/bryant/Bryant-Developments/coding-agent-environment-main-view
+scripts/install-owner-merge-runner.sh --update
+# expect: installed: /Users/bryant/.claude/bin/owner-merge-runner sha256=<64 hex>
+cmp scripts/owner-merge-runner.py /Users/bryant/.claude/bin/owner-merge-runner && echo IDENTICAL
+```
+
+## 2. Create the evidence key (never printed, mode 0600, outside any worktree)
+
+```bash
+KEY=/Users/bryant/.config/coding-agent-environment/local/owner-merge-evidence.key
+[ -e "$KEY" ] || (umask 077; openssl rand -base64 48 > "$KEY")
+stat -f '%Sp %Su' "$KEY"      # expect: -rw------- bryant
+```
+
+The key is tamper evidence only (see `owner-merge-evidence-sign.py`): it binds the platform claim to a file written by the recorder run with this key.
+
+## 3. Write the Linux wrapper (owner-held, absolute path, not in any repository)
+
+The recorder runs the wrapper with a fresh `OWNER_MERGE_PLATFORM_NONCE`. The wrapper must print the probe line **from inside the same Linux
+container that runs the tests** and must not pass the nonce to the tests. Replace the last line with the repository's reviewed Linux gate command
+(Circinus: its `heavy-run` container-suite gate for `ubuntu:24.04`; state the architecture, aarch64 or x86_64, in the PR).
+
+```sh
+#!/bin/sh
+# /Users/bryant/.config/coding-agent-environment/local/circinus-linux-test.sh   (mode 0700, owned by you)
+set -eu
+IMG=ubuntu:24.04
+PLAT=$(docker run --rm "$IMG" uname -s | tr 'A-Z' 'a-z')
+echo "OWNER-MERGE-PLATFORM ${OWNER_MERGE_PLATFORM_NONCE} ${PLAT}"
+unset OWNER_MERGE_PLATFORM_NONCE
+exec docker run --rm -v "$PWD:/work" -w /work "$IMG" <the repository's Linux test command>
+```
+
+## 4. Add the check to the local-first trust file (`/Users/bryant/.config/coding-agent-environment/local/local-first-ci.json`)
+
+In the `horonomy/circinus` entry's `checks`, append (the program must be an absolute path outside the worktree):
+
+```json
+{"name": "linux-test", "argv": ["/Users/bryant/.config/coding-agent-environment/local/circinus-linux-test.sh"], "platform": "linux"}
+```
+
+## 5. Enrol the mapping in the runner allowlist (plan first, then apply; idempotent, backs up the old file)
+
+```bash
+cd /Users/bryant/Bryant-Developments/coding-agent-environment-main-view
+scripts/owner-merge-enroll-hosted-equivalents.py --repo horonomy/circinus --hosted-name 'test (ubuntu-latest)' \
+  --check linux-test --platform linux --key-file /Users/bryant/.config/coding-agent-environment/local/owner-merge-evidence.key
+# read the plan, then add --apply
+```
+
+It sets the single `evidence_key_file`, makes `require_signed_evidence` true for Circinus only (every other repository is pinned to `false`, so nothing else changes), adds the check to
+`required_local_checks`, writes the mapping, and re-validates every entry. Backups: `/Users/bryant/.claude/backups/owner-merge-runner-allowlist.<UTC>.json`.
+
+## 6. Verify (no merge happens)
+
+```bash
+cd /Users/bryant/Bryant-Developments/coding-agent-environment-main-view
+python3 - <<'PY'
+import importlib.util
+s = importlib.util.spec_from_file_location("r", "scripts/owner-merge-runner.py"); r = importlib.util.module_from_spec(s); s.loader.exec_module(r)
+a = r.load_allowlist("/Users/bryant/.claude/owner-merge-runner-allowlist.json")
+print(r.repo_config(a, "horonomy/circinus")["hosted_equivalents"])
+PY
+# then, from the PR worktree: record, evidence (signed with --key-file), and the normal gate check
+```
+
+Agents then run `owner-merge-local-ci.py record` and `evidence --key-file /Users/bryant/.config/coding-agent-environment/local/owner-merge-evidence.key` as usual. A run without the Linux probe is recorded as failed and the mapped job stays a blocker.
+
+## Rollback
+
+Restore the newest backup over `/Users/bryant/.claude/owner-merge-runner-allowlist.json`; remove the `linux-test` entry from the trust file. The previous runner binary is not kept by the installer: reinstall from an earlier commit with `--update` if needed.
