@@ -36,10 +36,13 @@ class Refused(Exception):
 def plan(doc, repo, hosted_name, checks, platform, key_file):
     """(new document, human-readable list of changes). Raises Refused; never mutates `doc`."""
     new = json.loads(json.dumps(doc))
-    repos = new.get("repos")
+    repos = new.get("repos") if isinstance(new, dict) else None
     if not isinstance(repos, dict):
         raise Refused("allowlist has no repos object")
-    key = next((k for k in repos if k.lower() == repo.lower()), None)
+    matches = [k for k in repos if isinstance(k, str) and k.lower() == repo.lower()]
+    if len(matches) > 1:
+        raise Refused(f"{repo} appears under several case variants; the runner reads only one of them")
+    key = matches[0] if matches else None
     if key is None:
         raise Refused(f"{repo} is not on the allowlist; enrol it for local_equivalent_ci first")
     entry = repos[key]
@@ -60,11 +63,13 @@ def plan(doc, repo, hosted_name, checks, platform, key_file):
         entry["require_signed_evidence"] = True
         changes.append(f"{key}: require_signed_evidence true")
     required = entry.setdefault("required_local_checks", [])
+    mapping = entry.setdefault("hosted_equivalents", {})
+    if not isinstance(required, list) or not isinstance(mapping, dict):
+        raise Refused(f"{key} has a malformed required_local_checks or hosted_equivalents")
     for check in checks:
         if check not in required:
             required.append(check)
             changes.append(f"{key}: required_local_checks += {check}")
-    mapping = entry.setdefault("hosted_equivalents", {})
     want = {"checks": list(checks), "platform": platform}
     if mapping.get(hosted_name) != want:
         mapping[hosted_name] = want
@@ -79,6 +84,17 @@ def validate(path):
         omr.load_key(allow["evidence_key_file"])
     for repo in allow["repos"]:
         omr.repo_config(allow, repo)
+
+
+def validate_document(directory, new):
+    """Run the runner's own validation on `new` before anything is written, from a private temp file beside the allowlist."""
+    tmp = os.path.join(directory, f".allowlist-check.{os.getpid()}.json")
+    write_atomic(tmp, json.dumps(new))
+    try:
+        validate(tmp)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
 
 
 def write_atomic(path, text):
@@ -122,6 +138,7 @@ def main(argv=None, out=sys.stdout):
             print("already enrolled: no change", file=out)
             validate(path)
             return 0
+        validate_document(os.path.dirname(path), new)   # the plan itself must produce an allowlist the runner accepts
         for line in changes:
             print(("apply: " if a.apply else "plan:  ") + line, file=out)
         if not a.apply:
@@ -129,22 +146,27 @@ def main(argv=None, out=sys.stdout):
             return 0
         backups = os.path.expanduser(a.backup_dir)
         os.makedirs(backups, mode=0o700, exist_ok=True)
+        os.chmod(backups, 0o700)
         backup = os.path.join(backups, f"owner-merge-runner-allowlist.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.json")
         fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "wb") as f:
             f.write(raw)
+        with open(path, "rb") as again:   # lost-update guard: someone edited it since the plan was read
+            if again.read() != raw:
+                raise Refused("the allowlist changed while planning; nothing was written, re-run")
         write_atomic(path, json.dumps(new, indent=2, sort_keys=False) + "\n")
         try:
             validate(path)
-        except omr.Refused as e:
+        except Exception as e:   # any failure to re-validate restores the exact previous bytes
             write_atomic(path, raw.decode("utf-8"))
-            raise Refused("the written allowlist failed validation and was rolled back: " + "; ".join(e.args[0])[:200])
+            detail = "; ".join(e.args[0]) if isinstance(e, omr.Refused) else type(e).__name__
+            raise Refused("the written allowlist failed validation and was rolled back: " + detail[:200])
         print(f"applied; backup {backup}", file=out)
         return 0
     except omr.Refused as e:
         print("REFUSED: " + "; ".join(e.args[0])[:300], file=sys.stderr)
         return 1
-    except (Refused, OSError, ValueError) as e:
+    except (Refused, OSError, ValueError, TypeError, AttributeError, KeyError) as e:
         print(f"REFUSED: {e}"[:300], file=sys.stderr)
         return 1
 

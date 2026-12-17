@@ -2483,6 +2483,45 @@ class EnrollHostedEquivalents(Base):
         self.assertIn("different evidence_key_file", err)
         self.assertEqual(self.allow.read_bytes(), before)
 
+    def test_malformed_documents_refuse_without_a_traceback_and_write_nothing(self):
+        for label, mutate in {"null checks": lambda d: d["repos"][REPO].update(required_local_checks=None),
+                              "bad mapping": lambda d: d["repos"][REPO].update(hosted_equivalents=[]),
+                              "unknown top-level key": lambda d: d.update(extra=1),
+                              "case duplicate": lambda d: d["repos"].update({REPO.upper(): dict(d["repos"][REPO])})}.items():
+            with self.subTest(label):
+                doc = self.doc()
+                mutate(doc)
+                self.allow.write_text(json.dumps(doc))
+                before = self.allow.read_bytes()
+                code, _, err = self.run_enroll("--apply")
+                self.assertEqual(code, 1, err)
+                self.assertNotIn("Traceback", err)
+                self.assertEqual(self.allow.read_bytes(), before)
+        self.allow.write_text("[]")
+        self.assertEqual(self.run_enroll("--apply")[0], 1)
+
+    def test_a_failing_revalidation_restores_the_exact_previous_bytes(self):
+        before = self.allow.read_bytes()
+        with mock.patch.object(enroll, "validate", side_effect=[None, OSError("boom")]):
+            code, _, err = self.run_enroll("--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("rolled back", err)
+        self.assertEqual(self.allow.read_bytes(), before)
+
+    def test_a_concurrent_edit_between_plan_and_write_is_not_overwritten(self):
+        real = enroll.validate_document
+
+        def edit_then_validate(directory, new):
+            real(directory, new)
+            doc = self.doc()
+            doc["repos"][self.OTHER]["max_evidence_age_hours"] = 5
+            self.allow.write_text(json.dumps(doc))
+        with mock.patch.object(enroll, "validate_document", edit_then_validate):
+            code, _, err = self.run_enroll("--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("changed while planning", err)
+        self.assertEqual(self.doc()["repos"][self.OTHER]["max_evidence_age_hours"], 5)
+
     def test_a_loose_key_file_is_refused(self):
         os.chmod(self.key, 0o644)
         self.assertEqual(self.run_enroll("--apply")[0], 1)

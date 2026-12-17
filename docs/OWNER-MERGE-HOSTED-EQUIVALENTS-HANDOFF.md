@@ -6,7 +6,7 @@ steps 1-5 change files that only the owner edits (the runner binary, the evidenc
 for repositories whose sessions run there. The Intel Mac is a separate host: repeat the procedure there with its own paths and key.
 
 Use the checkout that holds the merged change (path on the M3 Max):
-`/Users/bryant/Bryant-Developments/coding-agent-environment-main-view` (detached at `origin/main`; `git -C ... checkout --detach origin/main` first).
+`/Users/bryant/Bryant-Developments/coding-agent-environment-main-view` (detached; refresh it first with `git -C /Users/bryant/Bryant-Developments/coding-agent-environment-main-view fetch origin && git -C /Users/bryant/Bryant-Developments/coding-agent-environment-main-view checkout --detach origin/main`).
 
 ## 1. Install the runner (replaces the file the allow rule names)
 
@@ -21,6 +21,7 @@ cmp scripts/owner-merge-runner.py /Users/bryant/.claude/bin/owner-merge-runner &
 
 ```bash
 KEY=/Users/bryant/.config/coding-agent-environment/local/owner-merge-evidence.key
+mkdir -p /Users/bryant/.config/coding-agent-environment/local
 [ -e "$KEY" ] || (umask 077; openssl rand -base64 48 > "$KEY")
 stat -f '%Sp %Su' "$KEY"      # expect: -rw------- bryant
 ```
@@ -29,8 +30,8 @@ The key is tamper evidence only (see `owner-merge-evidence-sign.py`): it binds t
 
 ## 3. Write the Linux wrapper (owner-held, absolute path, not in any repository)
 
-The recorder runs the wrapper with a fresh `OWNER_MERGE_PLATFORM_NONCE`. The wrapper must print the probe line **from inside the same Linux
-container that runs the tests** and must not pass the nonce to the tests. Replace the last line with the repository's reviewed Linux gate command
+The recorder runs the wrapper with a fresh `OWNER_MERGE_PLATFORM_NONCE`. The wrapper must print the probe line **from the same Linux image that runs the tests**
+(the template starts a second container from the same pinned image tag; use an image digest to make that exact) and must not pass the nonce to the tests. Replace the last line with the repository's reviewed Linux gate command
 (Circinus: its `heavy-run` container-suite gate for `ubuntu:24.04`; state the architecture, aarch64 or x86_64, in the PR).
 
 ```sh
@@ -43,6 +44,8 @@ echo "OWNER-MERGE-PLATFORM ${OWNER_MERGE_PLATFORM_NONCE} ${PLAT}"
 unset OWNER_MERGE_PLATFORM_NONCE
 exec docker run --rm -v "$PWD:/work" -w /work "$IMG" <the repository's Linux test command>
 ```
+
+Then: `chmod 700 /Users/bryant/.config/coding-agent-environment/local/circinus-linux-test.sh`.
 
 ## 4. Add the check to the local-first trust file (`/Users/bryant/.config/coding-agent-environment/local/local-first-ci.json`)
 
