@@ -72,6 +72,10 @@ SIBLING_CANCEL_RE = re.compile(r'The strategy configuration was canceled because
 HOSTED_PLATFORMS = (("macos", "darwin"), ("ubuntu", "linux"), ("linux", "linux"), ("windows", "win32"))
 LOCAL_CI_KEYS = {"classification", "head", "run_at", "checks"}
 LOCAL_CI_CHECK_KEYS = {"name", "exit_code", "tests"}
+# SPE-259 hosted_equivalents: a local check may also state the platform it genuinely ran on (the recorder proves it with a nonce
+# probe, owner-merge-local-ci.py). Evidence without it is treated as run on the evidence host's own platform.
+LOCAL_CI_OPTIONAL_CHECK_KEYS = {"platform"}
+EXEC_PLATFORMS = ("darwin", "linux", "win32")
 PLAN_LIMIT_RE = re.compile(r"Upgrade to GitHub Pro or make this repository public")
 CAPABILITIES = {"server-enforced", "private-free-app-level"}
 TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
@@ -439,7 +443,31 @@ def load_allowlist(path):
 REPO_KEYS = {"required_checks", "reviewers", "require_server_side_protection", "accept_bypass_actors",
              "max_evidence_age_hours", "require_signed_evidence", "local_equivalent_ci",
              "independent_github_reviewers", "protection_capability", "required_local_checks",
-             "local_gate_only", "merge_method", "jira_projects"}
+             "local_gate_only", "merge_method", "jira_projects", "hosted_equivalents"}
+
+
+def valid_hosted_equivalents(eq, local_equivalent_ci, required_local):
+    """SPE-259: owner-approved map of an exact hosted check name to the local checks (and execution platform) that stand in for it
+    when GitHub could not run the job. Per repository only; nothing is enrolled by default. Each mapped check must also be in
+    required_local_checks so the evidence loader already proves it present and passing, and a hosted name that carries an OS label
+    can only be mapped to that label's platform (a macOS result is never mapped to an ubuntu job)."""
+    if not isinstance(eq, dict):
+        return False
+    if not eq:
+        return True
+    if local_equivalent_ci is not True or not required_local:
+        return False
+    for name, spec in eq.items():
+        if not (isinstance(name, str) and name.strip() and name == name.strip() and isinstance(spec, dict)
+                and set(spec) == {"checks", "platform"} and spec["platform"] in EXEC_PLATFORMS):
+            return False
+        checks = spec["checks"]
+        if not (isinstance(checks, list) and checks and len(set(checks)) == len(checks)
+                and all(isinstance(c, str) and c.strip() and c == c.strip() and c in required_local for c in checks)):
+            return False
+        if hosted_label_platforms(name) - {spec["platform"]}:
+            return False
+    return True
 
 
 def repo_config(allow, repo):
@@ -482,6 +510,8 @@ def repo_config(allow, repo):
     ok = ok and isinstance(rlc, list) and all(isinstance(x, str) and x.strip() and x == x.strip() for x in rlc) \
         and len(set(rlc)) == len(rlc)
     ok = ok and isinstance(ind, list) and all(isinstance(x, str) and LOGIN_RE.fullmatch(x) for x in ind)
+    equivalents = cfg.get("hosted_equivalents", {}) if ok else {}
+    ok = ok and valid_hosted_equivalents(equivalents, lci, rlc)
     ok = ok and isinstance(age, int) and not isinstance(age, bool) and 1 <= age <= MAX_EVIDENCE_AGE_HOURS
     ok = ok and not (signed and key_file is None)
     if not ok:
@@ -496,6 +526,7 @@ def repo_config(allow, repo):
             "max_evidence_age_hours": age, "require_signed_evidence": signed, "local_equivalent_ci": lci,
             "independent_github_reviewers": [x.lower() for x in ind], "protection_capability": cap,
             "required_local_checks": list(rlc), "local_gate_only": gate_only,
+            "hosted_equivalents": {k: {"checks": list(v["checks"]), "platform": v["platform"]} for k, v in equivalents.items()},
             "merge_method": method, "jira_projects": list(projects)}
 
 
@@ -530,6 +561,13 @@ def fresh_ts(value, label, cfg, now):
     return []
 
 
+class LocalChecks(dict):
+    """{check name: tests} of validated local_ci evidence; `platforms` holds the execution platform a check recorded, if it did."""
+    def __init__(self):
+        super().__init__()
+        self.platforms = {}
+
+
 def check_local_ci(lc, head, cfg, now):
     """Validate the optional local_ci block of the review evidence (founder LOCAL_EQUIVALENT_CI exception).
     Returns {check name: tests}; raises Refused on any defect. It is pinned to the exact head and as fresh as
@@ -542,12 +580,13 @@ def check_local_ci(lc, head, cfg, now):
     if lc["head"] != head:
         bad.append("local_ci head does not equal the expected head")
     bad += fresh_ts(lc["run_at"], "local_ci run_at", cfg, now)
-    out = {}
+    out = LocalChecks()
     entries = lc["checks"]
     if not isinstance(entries, list) or not entries:
         raise Refused(bad + ["local_ci checks missing or empty"])
     for e in entries:
-        ok = isinstance(e, dict) and set(e) == LOCAL_CI_CHECK_KEYS and isinstance(e["name"], str) and e["name"]
+        ok = isinstance(e, dict) and LOCAL_CI_CHECK_KEYS <= set(e) <= LOCAL_CI_CHECK_KEYS | LOCAL_CI_OPTIONAL_CHECK_KEYS \
+            and isinstance(e["name"], str) and e["name"] and e.get("platform", EXEC_PLATFORMS[0]) in EXEC_PLATFORMS
         ok = ok and all(isinstance(e[k], int) and not isinstance(e[k], bool) for k in ("exit_code", "tests"))
         if not ok:
             raise Refused(bad + ["local_ci check entry is malformed"])
@@ -556,6 +595,8 @@ def check_local_ci(lc, head, cfg, now):
         if e["exit_code"] != 0 or e["tests"] < 0:
             bad.append(f"local_ci check {e['name']} did not pass (exit_code must be 0)")
         out[e["name"]] = e["tests"]
+        if "platform" in e:
+            out.platforms[e["name"]] = e["platform"]
     if bad:
         raise Refused(bad)
     return out
@@ -1051,13 +1092,20 @@ def path_filtered_skips(runner, repo, facts, head, cfg):
 HOST_PLATFORM = sys.platform
 
 
-def hosted_platform_problem(name):
-    """A reason when the hosted job name carries an OS label this host cannot cover, else None. The local evidence is
-    recorded on this machine, so it stands in for a hosted job only on the same platform."""
+def hosted_label_platforms(name):
+    """Execution platforms (darwin/linux/win32) named by the OS labels of a hosted job name; empty when it names none."""
+    low = name.lower()
+    return {plat for label, plat in HOSTED_PLATFORMS if label in low}
+
+
+def hosted_platform_problem(name, platform=None):
+    """A reason when the hosted job name carries an OS label the evidence platform cannot cover, else None. Unless the check's own
+    recorded platform is given, the local evidence stands in for a hosted job only on this host's platform."""
+    have = HOST_PLATFORM if platform is None else platform
     low = name.lower()
     for label, plat in HOSTED_PLATFORMS:
         if label in low:
-            return None if HOST_PLATFORM.startswith(plat) else f"hosted job {name} targets {label}, local evidence is from {HOST_PLATFORM}"
+            return None if have.startswith(plat) else f"hosted job {name} targets {label}, local evidence is from {have}"
     return None
 
 
@@ -1080,6 +1128,29 @@ def billing_cause(runner, repo, job_id):
     return False, (found.pop() if len(found) == 1 else None)
 
 
+def recorded_platform(local, name):
+    """Platform a local check recorded; a plain mapping (no recorded platforms) counts as run on this host."""
+    platforms = getattr(local, "platforms", {})
+    if name in platforms:
+        return platforms[name]
+    h = HOST_PLATFORM
+    return "darwin" if h.startswith("darwin") else "win32" if h.startswith("win") else "linux" if h.startswith("linux") else h
+
+
+def local_covers(cfg, local, name, by_set):
+    """Whether this head's local evidence may stand in for the hosted check `name` (hosted-side proof is separate).
+    1. An owner-approved hosted_equivalents entry (SPE-259) decides alone, with no fall-through to the routes below: every mapped
+       local check must be present, passing (load_evidence) and must have recorded exactly the required execution platform.
+    2. Otherwise the evidence lists a check of the same name, or the repository enrolled required_local_checks. Either way a hosted
+       job whose OS label the evidence platform cannot cover is not covered: a macOS run never covers an ubuntu job."""
+    spec = cfg.get("hosted_equivalents", {}).get(name)
+    if spec is not None:
+        return all(c in local and recorded_platform(local, c) == spec["platform"] for c in spec["checks"])
+    if name in local:
+        return not hosted_platform_problem(name, recorded_platform(local, name))
+    return by_set and not hosted_platform_problem(name)
+
+
 def unavailable_checks(runner, repo, facts, head, cfg, local):
     """Checks the LOCAL_EQUIVALENT_CI exception may stand in for (SPE-259, one policy shared with owner-merge-gate.py).
     Hosted side: every non-SUCCESS entry of the check is a GitHub Actions CheckRun of this exact head that GitHub reports
@@ -1098,7 +1169,7 @@ def unavailable_checks(runner, repo, facts, head, cfg, local):
     optional = {check_entry(c)[0] for c in rollup} - set(cfg["required_checks"])
     cause, names = {}, {}
     for name in list(cfg["required_checks"]) + sorted(optional):
-        if name not in local and not (by_set and not hosted_platform_problem(name)):
+        if not local_covers(cfg, local, name, by_set):
             continue
         bad = [(c, verdict) for c in rollup for n, verdict in [check_entry(c)] if n == name and verdict != "SUCCESS"]
         if not bad or not only_actions_runs(runner, repo, head, name):

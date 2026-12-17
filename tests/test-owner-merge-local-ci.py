@@ -235,6 +235,69 @@ class Recorder(unittest.TestCase):
         self.assertEqual([c["exit_code"] for c in json.loads(out.split(" ", 1)[1])["commands"]], [3, 0])
         self.assertTrue(os.path.exists(self.marker))
 
+    def platform_entry(self, command, platform="linux"):
+        e = self.entry(command)
+        e["platforms"] = {"c0": platform}
+        return e
+
+    def record_declared(self, command, platform="linux"):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rec.record(REPO, 7, "main", self.wt, self.platform_entry(command, platform), self.logs)
+        return code, out.getvalue(), err.getvalue()
+
+    def probe(self, platform="linux", nonce_expr="os.environ['OWNER_MERGE_PLATFORM_NONCE']", extra=""):
+        return py(f"import os; {extra}print('OWNER-MERGE-PLATFORM ' + {nonce_expr} + ' {platform}')")
+
+    def test_a_declared_platform_is_recorded_only_when_the_owner_probe_proves_it(self):
+        code, out, _ = self.record_declared(self.probe())
+        self.assertEqual(code, 0)
+        command = json.loads(out.split(" ", 1)[1])["commands"][0]
+        self.assertEqual((command["exit_code"], command["platform"]), (0, "linux"))
+        omg.parse_local_record(json.loads(out.split(" ", 1)[1]))
+
+    def test_a_declared_platform_without_a_probe_line_is_recorded_as_failed(self):
+        code, out, _ = self.record_declared(py("print('no probe')"))
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out.split(" ", 1)[1])["commands"][0]["exit_code"], rec.PROBE_EXIT)
+
+    def test_a_probe_for_another_platform_or_with_a_guessed_nonce_is_recorded_as_failed(self):
+        for label, command in {"other platform": self.probe("darwin"),
+                               "guessed nonce": self.probe(nonce_expr="'0' * 32"),
+                               "conflicting lines": self.probe(extra="print('OWNER-MERGE-PLATFORM ' + os.environ['OWNER_MERGE_PLATFORM_NONCE'] + ' darwin'); ")}.items():
+            with self.subTest(label):
+                code, out, _ = self.record_declared(command)
+                self.assertEqual(code, 1)
+                self.assertEqual(json.loads(out.split(" ", 1)[1])["commands"][0]["exit_code"], rec.PROBE_EXIT)
+
+    def test_a_failing_declared_check_stays_failing_and_is_never_upgraded_by_a_probe(self):
+        code, out, _ = self.record_declared(py("import os, sys; print('OWNER-MERGE-PLATFORM ' + os.environ['OWNER_MERGE_PLATFORM_NONCE'] + ' linux'); sys.exit(4)"))
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out.split(" ", 1)[1])["commands"][0]["exit_code"], 4)
+
+    def test_the_nonce_is_fresh_each_run_and_only_given_to_declared_checks(self):
+        seen = []
+        for _ in range(2):
+            marker = os.path.join(self.tmp.name, f"nonce{len(seen)}")
+            self.record_declared(py(f"import os; open({marker!r}, 'w').write(os.environ['OWNER_MERGE_PLATFORM_NONCE'])"))
+            seen.append(pathlib.Path(marker).read_text())
+            git(self.wt, "status", "--porcelain")
+        self.assertNotEqual(seen[0], seen[1])
+        self.assertRegex(seen[0], r"^[0-9a-f]{32}$")
+        _, out, _ = self.record(py("import os; print('NONCE' in ''.join(os.environ))"))
+        self.assertNotIn("OWNER_MERGE_PLATFORM_NONCE", out)
+
+    def test_a_declared_platform_needs_an_absolute_program_outside_the_worktree(self):
+        for label, argv in {"relative": ["python3", "-c", "pass"], "inside worktree": [os.path.join(self.wt, "run.sh")]}.items():
+            with self.subTest(label):
+                code, out, err = self.record_declared(argv)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("declares a platform", err)
+
+    def test_an_undeclared_check_records_no_platform(self):
+        _, out, _ = self.record(py("print('x')"))
+        self.assertNotIn("platform", json.loads(out.split(" ", 1)[1])["commands"][0])
+
     def test_argv_is_never_given_to_a_shell(self):
         _, out, _ = self.record(py(f"import sys; print(sys.argv)") + [f"; touch {self.marker}", f"$(touch {self.marker})", "`id`"])
         self.assertFalse(os.path.exists(self.marker))
@@ -654,6 +717,42 @@ class Evidence(unittest.TestCase):
         data["commands"].append(dict(data["commands"][0], name="c9"))
         pathlib.Path(self.record_file).write_text(json.dumps(data))
         self.refused("differ from the owner's trust file")
+
+    def declared_checks(self):
+        probe = py("import os; print('OWNER-MERGE-PLATFORM ' + os.environ['OWNER_MERGE_PLATFORM_NONCE'] + ' linux')")
+        return (py("print('one')"), probe)
+
+    def declared_entry(self, platforms=None):
+        e = self.entry(*self.declared_checks())
+        e["platforms"] = {"c1": "linux"} if platforms is None else platforms
+        return e
+
+    def record_declared(self):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"HOME": self.home}), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.code = rec.record(REPO, 7, "main", self.wt, self.declared_entry(), "~/.claude/owner-merge-evidence")
+        self.assertEqual(self.code, 0)
+
+    def test_a_proven_platform_flows_into_evidence_and_the_runner_accepts_it(self):
+        self.record_declared()
+        code, out, err = self.evidence(entry=self.declared_entry())
+        self.assertEqual(code, 0, err)
+        checks = json.loads(pathlib.Path(self.evidence_file).read_text())["local_ci"]["checks"]
+        self.assertEqual(checks, [{"name": "c0", "exit_code": 0, "tests": 0}, {"name": "c1", "exit_code": 0, "tests": 0, "platform": "linux"}])
+        cfg = runner_mod.repo_config(runner_mod.load_allowlist(self.allow), REPO)
+        _, local = runner_mod.load_evidence(self.evidence_file, self.head, REPO, "7", "main", cfg, None, time.time())
+        self.assertEqual(local.platforms, {"c1": "linux"})
+
+    def test_evidence_refuses_when_recorded_platforms_differ_from_the_trust_file(self):
+        self.record_declared()
+        self.refused("platforms differ", entry=self.declared_entry(platforms={}))
+        self.refused("platforms differ", entry=self.declared_entry(platforms={"c1": "darwin"}))
+
+    def test_a_forged_platform_in_the_record_is_refused(self):
+        data = json.loads(pathlib.Path(self.record_file).read_text())
+        data["commands"][1]["platform"] = "linux"
+        pathlib.Path(self.record_file).write_text(json.dumps(data))
+        self.refused("platforms differ")
 
     def test_stale_record_refuses(self):
         self.refused("stale", now=time.time() + 25 * 3600)

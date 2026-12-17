@@ -25,6 +25,7 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -49,6 +50,18 @@ RESOURCE_LIMIT_RE = re.compile(r"[0-9]{1,1024}")
 # Credential-looking argv would land in the PR comment, so it is refused before anything runs.
 SECRET_RE = re.compile(r"(?i)(token|secret|passw(?:or)?d|api[_-]?key|private[_-]?key|credential|authorization)\s*[=:]"
                        r"|gh[opusr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN ")
+
+
+NONCE_ENV = "OWNER_MERGE_PLATFORM_NONCE"
+EXEC_PLATFORMS = gate.EXEC_PLATFORMS
+PROBE_EXIT = 126   # recorded when a check declared a platform the run could not prove
+
+
+def probe_lines(data, nonce):
+    """Platforms claimed by `OWNER-MERGE-PLATFORM <nonce> <platform>` lines in a check's output. Only the nonce the recorder
+    generated for this run counts, so output a repository's own tests print cannot assert a platform."""
+    text = data.decode("utf-8", "replace")
+    return [m.group(1) for m in re.finditer(r"(?m)^OWNER-MERGE-PLATFORM " + re.escape(nonce) + r" (darwin|linux|win32)\r?$", text)]
 
 
 def stamp(t=None):
@@ -197,22 +210,31 @@ def prepare_codex_dir(logs):
         os.close(root_fd)
 
 
-def run_check(worktree, name, argv, logs, head, tag, env=None, context=None, caps=None):
-    """Run one argv without a shell; the combined output goes to a private log and only its digest is returned."""
+def run_check(worktree, name, argv, logs, head, tag, env=None, context=None, caps=None, platform=None):
+    """Run one argv without a shell; the combined output goes to a private log and only its digest is returned.
+    A check that declares a platform (SPE-259) is recorded with it only when the owner's own probe, which receives a fresh nonce,
+    printed that platform for this run; otherwise the check is recorded as failed (exit 126) and never as a pass."""
     started = time.time()
     path = log_path(logs, name, head, tag)
+    nonce = secrets.token_hex(16) if platform else None
     try:
         r = subprocess.run(list(argv), cwd=worktree, capture_output=True, timeout=COMMAND_TIMEOUT, stdin=subprocess.DEVNULL,
-                           env=check_env(env or {}, context, caps))
+                           env=check_env(env or {}, {**(context or {}), **({NONCE_ENV: nonce} if nonce else {})}, caps))
         code, data = r.returncode, r.stdout + r.stderr
     except subprocess.TimeoutExpired as e:
         code, data = 124, (e.stdout or b"") + (e.stderr or b"")
     except OSError as e:   # the program cannot start: that is a failed check, not a crash
         code, data = 127, str(e).encode()
+    if platform and code == 0 and set(probe_lines(data, nonce)) != {platform}:
+        code = PROBE_EXIT
+        data += f"\nowner-merge-local-ci: no probe line proved platform {platform}; check recorded as failed\n".encode()
     with open_log(path) as f:
         f.write(data)
-    return {"name": name, "argv": list(argv), "exit_code": code, "started_at": stamp(started), "finished_at": stamp(),
-            "log_sha256": hashlib.sha256(data).hexdigest()}, path
+    result = {"name": name, "argv": list(argv), "exit_code": code, "started_at": stamp(started), "finished_at": stamp(),
+              "log_sha256": hashlib.sha256(data).hexdigest()}
+    if platform:
+        result["platform"] = platform
+    return result, path
 
 
 def record(repo, pr, base, worktree, entry, logs, expect_head=None, evidence_host="claude"):
@@ -231,9 +253,14 @@ def record(repo, pr, base, worktree, entry, logs, expect_head=None, evidence_hos
         return refuse("evidence host is unsupported")
     if len({gate.log_slug(n) for n, _ in entry["checks"]}) != len(entry["checks"]):
         return refuse("two checks would share one log file")
+    platforms = entry.get("platforms") or {}
     for name, argv in entry["checks"]:
         if any(SECRET_RE.search(a) for a in argv):
             return refuse(f"check {name!r} has a credential-shaped argument")
+        if name in platforms and not os.path.isabs(argv[0]):
+            return refuse(f"check {name!r} declares a platform, so its program must be an absolute path outside the worktree")
+        if name in platforms and (os.path.realpath(argv[0]) + os.sep).startswith(os.path.realpath(worktree) + os.sep):
+            return refuse(f"check {name!r} declares a platform but its program lies inside the worktree")
     logs = os.path.expanduser(logs)
     try:
         if evidence_host == "codex":
@@ -277,7 +304,8 @@ def record(repo, pr, base, worktree, entry, logs, expect_head=None, evidence_hos
     print("owner-merge-local-ci: effective resource caps: " + caps_note, file=sys.stderr)
     commands = []
     for name, argv in entry["checks"]:
-        result, path = run_check(worktree, name, argv, logs, head, tag, entry.get("env"), check_context, effective_caps)
+        result, path = run_check(worktree, name, argv, logs, head, tag, entry.get("env"), check_context, effective_caps,
+                                 platforms.get(name))
         commands.append(result)
         print(f"owner-merge-local-ci: {name} exit {result['exit_code']} log {path}", file=sys.stderr)
     failed = any(c["exit_code"] != 0 for c in commands)
@@ -398,6 +426,8 @@ def build_evidence(run, a, now=None):
         raise EvidenceRefused(f"trust file: {type(e).__name__}: {str(e)[:150]}") from None
     if [(c["name"], tuple(c["argv"])) for c in rec["commands"]] != list(entry["checks"]) or rec["env"] != dict(entry.get("env") or {}):
         raise EvidenceRefused("the recorded checks or env differ from the owner's trust file (extra, missing, renamed or reordered)")
+    if {c["name"]: c["platform"] for c in rec["commands"] if "platform" in c} != entry.get("platforms", {}):
+        raise EvidenceRefused("the recorded platforms differ from the platforms the owner's trust file declares")
     bad = [c["name"] for c in rec["commands"] if c["exit_code"] != 0]
     if bad:
         raise EvidenceRefused("recorded check did not pass: " + ", ".join(bad))
@@ -439,7 +469,8 @@ def build_evidence(run, a, now=None):
     except ValueError as e:
         raise EvidenceRefused(str(e)) from None
     ev["local_ci"] = {"classification": "LOCAL_EQUIVALENT_PASS", "head": a.head, "run_at": stamp(run_at),
-                      "checks": [{"name": n, "exit_code": 0, "tests": 0} for n in names]}
+                      "checks": [{"name": c["name"], "exit_code": 0, "tests": 0, **({"platform": c["platform"]} if "platform" in c else {})}
+                                 for c in rec["commands"]]}
     if a.key_file:
         try:
             ev["hmac"] = runner.evidence_mac(runner.load_key(a.key_file), ev)

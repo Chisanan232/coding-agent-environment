@@ -87,6 +87,20 @@ The gate decides whether a hosted job may be waived; the runner (when it is the 
 
 Local coverage is declared by the repository's runner allowlist entry, never by a fabricated hosted check name: with `required_local_checks` the complete local record covers any such hosted job whose OS label (`macos`, `ubuntu`/`linux`, `windows`) this host can cover (local evidence is recorded on this machine); without it, the older exact rule applies and the hosted check name must be listed in the evidence. A hosted job that executed (any step, any runner), a `TIMED_OUT`, `NEUTRAL`, `ACTION_REQUIRED` or in-progress verdict, a required check missing from the rollup, a failing local check and a stale or wrong-head record all still refuse, and independent review and branch protection are unchanged. Waived jobs are reported as `CI_UNAVAILABLE_EXTERNAL` and `local_equivalent`, never as a hosted PASS.
 
+### Hosted equivalents for another platform (`hosted_equivalents`, SPE-259 option A)
+
+A hosted job whose OS label this host cannot cover (for example `test (ubuntu-latest)` on a macOS host) is never covered by host-local evidence. The owner can approve, per repository only (nothing is enrolled by default), an exact mapping from the hosted name to local checks that really ran on the required platform:
+
+```json
+"hosted_equivalents": {"test (ubuntu-latest)": {"checks": ["linux-test"], "platform": "linux"}}
+```
+
+- The entry is valid only with `local_equivalent_ci: true`; every mapped check must also be in `required_local_checks`; a name that carries an OS label can only map to that label's platform (`darwin`, `linux`, `win32`).
+- A mapping decides alone: every mapped check must be present, passing, fresh, at the exact head and have recorded exactly the required `platform`. Evidence without a recorded platform counts as the evidence host's own platform. There is no fall-through to the unmapped routes.
+- The hosted side is unchanged: the job must be a never-started, billing-annotated job at the exact head; an executed failure is `CI_FAILED`. The result is reported `CI_UNAVAILABLE_EXTERNAL` with `local_equivalent`, never a hosted PASS.
+- Platform proof comes from the recorder, not from the agent: the owner's `local-first-ci.json` check declares `"platform": "linux"` and its program must be an absolute path outside the worktree. The recorder gives that check a fresh `OWNER_MERGE_PLATFORM_NONCE`; the owner's wrapper prints `OWNER-MERGE-PLATFORM <nonce> linux` from inside the Linux environment (value from `uname -s` in the same container that runs the tests; the test command never receives the nonce). Without that line the check is recorded failed (exit 126). `evidence` copies the proven platform into `local_ci.checks[].platform`.
+- The recorded platform does not distinguish CPU architecture; whether an aarch64 container may stand in for an x86_64 hosted job is the owner's decision.
+
 Incompatibility is detected before a merge command is printed: when the gate waived hosted jobs and the runner would be the executor but the repository's allowlist entry lacks `local_equivalent_ci`, `check` refuses with `RUNNER_CI_POLICY_INCOMPATIBLE` (resolver `owner_enrolls_local_equivalent_ci`). Repositories that enrolled `local_equivalent_ci` with `required_local_checks` (Circinus, circinus-sdk, Local Agent) follow the new route; repositories with an exact-name mapping keep it.
 
 GitHub reports `mergeStateStatus` UNSTABLE while a non-required check has failed. When the billing waiver covers every failed check and nothing is pending, the gate treats that UNSTABLE as explained (`facts.merge_state`) and does not refuse on it; any other merge state (BLOCKED, DIRTY, BEHIND, unrecognized) and any failure the waiver does not cover still refuse.
