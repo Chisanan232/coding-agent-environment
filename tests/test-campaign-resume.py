@@ -596,5 +596,100 @@ class Engine(unittest.TestCase):
         self.assertEqual((self.dir / 'receipts.jsonl.1').stat().st_size, cr.MAX_LOG_BYTES + 1)
 
 
+HEAD40 = 'a' * 40
+CI_EVENT = {'id': 'ci0-76', 'kind': 'ci_complete', 'repo': 'Chisanan232/coding-agent-environment', 'number': 76, 'head': HEAD40}
+CI_KEY = 'ci_complete:Chisanan232/coding-agent-environment#76@' + HEAD40
+
+
+class CiComplete(unittest.TestCase):
+    """SPE-260: a finished CI run (pass or fail) at the awaited head resumes the waiting session; nothing else does."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name) / 'campaigns'
+        self.addCleanup(self.tmp.cleanup)
+        self.calls = []
+        which = mock.patch.object(cr.shutil, 'which', return_value='/usr/local/bin/claude')
+        which.start()
+        self.addCleanup(which.stop)
+        self.open = lambda repo, number: 'OPEN'
+
+    def runner(self):
+        def run(argv, cwd, timeout, log_path, on_start=None):
+            self.calls.append((argv, cwd, timeout))
+            return {'outcome': 'exited', 'code': 0}
+        return run
+
+    def tick(self, ci=None, **kw):
+        kw.setdefault('now', NOW)
+        return cr.tick(self.dir, kw['now'], True, self.open, lambda weight: True, self.runner(),
+                       age=lambda session, at: 3600, ci_state=ci or (lambda repo, number, head: 'COMPLETE'))
+
+    def test_a_finished_run_resumes_once_and_is_consumed(self):
+        make(self.dir, cwd=self.tmp.name, events=[dict(CI_EVENT)])
+        self.assertEqual(self.tick(), ['spe-108'])
+        self.assertEqual(cr.load(self.dir, 'spe-108')['consumed'], [CI_KEY])
+        self.assertEqual(self.tick(now=NOW + timedelta(days=2)), [])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_pending_or_unreadable_checks_do_not_resume(self):
+        make(self.dir, cwd=self.tmp.name, events=[dict(CI_EVENT)])
+        for state in ('PENDING', None):
+            self.assertEqual(self.tick(ci=lambda repo, number, head, s=state: s), [])
+        self.assertEqual(self.calls, [])
+
+    def test_a_moved_head_resumes_because_the_awaited_result_is_superseded(self):
+        make(self.dir, cwd=self.tmp.name, events=[dict(CI_EVENT)])
+        self.assertEqual(self.tick(ci=lambda repo, number, head: 'HEAD_MOVED'), ['spe-108'])
+
+    def test_the_event_is_validated(self):
+        for bad in (dict(CI_EVENT, head='abc'), dict(CI_EVENT, head=HEAD40.upper()), dict(CI_EVENT, number=True),
+                    dict(CI_EVENT, repo='a/b;x'), {k: v for k, v in CI_EVENT.items() if k != 'head'}):
+            with self.assertRaises(cr.CheckpointError):
+                cr.validate_event(bad)
+
+    def test_the_cli_registers_a_ci_event(self):
+        out = io.StringIO()
+        argv = ['register', '--campaign', 'c1', '--session-id', SESSION, '--cwd', self.tmp.name,
+                '--ci-complete', 'Chisanan232/coding-agent-environment#76@' + HEAD40]
+        with mock.patch.object(cr, 'resumer_loaded', return_value=True), redirect_stdout(out):
+            self.assertEqual(cr.run(argv, directory=self.dir, now=NOW), 0)
+        self.assertEqual(cr.load(self.dir, 'c1')['events'][0]['kind'], 'ci_complete')
+
+
+class GhCiState(unittest.TestCase):
+    def state(self, payload, code=0):
+        done = mock.Mock(returncode=code, stdout=json.dumps(payload) if payload is not None else 'not json')
+        with mock.patch.object(cr.subprocess, 'run', return_value=done) as run:
+            result = cr.gh_ci_state('Chisanan232/r', 7, HEAD40)
+        self.assertEqual(run.call_args.kwargs['stdin'], subprocess.DEVNULL)
+        return result
+
+    def test_classification(self):
+        run = lambda status: {'__typename': 'CheckRun', 'status': status}
+        ctx = lambda state: {'__typename': 'StatusContext', 'state': state}
+        cases = [
+            ({'headRefOid': HEAD40, 'statusCheckRollup': [run('COMPLETED'), ctx('FAILURE')]}, 'COMPLETE'),
+            ({'headRefOid': HEAD40, 'statusCheckRollup': [run('COMPLETED'), run('IN_PROGRESS')]}, 'PENDING'),
+            ({'headRefOid': HEAD40, 'statusCheckRollup': [ctx('PENDING')]}, 'PENDING'),
+            ({'headRefOid': HEAD40, 'statusCheckRollup': []}, 'PENDING'),
+            ({'headRefOid': 'b' * 40, 'statusCheckRollup': [run('IN_PROGRESS')]}, 'HEAD_MOVED'),
+            ({'headRefOid': HEAD40, 'statusCheckRollup': None}, None),
+            ({'headRefOid': HEAD40, 'statusCheckRollup': ['x']}, None),
+            ({'statusCheckRollup': []}, None),
+            ({'headRefOid': '', 'statusCheckRollup': [run('COMPLETED')]}, None),
+            ({'headRefOid': 'garbage', 'statusCheckRollup': [run('COMPLETED')]}, None),
+        ]
+        for payload, expected in cases:
+            with self.subTest(payload=payload):
+                self.assertEqual(self.state(payload), expected)
+        self.assertIsNone(self.state(None))
+        self.assertIsNone(self.state({}, code=1))
+
+    def test_gh_failure_is_unreadable_never_complete(self):
+        with mock.patch.object(cr.subprocess, 'run', side_effect=OSError()):
+            self.assertIsNone(cr.gh_ci_state('Chisanan232/r', 7, HEAD40))
+
+
 if __name__ == '__main__':
     unittest.main()

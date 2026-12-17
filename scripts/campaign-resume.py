@@ -142,6 +142,13 @@ def validate_event(event):
             raise CheckpointError('pr_merged needs repo owner/name')
         if not isinstance(event.get('number'), int) or isinstance(event['number'], bool) or event['number'] < 1:
             raise CheckpointError('pr_merged needs a positive integer number')
+    elif kind == 'ci_complete':
+        if not isinstance(event.get('repo'), str) or not REPO_RE.match(event['repo']):
+            raise CheckpointError('ci_complete needs repo owner/name')
+        if not isinstance(event.get('number'), int) or isinstance(event['number'], bool) or event['number'] < 1:
+            raise CheckpointError('ci_complete needs a positive integer number')
+        if not isinstance(event.get('head'), str) or not re.fullmatch(r'[0-9a-f]{40}', event['head']):
+            raise CheckpointError('ci_complete needs the 40-hex head the checks are for')
     elif kind == 'file_exists':
         path = event.get('path')
         if not isinstance(path, str) or not os.path.isabs(path) or '\0' in path or '/../' in path + '/':
@@ -160,6 +167,8 @@ def event_key(event):
     """Content identity of an event: the same wait re-declared is the same key, a different wait is not."""
     if event['kind'] == 'pr_merged':
         return 'pr_merged:%s#%d' % (event['repo'], event['number'])
+    if event['kind'] == 'ci_complete':
+        return 'ci_complete:%s#%d@%s' % (event['repo'], event['number'], event['head'])
     if event['kind'] == 'file_exists':
         return 'file_exists:%s' % event['path']
     return 'not_before:%s' % event['at']
@@ -278,6 +287,39 @@ def gh_pr_state(repo, number):
     return done.stdout.strip() if done.returncode == 0 else None
 
 
+TERMINAL_CHECK_STATES = {'SUCCESS', 'FAILURE', 'ERROR'}
+
+
+def gh_ci_state(repo, number, head):
+    """COMPLETE when every check of the PR at `head` has finished (pass or fail: the session decides what a failure means),
+    HEAD_MOVED when the PR head is no longer `head` (the awaited result is superseded), PENDING while any check runs or none
+    exists yet, None when GitHub cannot be read. Never a guess."""
+    try:
+        done = subprocess.run(['gh', 'pr', 'view', str(number), '--repo', repo, '--json', 'headRefOid,statusCheckRollup'],
+                              capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+        data = json.loads(done.stdout) if done.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get('headRefOid'), str) \
+            or not re.fullmatch(r'[0-9a-f]{40}', data['headRefOid']):
+        return None
+    if data['headRefOid'] != head:
+        return 'HEAD_MOVED'
+    rollup = data.get('statusCheckRollup')
+    if not isinstance(rollup, list):
+        return None
+    if not rollup:
+        return 'PENDING'
+    for check in rollup:
+        if not isinstance(check, dict):
+            return None
+        finished = check.get('status') == 'COMPLETED' if check.get('__typename') == 'CheckRun' \
+            else check.get('state') in TERMINAL_CHECK_STATES
+        if not finished:
+            return 'PENDING'
+    return 'COMPLETE'
+
+
 def admission_admits(weight):
     """Fail closed: only an explicit exit 0 from the admission adapter admits."""
     script = Path(__file__).with_name('disk-admission.py')
@@ -344,7 +386,7 @@ def _blocker(record, clock, age):
     return 'session_active' if seconds < MIN_IDLE_S else None
 
 
-def _observe(directory, name, record, clock, pr_state):
+def _observe(directory, name, record, clock, pr_state, ci_state=gh_ci_state):
     """Evaluate events with no lock held (gh can take 20 s per event). State is monotonic, so _commit re-checks."""
     hit, unreadable = [], False
     for event in record['events']:
@@ -356,6 +398,11 @@ def _observe(directory, name, record, clock, pr_state):
             unreadable = unreadable or state is None
             if state == 'MERGED':
                 hit.append(key)
+        elif event['kind'] == 'ci_complete':
+            state = ci_state(event['repo'], event['number'], event['head'])
+            unreadable = unreadable or state is None
+            if state in ('COMPLETE', 'HEAD_MOVED'):
+                hit.append(key)
         elif event['kind'] == 'file_exists':
             if os.path.isfile(event['path']):
                 hit.append(key)
@@ -364,7 +411,7 @@ def _observe(directory, name, record, clock, pr_state):
     return hit, unreadable
 
 
-def _screen(directory, name, clock, pr_state, admit, age):
+def _screen(directory, name, clock, pr_state, admit, age, ci_state=gh_ci_state):
     """Phase A and B: cheap checks under the lock, slow checks outside it. Returns (hit ids, blocker) or None."""
     with campaign_lock(directory, name):
         try:
@@ -381,7 +428,7 @@ def _screen(directory, name, clock, pr_state, admit, age):
             receipt(directory, now, name, 'crash_recovered', session_id=record['session_id'])
         if record['next_attempt_after'] and parse_utc(record['next_attempt_after']) > now:
             return None
-    hit, unreadable = _observe(directory, name, record, clock, pr_state)
+    hit, unreadable = _observe(directory, name, record, clock, pr_state, ci_state)
     if unreadable:
         # Rate-limited: a launchd job with no usable `gh` must be visible, not silent.
         with campaign_lock(directory, name):
@@ -483,7 +530,8 @@ def reset(directory, name, now):
         receipt(directory, now, name, 'operator_reset')
 
 
-def tick(directory, now, execute, pr_state=gh_pr_state, admit=admission_admits, runner=run_claude, age=session_age):
+def tick(directory, now, execute, pr_state=gh_pr_state, admit=admission_admits, runner=run_claude, age=session_age,
+         ci_state=gh_ci_state):
     """One pass over every checkpoint. `now` is a datetime or a zero-argument clock. No model call except the resume."""
     clock = now if callable(now) else (lambda: now)
     started = []
@@ -492,7 +540,7 @@ def tick(directory, now, execute, pr_state=gh_pr_state, admit=admission_admits, 
         if not NAME_RE.match(name):
             continue
         try:
-            screened = _screen(directory, name, clock, pr_state, admit, age)
+            screened = _screen(directory, name, clock, pr_state, admit, age, ci_state)
             plan = _commit(directory, name, *screened, execute, clock, age) if screened else None
             if plan:
                 started.append(name)
@@ -550,6 +598,8 @@ def build_parser():
     reg.add_argument('--session-id', required=True)
     reg.add_argument('--cwd', required=True)
     reg.add_argument('--pr-merged', action='append', default=[], metavar='OWNER/REPO#N')
+    reg.add_argument('--ci-complete', action='append', default=[], metavar='OWNER/REPO#N@HEAD40',
+                     help='every check of the PR at this head has finished (pass or fail), or the head moved')
     reg.add_argument('--file-exists', action='append', default=[], metavar='ABS_PATH', help='operator-done marker or QA artifact')
     reg.add_argument('--not-before', action='append', default=[], metavar='YYYY-MM-DDTHH:MM:SSZ')
     reg.add_argument('--max-resumes', type=int, default=DEFAULT_MAX_RESUMES)
@@ -574,6 +624,12 @@ def parse_events(args):
             raise CheckpointError('--pr-merged needs OWNER/REPO#N')
         events.append({'id': 'pr%d-%s' % (index, match.group(2)), 'kind': 'pr_merged',
                        'repo': match.group(1), 'number': int(match.group(2))})
+    for index, spec in enumerate(args.ci_complete):
+        match = re.match(r'^([^#]+)#(\d+)@([0-9a-f]{40})$', spec)
+        if not match:
+            raise CheckpointError('--ci-complete needs OWNER/REPO#N@HEAD40')
+        events.append({'id': 'ci%d-%s' % (index, match.group(2)), 'kind': 'ci_complete',
+                       'repo': match.group(1), 'number': int(match.group(2)), 'head': match.group(3)})
     for index, path in enumerate(args.file_exists):
         events.append({'id': 'file%d' % index, 'kind': 'file_exists', 'path': path})
     for index, at in enumerate(args.not_before):
