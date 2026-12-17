@@ -12,7 +12,7 @@ dependency-frontier changes and has no PR-merge, file or time events yet, so PR-
 no automatic resumer until those events are contributed: resume them manually). This script is **not** deployed as a second launchd resume service:
 do not install the `plist` output, and do not register a campaign here that is also enrolled
 there, because two resume owners can resume the same session twice. This engine stays as a
-tested reference for event kinds (`pr_merged`, `file_exists`, `not_before`), content-keyed
+tested reference for event kinds (`pr_merged`, `ci_complete`, `file_exists`, `not_before`), content-keyed
 deduplication and receipt rotation that can be contributed to the coordinator; SPE-111 tracks
 that. The coordinator's liveness check (`claude agents --json`) is stronger than the transcript
 mtime guard described below, which is only a heuristic.
@@ -34,7 +34,7 @@ mtime guard described below, which is only a heuristic.
 
 ## Events
 
-`--pr-merged owner/repo#N` (authoritative `gh pr view` state), `--not-before <UTC>`,
+`--pr-merged owner/repo#N` (authoritative `gh pr view` state), `--ci-complete owner/repo#N@<40-hex head>` (every check of the PR at that head has finished, pass or fail, or the head moved; no checks yet is still pending; an unreadable GitHub never counts; the resumed session decides what a failure means; it reports the checks that exist now, so a check GitHub has not created yet, such as a later `workflow_run`, is not waited for, SPE-260), `--not-before <UTC>`,
 `--file-exists <abs path>` (operator-done marker or QA artifact). A campaign is
 woken when ANY registered event fires, so one blocked dependency cannot freeze it;
 the resumed agent registers what it still waits for.
@@ -111,7 +111,7 @@ Checkpoints and receipts under `~/.cache/coding-agent-environment/campaigns/` ar
 | Ticket item | MVP |
 |---|---|
 | Checkpoint per campaign, atomic, 0600 | Done. Holds session, cwd, events, budget, lease. The ticket DAG, owners and SHAs are NOT stored; the resumed agent re-reads live state from Jira and GitHub. |
-| Events: PR merged, marker file, QA artifact path | Done (`pr_merged`, `file_exists`, `not_before`). Admission-tier and ticket-state events are deferred. |
+| Events: PR merged, marker file, QA artifact path | Done (`pr_merged`, `ci_complete`, `file_exists`, `not_before`). Admission-tier and ticket-state events are deferred. |
 | Lock, lease, duplicate prevention, one reclaim with audit | Done. |
 | Bounded `claude --resume -p`, no permission bypass | Done. One attempt per event, lifetime budget plus cooldown (stricter than N per day). |
 | Heavy-lane reservation and queue | Queue store, FIFO grant, claim with revalidation and release evidence exist in `disk-admission.py queue`/`run --queue-id` (SPE-111, see STORAGE-INTEGRATION); automatic resume is NOT wired: resuming the owning session is an explicit handoff, and heavy automatic resumes stay refused. |
