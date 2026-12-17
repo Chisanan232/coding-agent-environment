@@ -2257,5 +2257,55 @@ class ReviewerRoleIdentity(unittest.TestCase):
         self.assertEqual(omg.allowlist_reviewer_reasons("/nonexistent-home", "Chisanan232/r", {"reviewer": self.CODEX}), [])
 
 
+
+class CiUnavailableRunnerPolicy(unittest.TestCase):
+    """SPE-259: the gate and the runner apply one eligibility policy for billing-blocked hosted jobs."""
+
+    WAIVED = {"ci_unavailable_checks": [{"name": "test (macos-latest)", "conclusion": "FAILURE", "job_id": "92", "reason": "billing"}]}
+
+    def home_with(self, cfg, installed=True):
+        import os, stat, tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = tmp.name
+        os.makedirs(os.path.join(home, ".claude", "bin"))
+        with open(os.path.join(home, omg.ALLOWLIST_REL), "w") as fh:
+            json.dump({"repos": {"horonomy/circinus": cfg}}, fh)
+        if installed:
+            runner = os.path.join(home, omg.RUNNER_REL)
+            with open(runner, "w") as fh:
+                fh.write("#!/bin/sh\n")
+            os.chmod(runner, stat.S_IRWXU)
+        return home
+
+    def test_waiver_the_runner_cannot_honour_is_refused_before_a_merge_command_is_printed(self):
+        home = self.home_with({"required_checks": ["ci"], "reviewers": ["claude-independent-agent"]})
+        reasons = omg.runner_reviewer_reasons(home, "horonomy/circinus", self.WAIVED)
+        self.assertEqual(len(reasons), 1)
+        self.assertTrue(reasons[0].startswith("RUNNER_CI_POLICY_INCOMPATIBLE"), reasons)
+        self.assertIn("test (macos-latest)", reasons[0])
+
+    def test_enrolled_local_equivalent_ci_and_the_other_paths_are_not_affected(self):
+        enrolled = self.home_with({"required_checks": [], "reviewers": ["claude-independent-agent"], "local_equivalent_ci": True,
+                                   "required_local_checks": ["pytest"]})
+        self.assertEqual(omg.runner_reviewer_reasons(enrolled, "horonomy/circinus", self.WAIVED), [])
+        plain = self.home_with({"required_checks": ["ci"], "reviewers": ["claude-independent-agent"]})
+        self.assertEqual(omg.runner_reviewer_reasons(plain, "horonomy/circinus", {}), [])                          # no waived checks
+        self.assertEqual(omg.runner_reviewer_reasons(plain, "horonomy/circinus", {**self.WAIVED, "standing_admin_merge": True}), [])
+        self.assertEqual(omg.runner_reviewer_reasons(plain, "other/repo", self.WAIVED), [])                        # not enrolled
+        bare = self.home_with({"required_checks": ["ci"], "reviewers": ["claude-independent-agent"]}, installed=False)
+        self.assertEqual(omg.runner_reviewer_reasons(bare, "horonomy/circinus", self.WAIVED), [])                  # direct gh path
+
+    def test_the_reason_is_an_ask_with_a_named_resolver(self):
+        self.assertEqual(omg.REASON_TABLE["RUNNER_CI_POLICY_INCOMPATIBLE"][:2], (omg.ASK, "owner_enrolls_local_equivalent_ci"))
+
+    def test_gate_and_runner_share_the_billing_text_and_sibling_pattern(self):
+        import importlib.util, pathlib
+        spec = importlib.util.spec_from_file_location("omr_for_parity", pathlib.Path(omg.__file__).with_name("owner-merge-runner.py"))
+        omr = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(omr)
+        self.assertEqual(omr.BILLING_TEXT, omg.BILLING_TEXT)
+        self.assertEqual(omr.SIBLING_CANCEL_RE.pattern, omg.SIBLING_CANCEL_RE.pattern)
+
 if __name__ == "__main__":
     unittest.main()
