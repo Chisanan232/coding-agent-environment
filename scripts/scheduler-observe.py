@@ -8,6 +8,10 @@ fingerprint of MATERIAL state, compares it with the previous fingerprint and pri
   QUIET                routine churn (claims, releases, cancels, an unconfirmed first error, the first baseline)
   CHANGE: <delta>      a new failure, a recovery or a decision-relevant fact; the caller should tell the owner once
 
+A queue that is stalled (the admission monitor's own `stalled` verdict, for example on the disk floor) is material even though no queue
+event changes: the start of a stall, a change of its cause, its end and each time it passes 1 h, 6 h and 24 h are reported once each.
+Silence from this tool therefore means "no new decision-relevant fact", never "the queue is healthy"; read the monitor status for health.
+
 Material state: live claimed ids, backfill and cap-refusal counts, the monitor's mode and incident ids, the supervisor's telegram
 status and open incident refs, provider-maintenance presence and the open scheduler PR numbers. Volatile counters (poll batches,
 timestamps, free-space jitter) never enter the fingerprint. The tool only reads: the scheduler queue, the monitor status and the
@@ -41,6 +45,7 @@ SCHEMA = 1
 MAX_JSON_BYTES = 4 << 20
 DEFAULT_TAIL_BYTES = 8 << 20
 LIVE_END = ("released", "expired", "cancelled")
+STALL_STEPS = ((3600, "1h"), (21600, "6h"), (86400, "24h"))     # a lasting stall is restated once per step, never per run
 SAFE = re.compile(r"[^A-Za-z0-9 :,.;_#>()+-]")
 
 
@@ -136,7 +141,13 @@ def observe_monitor(path):
     incidents = data.get("handoff_incidents") if isinstance(data.get("handoff_incidents"), list) else []
     open_ids = sorted(i["id"] for i in incidents if isinstance(i, dict) and isinstance(i.get("id"), str) and not i.get("resolved_at"))
     resolved = sorted(i["id"] for i in incidents if isinstance(i, dict) and isinstance(i.get("id"), str) and i.get("resolved_at"))
-    return {"mode": "act" if acting else "observe", "open_handoff": open_ids, "resolved_handoff": resolved}
+    stalled = data.get("stalled") is True
+    cause = data.get("primary") if isinstance(data.get("primary"), str) else "unknown"
+    seconds = data.get("stalled_for_s")
+    number = isinstance(seconds, (int, float)) and not isinstance(seconds, bool)
+    level = sum(1 for limit, _ in STALL_STEPS if number and seconds >= limit) if stalled else 0
+    return {"mode": "act" if acting else "observe", "open_handoff": open_ids, "resolved_handoff": resolved,
+            "stalled": stalled, "stall_cause": (clean(cause, 40) or "unknown") if stalled else "", "stall_level": level}
 
 
 def observe_supervisor(state_dir):
@@ -182,7 +193,8 @@ VALIDATORS = {
     "queue": lambda v: isinstance(v, dict) and _strs(v.get("claimed")) and _strs(v.get("backfilled_claimed"))
     and all(_int(v.get(k)) for k in ("backfill_events", "cap_refusals", "floor_only_grants")),
     "monitor": lambda v: isinstance(v, dict) and v.get("mode") in ("observe", "act") and _strs(v.get("open_handoff"))
-    and _strs(v.get("resolved_handoff")),
+    and _strs(v.get("resolved_handoff")) and isinstance(v.get("stalled", False), bool)
+    and isinstance(v.get("stall_cause", ""), str) and _int(v.get("stall_level", 0)),
     "supervisor": lambda v: isinstance(v, dict) and isinstance(v.get("telegram"), str) and _strs(v.get("open_incidents"))
     and isinstance(v.get("provider_maintenance"), bool),
     "prs": lambda v: isinstance(v, list) and all(_int(n) for n in v),
@@ -217,6 +229,16 @@ def delta(old, new):
     if om is not None and nm is not None:
         if om["mode"] != nm["mode"]:
             notify.append(f"monitor mode {om['mode']}->{nm['mode']}")
+        was, now = om.get("stalled", False), nm.get("stalled", False)
+        if now and not was:
+            notify.append(f"queue stalled on {nm['stall_cause']}")
+        elif was and not now:
+            notify.append("queue stall cleared")
+        elif now:
+            if om.get("stall_cause") != nm.get("stall_cause"):
+                notify.append(f"queue stall cause {om.get('stall_cause')}->{nm['stall_cause']}")
+            if nm.get("stall_level", 0) > om.get("stall_level", 0):
+                notify.append(f"queue stall continues over {STALL_STEPS[nm['stall_level'] - 1][1]}")
         if om["open_handoff"] != nm["open_handoff"] or om["resolved_handoff"] != nm["resolved_handoff"]:
             quiet.append("monitor handoff incidents changed")
     os_, ns = old.get("supervisor"), new.get("supervisor")
@@ -304,7 +326,9 @@ def run(args, pr_provider=gh_prs):
         save_state(args.state, merged, stored_errors)
     except Exception as exc:
         failure = failure or type(exc).__name__
-    if previous is None:
+    if previous is None and merged.get("monitor", {}).get("stalled"):
+        notify.append(f"queue stalled on {merged['monitor']['stall_cause']}")   # a stall already in progress at the first baseline
+    if previous is None and not notify:
         line = "QUIET"
     elif notify:
         line = clean("CHANGE: " + "; ".join(notify + quiet))
