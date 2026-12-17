@@ -37,6 +37,7 @@ class Observe(unittest.TestCase):
         self.receipts = []
         self.prs = [229, 227]
         self.pr_error = False
+        self.monitor_extra = {}
         self.write_all(telegram="running", incidents=[], handoff=[], mode_actions=[])
 
     # -- fixtures ------------------------------------------------------------------------------------
@@ -46,7 +47,7 @@ class Observe(unittest.TestCase):
 
     def write_all(self, telegram="running", incidents=(), handoff=(), mode_actions=(), provider=False, poll=1):
         (self.queue / "receipts.jsonl").write_text("\n".join(json.dumps(r) for r in self.receipts) + ("\n" if self.receipts else ""))
-        self.monitor.write_text(json.dumps({"actions": list(mode_actions), "handoff_incidents": list(handoff)}))
+        self.monitor.write_text(json.dumps({"actions": list(mode_actions), "handoff_incidents": list(handoff), **self.monitor_extra}))
         (self.sup / "telegram-health.json").write_text(json.dumps({"status": telegram, "completed_poll_batches": poll}))
         (self.sup / "incident-status.json").write_text(json.dumps(
             {"open_incidents": [{"incident_ref": r, "message_id": "9"} for r in incidents]}))
@@ -141,6 +142,42 @@ class Observe(unittest.TestCase):
         self.assertEqual(self.run_once(), "CHANGE: new open PR #321")
         self.prs = [229, 227]
         self.assertEqual(self.run_once(), "QUIET")
+
+    def stall(self, seconds, cause="disk-floor"):
+        self.monitor_extra = {"stalled": True, "primary": cause, "stalled_for_s": seconds}
+        self.write_all()
+
+    def test_a_queue_stall_is_reported_once_then_per_duration_step_and_when_it_clears(self):
+        self.run_once()
+        self.stall(60)
+        self.assertEqual(self.run_once(), "CHANGE: queue stalled on disk-floor")
+        self.stall(600)
+        self.assertEqual(self.run_once(), "NO_CHANGE")                              # a lasting stall is not restated every run
+        self.stall(4361)
+        self.assertEqual(self.run_once(), "CHANGE: queue stall continues over 1h")
+        self.stall(4400)
+        self.assertEqual(self.run_once(), "NO_CHANGE")
+        self.stall(90000)
+        self.assertEqual(self.run_once(), "CHANGE: queue stall continues over 24h")
+        self.stall(90001, cause="memory")
+        self.assertEqual(self.run_once(), "CHANGE: queue stall cause disk-floor->memory")
+        self.monitor_extra = {}
+        self.write_all()
+        self.assertEqual(self.run_once(), "CHANGE: queue stall cleared")
+
+    def test_a_stall_already_present_at_the_first_baseline_is_not_hidden_as_quiet(self):
+        self.stall(4361)
+        self.assertEqual(self.run_once(), "CHANGE: queue stalled on disk-floor")
+        self.assertEqual(self.run_once(), "NO_CHANGE")
+
+    def test_a_state_file_written_before_stall_fields_existed_is_still_accepted(self):
+        self.run_once()
+        state = json.loads(Path(self.state_arg).read_text())
+        for key in ("stalled", "stall_cause", "stall_level"):
+            state["fingerprint"]["monitor"].pop(key, None)
+        Path(self.state_arg).write_text(json.dumps(state))
+        os.chmod(self.state_arg, 0o600)
+        self.assertEqual(self.run_once(), "NO_CHANGE")
 
     def test_monitor_handoff_incident_changes_alone_are_quiet(self):
         self.run_once()
