@@ -462,8 +462,9 @@ def valid_hosted_equivalents(eq, local_equivalent_ci, required_local):
                 and set(spec) == {"checks", "platform"} and spec["platform"] in EXEC_PLATFORMS):
             return False
         checks = spec["checks"]
-        if not (isinstance(checks, list) and checks and len(set(checks)) == len(checks)
-                and all(isinstance(c, str) and c.strip() and c == c.strip() and c in required_local for c in checks)):
+        if not (isinstance(checks, list) and checks
+                and all(isinstance(c, str) and c.strip() and c == c.strip() and c in required_local for c in checks)
+                and len(set(checks)) == len(checks)):
             return False
         if hosted_label_platforms(name) - {spec["platform"]}:
             return False
@@ -514,13 +515,16 @@ def repo_config(allow, repo):
     ok = ok and valid_hosted_equivalents(equivalents, lci, rlc)
     ok = ok and isinstance(age, int) and not isinstance(age, bool) and 1 <= age <= MAX_EVIDENCE_AGE_HOURS
     ok = ok and not (signed and key_file is None)
+    # A platform claim in unsigned evidence could be written by anyone who can write the file; the recorder's probe protects only
+    # evidence the recorder produced, so a mapping needs the signature that binds the file to the key holder.
+    ok = ok and not (equivalents and not signed)
     if not ok:
         raise Refused(["allowlist config for repo is invalid (needs a non-empty reviewers list and a non-empty required_checks list (which may be empty only when "
                        "required_local_checks is non-empty and require_server_side_protection is not false; local_gate_only is valid only with "
                        "required_checks [], required_local_checks, require_server_side_protection true, "
                        "protection_capability server-enforced and local_equivalent_ci true); "
                        "booleans must be booleans; max_evidence_age_hours 1-%d; require_signed_evidence needs an "
-                       "evidence_key_file)" % MAX_EVIDENCE_AGE_HOURS])
+                       "evidence_key_file; hosted_equivalents needs require_signed_evidence)" % MAX_EVIDENCE_AGE_HOURS])
     return {"required_checks": list(cfg["required_checks"]), "reviewers": list(cfg["reviewers"]),
             "require_server_side_protection": prot, "accept_bypass_actors": bypass,
             "max_evidence_age_hours": age, "require_signed_evidence": signed, "local_equivalent_ci": lci,
@@ -1104,8 +1108,8 @@ def hosted_platform_problem(name, platform=None):
     have = HOST_PLATFORM if platform is None else platform
     low = name.lower()
     for label, plat in HOSTED_PLATFORMS:
-        if label in low:
-            return None if have.startswith(plat) else f"hosted job {name} targets {label}, local evidence is from {have}"
+        if label in low and not have.startswith(plat):   # every label counts: a matrix name naming two platforms needs both covered
+            return f"hosted job {name} targets {label}, local evidence is from {have}"
     return None
 
 
@@ -1140,12 +1144,16 @@ def recorded_platform(local, name):
 def local_covers(cfg, local, name, by_set):
     """Whether this head's local evidence may stand in for the hosted check `name` (hosted-side proof is separate).
     1. An owner-approved hosted_equivalents entry (SPE-259) decides alone, with no fall-through to the routes below: every mapped
-       local check must be present, passing (load_evidence) and must have recorded exactly the required execution platform.
+       local check must be present, passing (load_evidence) and must have recorded exactly the required execution platform
+       (signed evidence is required for such a repository, see repo_config).
     2. Otherwise the evidence lists a check of the same name, or the repository enrolled required_local_checks. Either way a hosted
        job whose OS label the evidence platform cannot cover is not covered: a macOS run never covers an ubuntu job."""
     spec = cfg.get("hosted_equivalents", {}).get(name)
     if spec is not None:
-        return all(c in local and recorded_platform(local, c) == spec["platform"] for c in spec["checks"])
+        # An explicit recorded platform is required: unlike the unmapped routes there is no host fallback, so legacy or
+        # unlabelled evidence never counts as proof of the mapped platform.
+        platforms = getattr(local, "platforms", {})
+        return all(c in local and platforms.get(c) == spec["platform"] for c in spec["checks"])
     if name in local:
         return not hosted_platform_problem(name, recorded_platform(local, name))
     return by_set and not hosted_platform_problem(name)

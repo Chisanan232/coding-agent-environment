@@ -2233,15 +2233,30 @@ class HostedEquivalents(Base):
         cfg = dict(local_equivalent_ci=True, required_checks=[], required_local_checks=["ruff", self.LINUX],
                    hosted_equivalents={CIRC_UBU: {"checks": [self.LINUX], "platform": "linux"}})
         cfg.update(over)
-        self.allow.write_text(json.dumps(allow_doc(**cfg)))
+        doc = allow_doc(**cfg)
+        doc["evidence_key_file"] = self.key_file
+        self.allow.write_text(json.dumps(doc))
+
+    KEY = b"SYNTHETIC-TEST-KEY-0123456789abcdef-NOT-A-SECRET"
 
     def setUp(self):
         super().setUp()
         patch = mock.patch.object(omr, "HOST_PLATFORM", "darwin")
         patch.start()
         self.addCleanup(patch.stop)
+        keys = self.tmp_real / "keys"
+        keys.mkdir(mode=0o700)
+        self.key_file = str(keys / "evidence.key")
+        pathlib.Path(self.key_file).write_bytes(self.KEY)
+        os.chmod(self.key_file, 0o600)
         self.policy()
         self.write_evidence(local_ci=self.lc())
+
+    def write_evidence(self, **over):
+        super().write_evidence(**over)
+        ev = json.loads(self.evidence.read_text())
+        ev["hmac"] = omr.evidence_mac(self.KEY, ev)
+        self.evidence.write_text(json.dumps(ev))
 
     def gh(self, verdict="FAILURE", jobs=None, **kw):
         row = {"__typename": "CheckRun", "name": CIRC_UBU, "status": "COMPLETED", "conclusion": verdict,
@@ -2322,6 +2337,33 @@ class HostedEquivalents(Base):
         for label, eq in bad.items():
             with self.subTest(label):
                 self.policy(hosted_equivalents=eq)
+                code, rec = self.go(self.gh())
+                self.assertEqual(code, omr.EXIT_REFUSED, rec)
+                self.assertIn("allowlist config for repo is invalid", " | ".join(rec["reasons"]))
+
+    def test_a_mapping_needs_signed_evidence_and_unsigned_evidence_is_refused(self):
+        self.policy(require_signed_evidence=False)
+        code, rec = self.go(self.gh())
+        self.assertEqual(code, omr.EXIT_REFUSED, rec)
+        self.assertIn("allowlist config for repo is invalid", " | ".join(rec["reasons"]))
+        self.policy()
+        ev = json.loads(self.evidence.read_text())
+        ev["local_ci"]["checks"][1]["platform"] = "linux"
+        ev["local_ci"]["checks"][0]["platform"] = "linux"   # tampering after signing
+        self.evidence.write_text(json.dumps(ev))
+        code, rec = self.go(self.gh())
+        self.assertEqual(code, omr.EXIT_REFUSED, rec)
+        self.assertIn("signature", " | ".join(rec["reasons"]))
+
+    def test_a_matrix_name_naming_several_platforms_needs_all_of_them_covered(self):
+        self.assertIsNotNone(omr.hosted_platform_problem("test (ubuntu-latest, macos-latest)", "darwin"))
+        self.assertIsNotNone(omr.hosted_platform_problem("test (ubuntu-latest, macos-latest)", "linux"))
+        self.assertIsNone(omr.hosted_platform_problem("test (macos-latest)", "darwin"))
+
+    def test_malformed_check_names_in_a_mapping_refuse_without_a_crash(self):
+        for checks in ([["x"]], [{}], [1], [None]):
+            with self.subTest(checks=checks):
+                self.policy(hosted_equivalents={CIRC_UBU: {"checks": checks, "platform": "linux"}})
                 code, rec = self.go(self.gh())
                 self.assertEqual(code, omr.EXIT_REFUSED, rec)
                 self.assertIn("allowlist config for repo is invalid", " | ".join(rec["reasons"]))
