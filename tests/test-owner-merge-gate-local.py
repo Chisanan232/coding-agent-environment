@@ -262,5 +262,62 @@ class Scenarios(unittest.TestCase):
                 omg.evidence_line(*bad)
 
 
+
+
+# SPE-259: declared execution platform in the trust file and the recorder record.
+PLAT_REPO = "Chisanan232/r"
+
+
+def plat_trust(*checks):
+    return {"schema": 1, "repos": {PLAT_REPO: {"checks": list(checks)}}}
+
+
+def plat_command(**over):
+    c = {"name": "linux-test", "argv": ["/opt/owner/linux-check.sh"], "exit_code": 0, "started_at": "2026-12-17T10:00:00Z",
+         "finished_at": "2026-12-17T10:01:00Z", "log_sha256": "a" * 64}
+    c.update(over)
+    return c
+
+
+def plat_record(*commands):
+    return {"schema": 1, "repo": PLAT_REPO, "pr": 7, "base": "main", "base_sha": "b" * 40, "head": "c" * 40, "env": {},
+            "context": {"PULL_BRANCH": "x", "PR_TITLE": "y", "GIT_BASE": "b" * 40}, "commands": list(commands)}
+
+
+class PlatformTrustFile(unittest.TestCase):
+    def test_a_declared_platform_is_loaded_per_check(self):
+        entry = omg.load_local_first(plat_trust({"name": "linux-test", "argv": ["/opt/owner/linux-check.sh"], "platform": "linux"},
+                                           {"name": "ruff", "argv": ["ruff", "check"]}))[PLAT_REPO.lower()]
+        self.assertEqual(entry["platforms"], {"linux-test": "linux"})
+        self.assertEqual([n for n, _ in entry["checks"]], ["linux-test", "ruff"])
+
+    def test_no_declared_platform_leaves_the_entry_and_recipe_unchanged(self):
+        entry = omg.load_local_first(plat_trust({"name": "ruff", "argv": ["ruff", "check"]}))[PLAT_REPO.lower()]
+        self.assertNotIn("platforms", entry)
+        plain = omg.local_first_recipe_sha256(entry)
+        declared = omg.load_local_first(plat_trust({"name": "ruff", "argv": ["/usr/bin/ruff", "check"], "platform": "darwin"}))[PLAT_REPO.lower()]
+        self.assertNotEqual(omg.local_first_recipe_sha256(declared), omg.local_first_recipe_sha256(
+            {"checks": declared["checks"], "env": {}}))
+        self.assertEqual(plain, omg.local_first_recipe_sha256({"checks": entry["checks"], "env": {}}))
+
+    def test_malformed_declarations_are_refused(self):
+        bad = {"unknown platform": {"name": "a", "argv": ["/x"], "platform": "ubuntu"},
+               "relative program": {"name": "a", "argv": ["x"], "platform": "linux"},
+               "non string": {"name": "a", "argv": ["/x"], "platform": 1},
+               "unknown key": {"name": "a", "argv": ["/x"], "platform": "linux", "image": "u"}}
+        for label, check in bad.items():
+            with self.subTest(label), self.assertRaises(ValueError):
+                omg.load_local_first(plat_trust(check))
+
+
+class PlatformRecord(unittest.TestCase):
+    def test_a_platform_field_is_accepted_only_with_a_known_value(self):
+        omg.parse_local_record(plat_record(plat_command(platform="linux")))
+        omg.parse_local_record(plat_record(plat_command()))
+        for value in ("ubuntu", "", None, 3):
+            with self.subTest(value), self.assertRaises(ValueError):
+                omg.parse_local_record(plat_record(plat_command(platform=value)))
+
+
 if __name__ == "__main__":
     unittest.main()
