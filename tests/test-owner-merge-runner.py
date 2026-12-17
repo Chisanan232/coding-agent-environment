@@ -8,6 +8,7 @@ import contextlib
 import inspect
 import re
 import signal
+from unittest import mock
 import importlib.util
 import io
 import json
@@ -1492,7 +1493,7 @@ JOB_ID = "99"
 
 def never_ran(**over):
     job = {"name": "ci", "head_sha": HEAD, "status": "completed", "conclusion": "failure", "steps": [],
-           "runner_id": 0, "runner_name": ""}
+           "runner_id": 0, "runner_name": "", "run_id": 5}
     job.update(over)
     return (0, job)
 
@@ -2229,6 +2230,9 @@ class NeverStartedByRequiredLocalChecks(Base):
 
     def setUp(self):
         super().setUp()
+        patch = mock.patch.object(omr, "HOST_PLATFORM", "darwin")  # the local evidence is recorded on a macOS host
+        patch.start()
+        self.addCleanup(patch.stop)
         self.set_policy()
         self.write_evidence(local_ci=dict(self.LOCAL))
 
@@ -2294,6 +2298,19 @@ class NeverStartedByRequiredLocalChecks(Base):
                 gh.annotations["92"] = notes
                 self.assertRefused(gh, f"check {CIRC_MAC} is FAILURE")
 
+    def test_annotation_read_failure_and_job_of_another_run_refuse(self):
+        gh = self.gh()
+        real = gh.__class__.__call__
+        gh.__class__.__call__ = lambda self, argv: (1, "", "HTTP 500") if "/annotations?" in argv[1] else real(self, argv)
+        try:
+            code, rec = self.go(gh)
+        finally:
+            gh.__class__.__call__ = real
+        self.assertNotEqual(code, omr.EXIT_OK, rec)
+        self.assertEqual(gh.merges(), [])
+        self.assertRefused(self.gh(jobs={"91": never_ran(name=CIRC_UBU, conclusion="success"), "92": never_ran(name=CIRC_MAC, run_id=6)}),
+                           f"check {CIRC_MAC} is FAILURE")
+
     def test_executed_runner_assigned_or_forged_job_still_refuses(self):
         for label, job in {"steps": never_ran(name=CIRC_MAC, steps=[{"name": "pytest"}]),
                            "runner": never_ran(name=CIRC_MAC, runner_id=4),
@@ -2317,7 +2334,7 @@ class NeverStartedByRequiredLocalChecks(Base):
         self.assertRefused(gh, "is FAILURE")
 
     def test_platform_the_local_host_cannot_cover_is_not_exempted(self):
-        other = "test (windows-latest)" if not sys.platform.startswith("win") else "test (macos-latest)"
+        other = "test (windows-latest)"
         gh = FakeGh(base_pr(statusCheckRollup=self.rollup(name=other), mergeStateStatus="UNSTABLE"),
                     jobs={"91": never_ran(name=CIRC_UBU, conclusion="success"), "92": never_ran(name=other)})
         self.assertRefused(gh, f"check {other} is FAILURE")
