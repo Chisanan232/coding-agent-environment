@@ -879,8 +879,9 @@ def check_server_protection(runner, repo, base, cfg):
             "bypass": bypass, "waivers": waivers}
 
 
-def job_never_ran(runner, repo, job_id, name, head):
-    """True only when GitHub reports a completed job for this exact head and name with no steps and no runner."""
+def job_never_ran(runner, repo, job_id, name, head, run_id=None):
+    """True only when GitHub reports a completed job for this exact head and name with no steps and no runner, and (when
+    given) belonging to the workflow run its details URL names."""
     rc, out, err = runner.call(["api", f"repos/{repo}/actions/jobs/{job_id}"])
     if rc != 0:
         raise RuntimeError(gh_error(err, "job-read"))
@@ -891,7 +892,8 @@ def job_never_ran(runner, repo, job_id, name, head):
     if not isinstance(job, dict):
         raise RuntimeError("gh returned unexpected JSON shape")
     return (job.get("name") == name and job.get("head_sha") == head and job.get("status") == "completed"
-            and job.get("steps") == [] and job.get("runner_id") in (None, 0) and not job.get("runner_name"))
+            and job.get("steps") == [] and job.get("runner_id") in (None, 0) and not job.get("runner_name")
+            and (run_id is None or job.get("run_id") == int(run_id)))
 
 
 def actions_runs_of(runner, repo, head, name):
@@ -1046,13 +1048,16 @@ def path_filtered_skips(runner, repo, facts, head, cfg):
     return frozenset(ok)
 
 
+HOST_PLATFORM = sys.platform
+
+
 def hosted_platform_problem(name):
     """A reason when the hosted job name carries an OS label this host cannot cover, else None. The local evidence is
     recorded on this machine, so it stands in for a hosted job only on the same platform."""
     low = name.lower()
     for label, plat in HOSTED_PLATFORMS:
         if label in low:
-            return None if sys.platform.startswith(plat) else f"hosted job {name} targets {label}, local evidence is from {sys.platform}"
+            return None if HOST_PLATFORM.startswith(plat) else f"hosted job {name} targets {label}, local evidence is from {HOST_PLATFORM}"
     return None
 
 
@@ -1102,7 +1107,7 @@ def unavailable_checks(runner, repo, facts, head, cfg, local):
         for c, verdict in bad:
             m = JOB_RUN_URL_RE.fullmatch(c.get("detailsUrl") or "") if c.get("__typename") == "CheckRun" else None
             if not (verdict in NOT_EXECUTED_VERDICTS and m is not None and m.group(1).lower() == repo.lower()
-                    and job_never_ran(runner, repo, m.group(3), name, head)):
+                    and job_never_ran(runner, repo, m.group(3), name, head, m.group(2))):
                 ok = False
                 break
             cause[m.group(3)] = (m.group(2), name, verdict) + billing_cause(runner, repo, m.group(3))
