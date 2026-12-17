@@ -2097,7 +2097,8 @@ class NonRequiredNeverStarted(Base):
     mergeStateStatus is UNSTABLE. Exempt them only on the same proof as a required check, nothing else."""
 
     LOCAL = {"classification": "LOCAL_EQUIVALENT_PASS", "head": HEAD, "run_at": "2026-10-20T11:00:00Z",
-             "checks": [{"name": CIRC_UBU, "exit_code": 0, "tests": 5}, {"name": CIRC_MAC, "exit_code": 0, "tests": 5}]}
+             "checks": [{"name": CIRC_UBU, "exit_code": 0, "tests": 5, "platform": "linux"},
+                        {"name": CIRC_MAC, "exit_code": 0, "tests": 5, "platform": "darwin"}]}
 
     def setUp(self):
         super().setUp()
@@ -2215,6 +2216,190 @@ class NonRequiredNeverStarted(Base):
         code, rec = self.go(gh)
         self.assertEqual(code, omr.EXIT_REFUSED, rec)
         self.assertEqual(gh.merges(), [])
+
+
+class HostedEquivalents(Base):
+    """SPE-259 option A: an owner-approved hosted_equivalents entry maps the exact hosted name `test (ubuntu-latest)` to local
+    checks that really ran on Linux. It decides alone: macOS-only, unproven, stale, failed or incomplete evidence refuses."""
+
+    LINUX = "linux-test"
+
+    def lc(self, **over):
+        checks = [{"name": "ruff", "exit_code": 0, "tests": 1, "platform": "darwin"},
+                  {"name": self.LINUX, "exit_code": 0, "tests": 9, "platform": "linux"}]
+        return dict({"classification": "LOCAL_EQUIVALENT_PASS", "head": HEAD, "run_at": "2026-10-20T11:00:00Z", "checks": checks}, **over)
+
+    def policy(self, **over):
+        cfg = dict(local_equivalent_ci=True, required_checks=[], required_local_checks=["ruff", self.LINUX],
+                   hosted_equivalents={CIRC_UBU: {"checks": [self.LINUX], "platform": "linux"}})
+        cfg.update(over)
+        doc = allow_doc(**cfg)
+        doc["evidence_key_file"] = self.key_file
+        self.allow.write_text(json.dumps(doc))
+
+    KEY = b"SYNTHETIC-TEST-KEY-0123456789abcdef-NOT-A-SECRET"
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(omr, "HOST_PLATFORM", "darwin")
+        patch.start()
+        self.addCleanup(patch.stop)
+        keys = self.tmp_real / "keys"
+        keys.mkdir(mode=0o700)
+        self.key_file = str(keys / "evidence.key")
+        pathlib.Path(self.key_file).write_bytes(self.KEY)
+        os.chmod(self.key_file, 0o600)
+        self.policy()
+        self.write_evidence(local_ci=self.lc())
+
+    def write_evidence(self, **over):
+        super().write_evidence(**over)
+        ev = json.loads(self.evidence.read_text())
+        ev["hmac"] = omr.evidence_mac(self.KEY, ev)
+        self.evidence.write_text(json.dumps(ev))
+
+    def gh(self, verdict="FAILURE", jobs=None, **kw):
+        row = {"__typename": "CheckRun", "name": CIRC_UBU, "status": "COMPLETED", "conclusion": verdict,
+               "detailsUrl": f"https://github.com/{REPO}/actions/runs/5/job/91"}
+        return FakeGh(base_pr(statusCheckRollup=[row], mergeStateStatus="UNSTABLE"),
+                      jobs=jobs or {"91": never_ran(name=CIRC_UBU)}, **kw)
+
+    def refused(self, needle="is FAILURE"):
+        return self.assertRefused(self.gh(), f"check {CIRC_UBU} {needle}")
+
+    def test_linux_evidence_covers_a_billing_blocked_ubuntu_job_without_reporting_hosted_pass(self):
+        code, rec = self.go(self.gh())
+        self.assertEqual((code, rec["outcome"]), (omr.EXIT_OK, "MERGED"), rec)
+        self.assertEqual(rec["checks"]["ci_class"], "CI_UNAVAILABLE_EXTERNAL")
+        self.assertEqual(rec["checks"]["local_equivalent"], [CIRC_UBU])
+        self.assertEqual(rec["checks"]["success"], 0)
+
+    def test_macos_only_evidence_never_covers_the_ubuntu_job(self):
+        for label, platform in {"darwin": "darwin", "win32": "win32"}.items():
+            with self.subTest(label):
+                lc = self.lc()
+                lc["checks"][1]["platform"] = platform
+                self.write_evidence(local_ci=lc)
+                self.refused()
+
+    def test_evidence_without_a_recorded_platform_counts_as_the_host_platform(self):
+        lc = self.lc()
+        del lc["checks"][1]["platform"]
+        self.write_evidence(local_ci=lc)
+        self.refused()
+
+    def test_the_mapped_check_must_be_present_passing_fresh_and_on_this_head(self):
+        cases = {"missing": dict(self.lc(), checks=self.lc()["checks"][:1]),
+                 "failed": dict(self.lc(), checks=[self.lc()["checks"][0], dict(self.lc()["checks"][1], exit_code=1)]),
+                 "stale": self.lc(run_at="2026-10-18T11:00:00Z"), "wrong head": self.lc(head=OTHER),
+                 "not equivalent": self.lc(classification="CI_PASS")}
+        for label, lc in cases.items():
+            with self.subTest(label):
+                self.write_evidence(local_ci=lc)
+                code, rec = self.go(self.gh())
+                self.assertEqual(code, omr.EXIT_REFUSED, rec)
+
+    def test_a_mapping_has_no_fallthrough_to_the_unmapped_routes(self):
+        lc = self.lc()
+        lc["checks"].append({"name": CIRC_UBU, "exit_code": 0, "tests": 1, "platform": "darwin"})
+        self.policy(required_local_checks=["ruff", self.LINUX, CIRC_UBU])
+        self.write_evidence(local_ci=dict(lc, checks=[c for c in lc["checks"] if c["name"] != self.LINUX]))
+        code, rec = self.go(self.gh())
+        self.assertEqual(code, omr.EXIT_REFUSED, rec)
+
+    def test_hosted_evidence_must_still_prove_the_job_never_ran(self):
+        self.assertRefused(self.gh(jobs={"91": never_ran(name=CIRC_UBU, steps=[{"name": "x"}])}), f"check {CIRC_UBU} is FAILURE")
+        gh = self.gh()
+        gh.annotations["91"] = ["The job was not started for some other reason"]
+        self.assertRefused(gh, f"check {CIRC_UBU} is FAILURE")
+
+    def test_an_executed_failure_is_never_exempted(self):
+        row = {"__typename": "CheckRun", "name": CIRC_UBU, "status": "COMPLETED", "conclusion": "FAILURE",
+               "detailsUrl": f"https://github.com/{REPO}/actions/runs/5/job/91"}
+        gh = FakeGh(base_pr(statusCheckRollup=[row], mergeStateStatus="UNSTABLE"),
+                    jobs={"91": never_ran(name=CIRC_UBU, steps=[{"name": "pytest", "conclusion": "failure"}])})
+        self.assertRefused(gh, f"check {CIRC_UBU} is FAILURE")
+
+    def test_an_unmapped_hosted_name_is_not_covered(self):
+        self.policy(hosted_equivalents={})
+        self.refused()
+        self.policy(hosted_equivalents={"test (ubuntu-22.04)": {"checks": [self.LINUX], "platform": "linux"}})
+        self.refused()
+
+    def test_invalid_mappings_refuse_the_whole_allowlist_entry(self):
+        bad = {"not a dict": [], "unknown key": {CIRC_UBU: {"checks": [self.LINUX], "platform": "linux", "x": 1}},
+               "no checks": {CIRC_UBU: {"checks": [], "platform": "linux"}},
+               "check not required locally": {CIRC_UBU: {"checks": ["other"], "platform": "linux"}},
+               "duplicate check": {CIRC_UBU: {"checks": [self.LINUX, self.LINUX], "platform": "linux"}},
+               "bad platform": {CIRC_UBU: {"checks": [self.LINUX], "platform": "ubuntu"}},
+               "label contradicts platform": {CIRC_UBU: {"checks": [self.LINUX], "platform": "darwin"}},
+               "padded name": {" " + CIRC_UBU: {"checks": [self.LINUX], "platform": "linux"}}}
+        for label, eq in bad.items():
+            with self.subTest(label):
+                self.policy(hosted_equivalents=eq)
+                code, rec = self.go(self.gh())
+                self.assertEqual(code, omr.EXIT_REFUSED, rec)
+                self.assertIn("allowlist config for repo is invalid", " | ".join(rec["reasons"]))
+
+    def test_a_mapping_needs_signed_evidence_and_unsigned_evidence_is_refused(self):
+        self.policy(require_signed_evidence=False)
+        code, rec = self.go(self.gh())
+        self.assertEqual(code, omr.EXIT_REFUSED, rec)
+        self.assertIn("allowlist config for repo is invalid", " | ".join(rec["reasons"]))
+        self.policy()
+        ev = json.loads(self.evidence.read_text())
+        ev["local_ci"]["checks"][1]["platform"] = "linux"
+        ev["local_ci"]["checks"][0]["platform"] = "linux"   # tampering after signing
+        self.evidence.write_text(json.dumps(ev))
+        code, rec = self.go(self.gh())
+        self.assertEqual(code, omr.EXIT_REFUSED, rec)
+        self.assertIn("signature", " | ".join(rec["reasons"]))
+
+    def test_a_matrix_name_naming_several_platforms_needs_all_of_them_covered(self):
+        self.assertIsNotNone(omr.hosted_platform_problem("test (ubuntu-latest, macos-latest)", "darwin"))
+        self.assertIsNotNone(omr.hosted_platform_problem("test (ubuntu-latest, macos-latest)", "linux"))
+        self.assertIsNone(omr.hosted_platform_problem("test (macos-latest)", "darwin"))
+
+    def test_malformed_check_names_in_a_mapping_refuse_without_a_crash(self):
+        for checks in ([["x"]], [{}], [1], [None]):
+            with self.subTest(checks=checks):
+                self.policy(hosted_equivalents={CIRC_UBU: {"checks": checks, "platform": "linux"}})
+                code, rec = self.go(self.gh())
+                self.assertEqual(code, omr.EXIT_REFUSED, rec)
+                self.assertIn("allowlist config for repo is invalid", " | ".join(rec["reasons"]))
+
+    def test_a_mapping_needs_local_equivalent_ci_and_required_local_checks(self):
+        for over in ({"local_equivalent_ci": False}, {"required_local_checks": [], "required_checks": ["x"]}):
+            with self.subTest(over):
+                self.policy(**over)
+                code, rec = self.go(self.gh())
+                self.assertEqual(code, omr.EXIT_REFUSED, rec)
+
+    def test_malformed_platform_evidence_is_refused(self):
+        for value in ("ubuntu", "", None, 3):
+            with self.subTest(value):
+                lc = self.lc()
+                lc["checks"][1]["platform"] = value
+                self.write_evidence(local_ci=lc)
+                code, rec = self.go(self.gh())
+                self.assertEqual(code, omr.EXIT_REFUSED, rec)
+                self.assertIn("local_ci check entry is malformed", " | ".join(rec["reasons"]))
+
+
+class SameNameRouteChecksPlatform(Base):
+    """SPE-259: a local check named exactly like the hosted job covers it only on the platform its OS label names."""
+
+    def test_same_name_macos_evidence_does_not_cover_an_ubuntu_job(self):
+        with mock.patch.object(omr, "HOST_PLATFORM", "darwin"):
+            lc = {"classification": "LOCAL_EQUIVALENT_PASS", "head": HEAD, "run_at": "2026-10-20T11:00:00Z",
+                  "checks": [{"name": CIRC_UBU, "exit_code": 0, "tests": 5}]}
+            self.allow.write_text(json.dumps(allow_doc(local_equivalent_ci=True, required_checks=[CIRC_SONAR])))
+            self.write_evidence(local_ci=lc)
+            row = {"__typename": "CheckRun", "name": CIRC_UBU, "status": "COMPLETED", "conclusion": "FAILURE",
+                   "detailsUrl": f"https://github.com/{REPO}/actions/runs/5/job/91"}
+            sonar = {"__typename": "StatusContext", "context": CIRC_SONAR, "state": "SUCCESS"}
+            gh = FakeGh(base_pr(statusCheckRollup=[row, sonar], mergeStateStatus="UNSTABLE"), jobs={"91": never_ran(name=CIRC_UBU)})
+            self.assertRefused(gh, f"check {CIRC_UBU} is FAILURE")
 
 
 GATE_NAMES = ["ruff", "mypy", "pytest", "web-build"]

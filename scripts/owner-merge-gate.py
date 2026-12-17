@@ -355,6 +355,9 @@ def log_slug(name):
     return re.sub(r"[^A-Za-z0-9._-]", "_", name)
 
 
+# SPE-259: the execution platform an owner-declared check proves (recorder nonce probe, owner-merge-local-ci.py). A check that declares
+# one must start with an absolute path, so the probe cannot come from a repository-controlled script.
+EXEC_PLATFORMS = ("darwin", "linux", "win32")
 LOCAL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,63}")
 # Scheduling-only: the workload class a check may declare for itself so heavy-run/classify-step can charge the recorder (SPE-216). It is
 # validated here but not stored: classify-step.py reads it from the file, and it is not part of the recipe hash (what runs is unchanged); it may only raise what classify-step already derives. Pinned equal to
@@ -382,17 +385,20 @@ def load_local_first(obj):
                 or set(entry) - {"checks", "max_age_hours", "pinned_paths", "not_covered", "env", "controlled_script_paths",
                                  "controlled_package_scripts", "standing_admin_targets", "public_ok"}:
             raise ValueError(f"local-first config repo {repo!r} is malformed")
-        checks, names = [], set()
+        checks, names, platforms = [], set(), {}
         if not isinstance(entry.get("checks"), list) or not entry["checks"]:
             raise ValueError(f"local-first checks for {repo} must be a non-empty list")
         for c in entry["checks"]:
-            ok = isinstance(c, dict) and set(c) in ({"name", "argv"}, {"name", "argv", "class"}) and isinstance(c["name"], str) and LOCAL_NAME_RE.fullmatch(c["name"]) \
+            ok = isinstance(c, dict) and {"name", "argv"} <= set(c) <= {"name", "argv", "class", "platform"} and isinstance(c["name"], str) and LOCAL_NAME_RE.fullmatch(c["name"]) \
                 and isinstance(c["argv"], list) and c["argv"] and all(isinstance(a, str) and 0 < len(a) <= 500 for a in c["argv"]) \
-                and c.get("class", LOCAL_CHECK_CLASSES[0]) in LOCAL_CHECK_CLASSES
+                and c.get("class", LOCAL_CHECK_CLASSES[0]) in LOCAL_CHECK_CLASSES \
+                and c.get("platform", EXEC_PLATFORMS[0]) in EXEC_PLATFORMS and ("platform" not in c or os.path.isabs(c["argv"][0]))
             if not ok or log_slug(c["name"]) in names:   # two names with one log file would overwrite each other's evidence
                 raise ValueError(f"local-first check for {repo} is malformed or repeated")
             names.add(log_slug(c["name"]))
             checks.append((c["name"], tuple(c["argv"])))
+            if "platform" in c:
+                platforms[c["name"]] = c["platform"]
         hours = entry.get("max_age_hours", 24)
         if type(hours) is not int or not 1 <= hours <= 168:
             raise ValueError(f"local-first max_age_hours for {repo} must be an integer from 1 to 168")
@@ -414,6 +420,8 @@ def load_local_first(obj):
             raise ValueError(f"local-first config lists {repo} more than once (repository names are case-insensitive)")
         out[repo.lower()] = {"checks": checks, "max_age_hours": hours, "pinned_paths": tuple(lists["pinned_paths"]),
                              "not_covered": list(lists["not_covered"]), "env": dict(env)}
+        if platforms:
+            out[repo.lower()]["platforms"] = platforms
         if "controlled_script_paths" in entry:
             out[repo.lower()]["controlled_script_paths"] = tuple(controlled)
         package_scripts = entry.get("controlled_package_scripts", {})
@@ -451,6 +459,8 @@ def load_local_first(obj):
 def local_first_recipe_sha256(entry):
     recipe = {"checks": [{"name": name, "argv": list(argv)} for name, argv in entry["checks"]],
               "env": dict(entry.get("env") or {})}
+    if entry.get("platforms"):   # only when declared, so a recipe without platforms keeps its earlier digest
+        recipe["platforms"] = dict(entry["platforms"])
     raw = json.dumps(recipe, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
     return hashlib.sha256(raw).hexdigest()
 
@@ -1064,7 +1074,9 @@ def parse_local_record(rec):
     finished = []
     for c in rec["commands"]:
         keys = {"name", "argv", "exit_code", "started_at", "finished_at", "log_sha256"}
-        if not isinstance(c, dict) or set(c) != keys or not isinstance(c["name"], str) or not isinstance(c["argv"], list) \
+        if isinstance(c, dict) and "platform" in c:
+            keys = keys | {"platform"}
+        if not isinstance(c, dict) or set(c) != keys or c.get("platform", EXEC_PLATFORMS[0]) not in EXEC_PLATFORMS or not isinstance(c["name"], str) or not isinstance(c["argv"], list) \
                 or not all(isinstance(a, str) for a in c["argv"]) or not _int(c["exit_code"]) \
                 or not isinstance(c["log_sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", c["log_sha256"]):
             raise ValueError("command shape")
@@ -1179,7 +1191,8 @@ def local_first_basis(run, repo, pr, base, head, p, meta, me, texts_meta, raw_bo
         mismatch = rec["base_sha"] != expected_merge_base
     if mismatch or max(finished) > now + 60 or max(finished) > created:
         return reasons + ["LOCAL_CI_MISMATCH: the record is for another repo, PR, base, base commit or head, or claims to finish after it was posted"], wait, facts
-    if [(c["name"], tuple(c["argv"])) for c in rec["commands"]] != cfg["checks"] or rec["env"] != cfg["env"]:
+    if [(c["name"], tuple(c["argv"])) for c in rec["commands"]] != cfg["checks"] or rec["env"] != cfg["env"] \
+            or {c["name"]: c["platform"] for c in rec["commands"] if "platform" in c} != cfg.get("platforms", {}):
         return reasons + ["LOCAL_CI_COMMANDS_MISMATCH: the recorded commands or environment are not exactly the owner's configured checks, in order"], wait, facts
     if rec["context"] != {"PULL_BRANCH": p.get("headRefName"), "PR_TITLE": p.get("title"), "GIT_BASE": rec["base_sha"]}:
         return reasons + ["LOCAL_CI_CONTEXT_MISMATCH: the record's PR branch, title or base differ from the PR now; rerun the local checks"], wait, facts
