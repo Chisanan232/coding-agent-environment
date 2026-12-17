@@ -677,6 +677,8 @@ class GhCiState(unittest.TestCase):
             ({'headRefOid': HEAD40, 'statusCheckRollup': None}, None),
             ({'headRefOid': HEAD40, 'statusCheckRollup': ['x']}, None),
             ({'statusCheckRollup': []}, None),
+            ({'headRefOid': '', 'statusCheckRollup': [run('COMPLETED')]}, None),
+            ({'headRefOid': 'garbage', 'statusCheckRollup': [run('COMPLETED')]}, None),
         ]
         for payload, expected in cases:
             with self.subTest(payload=payload):

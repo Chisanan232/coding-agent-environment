@@ -34,7 +34,7 @@ mtime guard described below, which is only a heuristic.
 
 ## Events
 
-`--pr-merged owner/repo#N` (authoritative `gh pr view` state), `--ci-complete owner/repo#N@<40-hex head>` (every check of the PR at that head has finished, pass or fail, or the head moved; no checks yet is still pending; an unreadable GitHub never counts; the resumed session decides what a failure means, SPE-260), `--not-before <UTC>`,
+`--pr-merged owner/repo#N` (authoritative `gh pr view` state), `--ci-complete owner/repo#N@<40-hex head>` (every check of the PR at that head has finished, pass or fail, or the head moved; no checks yet is still pending; an unreadable GitHub never counts; the resumed session decides what a failure means; it reports the checks that exist now, so a check GitHub has not created yet, such as a later `workflow_run`, is not waited for, SPE-260), `--not-before <UTC>`,
 `--file-exists <abs path>` (operator-done marker or QA artifact). A campaign is
 woken when ANY registered event fires, so one blocked dependency cannot freeze it;
 the resumed agent registers what it still waits for.

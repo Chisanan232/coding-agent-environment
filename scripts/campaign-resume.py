@@ -300,7 +300,8 @@ def gh_ci_state(repo, number, head):
         data = json.loads(done.stdout) if done.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    if not isinstance(data, dict) or not isinstance(data.get('headRefOid'), str):
+    if not isinstance(data, dict) or not isinstance(data.get('headRefOid'), str) \
+            or not re.fullmatch(r'[0-9a-f]{40}', data['headRefOid']):
         return None
     if data['headRefOid'] != head:
         return 'HEAD_MOVED'
