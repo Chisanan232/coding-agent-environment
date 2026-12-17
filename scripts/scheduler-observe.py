@@ -144,9 +144,10 @@ def observe_monitor(path):
     stalled = data.get("stalled") is True
     cause = data.get("primary") if isinstance(data.get("primary"), str) else "unknown"
     seconds = data.get("stalled_for_s")
-    level = sum(1 for limit, _ in STALL_STEPS if _int(seconds) and seconds >= limit) if stalled else 0
+    number = isinstance(seconds, (int, float)) and not isinstance(seconds, bool)
+    level = sum(1 for limit, _ in STALL_STEPS if number and seconds >= limit) if stalled else 0
     return {"mode": "act" if acting else "observe", "open_handoff": open_ids, "resolved_handoff": resolved,
-            "stalled": stalled, "stall_cause": clean(cause, 40) if stalled else "", "stall_level": level}
+            "stalled": stalled, "stall_cause": (clean(cause, 40) or "unknown") if stalled else "", "stall_level": level}
 
 
 def observe_supervisor(state_dir):
@@ -233,10 +234,11 @@ def delta(old, new):
             notify.append(f"queue stalled on {nm['stall_cause']}")
         elif was and not now:
             notify.append("queue stall cleared")
-        elif now and om.get("stall_cause") != nm.get("stall_cause"):
-            notify.append(f"queue stall cause {om.get('stall_cause')}->{nm['stall_cause']}")
-        elif now and nm.get("stall_level", 0) > om.get("stall_level", 0):
-            notify.append(f"queue stall continues over {STALL_STEPS[nm['stall_level'] - 1][1]}")
+        elif now:
+            if om.get("stall_cause") != nm.get("stall_cause"):
+                notify.append(f"queue stall cause {om.get('stall_cause')}->{nm['stall_cause']}")
+            if nm.get("stall_level", 0) > om.get("stall_level", 0):
+                notify.append(f"queue stall continues over {STALL_STEPS[nm['stall_level'] - 1][1]}")
         if om["open_handoff"] != nm["open_handoff"] or om["resolved_handoff"] != nm["resolved_handoff"]:
             quiet.append("monitor handoff incidents changed")
     os_, ns = old.get("supervisor"), new.get("supervisor")
