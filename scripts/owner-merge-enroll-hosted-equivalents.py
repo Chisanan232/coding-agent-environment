@@ -71,6 +71,11 @@ def plan(doc, repo, hosted_name, checks, platform, key_file, arch=None):
             required.append(check)
             changes.append(f"{key}: required_local_checks += {check}")
     want = {"checks": list(checks), "platform": platform, **({"arch": arch} if arch else {})}
+    existing = mapping.get(hosted_name)
+    if isinstance(existing, dict) and existing.get("arch") and existing.get("arch") != arch:
+        # Dropping or changing a declared architecture silently weakens the evidence requirement.
+        raise Refused(f"{key}: the mapping for {hosted_name!r} declares arch {existing.get('arch')!r}; refusing to drop or change it "
+                      "(pass the same --arch, or edit the allowlist by hand if the owner really means it)")
     if mapping.get(hosted_name) != want:
         mapping[hosted_name] = want
         changes.append(f"{key}: hosted_equivalents[{hosted_name!r}] = {want}")
@@ -148,7 +153,7 @@ def main(argv=None, out=sys.stdout):
         backups = os.path.expanduser(a.backup_dir)
         os.makedirs(backups, mode=0o700, exist_ok=True)
         os.chmod(backups, 0o700)
-        backup = os.path.join(backups, f"owner-merge-runner-allowlist.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.json")
+        backup = os.path.join(backups, f"owner-merge-runner-allowlist.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.{time.time_ns() % 10**6:06d}.json")
         fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "wb") as f:
             f.write(raw)
