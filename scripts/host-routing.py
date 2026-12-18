@@ -34,7 +34,7 @@ CROSS_HOST_ALLOWED = "CROSS_HOST_ALLOWED"
 REFUSE_UNVERIFIED = "REFUSE_UNVERIFIED"
 REFUSE_UNKNOWN_KIND = "REFUSE_UNKNOWN_KIND"
 
-HOST_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+HOST_ID_RE = re.compile(r"[0-9a-f]{16}")
 ACK_STATES = ("CREATED", "DELIVERED", "ACKNOWLEDGED", "NOT_DELIVERED", "EXPIRED")
 
 
@@ -57,13 +57,13 @@ def _raw_hardware_id() -> str | None:
             return m.group(1) if m else None
         p = pathlib.Path("/etc/machine-id")
         v = p.read_text().strip() if p.is_file() else None
-        return v if v and v.lower() not in ("uninitialized", "unknown") else None
+        return v if v and re.fullmatch(r"[0-9a-fA-F]{32}", v) and len(set(v.lower())) > 1 else None
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
 
 def valid_host(h) -> bool:
-    return isinstance(h, str) and bool(HOST_ID_RE.match(h))
+    return isinstance(h, str) and bool(HOST_ID_RE.fullmatch(h))
 
 
 def scope_of(kind: str, explicitly_shared: bool = False) -> str:
@@ -79,6 +79,9 @@ def route(request: dict, origin_host, peers: list) -> dict:
     """Decide who may be asked. request: {kind, resource_host?, shared?}. peers: [{session, name, host}] (host None = unverified).
     A peer is identified by its unique `session` id; names are labels and may repeat. `targets` are {session, name, host} dicts."""
     out = {"scope": "UNKNOWN", "decision": REFUSE_UNVERIFIED, "targets": [], "excluded": [], "reason": ""}
+    if not isinstance(request, dict) or not isinstance(peers, list) or not all(isinstance(p, dict) for p in peers):
+        out["reason"] = "malformed request or peers"
+        return out
     kind = request.get("kind")
     if not isinstance(kind, str):
         out.update(decision=REFUSE_UNKNOWN_KIND, reason="resource kind missing or not text; not routed")
@@ -139,13 +142,22 @@ def objection_applies(objector_host, resource_host, scope: str) -> bool:
     return valid_host(objector_host) and valid_host(resource_host) and objector_host == resource_host
 
 
-def docker_scope(endpoint: str, daemon_id, local_daemon_ids=()) -> dict:
-    """Locality of a Docker endpoint. `local` is True only with a daemon id: a unix socket with an id is local (basis says a forwarded
-    socket cannot be ruled out); a tcp/ssh endpoint is local only if that daemon id is already known to run on this host."""
+DEFAULT_SOCKETS = ("/var/run/docker.sock", ".docker/run/docker.sock", ".docker/desktop/docker.sock")
+
+
+def docker_scope(endpoint: str, daemon_id, local_daemon_ids=(), home: str | None = None) -> dict:
+    """Locality of a Docker endpoint. `local` is True only with a daemon id AND an endpoint that is provably this host: a unix
+    socket at a default path (a forward such as `ssh -L` or colima to another machine uses another path; this is a path check,
+    not proof, so `basis` records it) or a network endpoint whose daemon id is already known to run on this host."""
     ep = endpoint or ""
     verified = bool(daemon_id)
-    if ep.startswith(("unix://", "npipe://")):
-        local, basis = verified, "unix-socket-forwarding-not-excluded"
+    home = home if home is not None else os.path.expanduser("~")
+    if ep.startswith("unix://"):
+        path = ep[len("unix://"):]
+        default = path == DEFAULT_SOCKETS[0] or any(path == os.path.join(home, d) for d in DEFAULT_SOCKETS[1:])
+        local, basis = verified and default, ("default-socket-path" if default else "nonstandard-socket-path-not-local")
+    elif ep.startswith("npipe://"):
+        local, basis = False, "npipe-unverified"
     elif ep.startswith(("tcp://", "ssh://", "http://", "https://")):
         local, basis = verified and daemon_id in set(local_daemon_ids), "network-endpoint"
     else:
@@ -165,19 +177,33 @@ def same_daemon(a: dict, b: dict):
     return None
 
 
+def _num(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and x == x
+
+
 def ack_state(request: dict, acks: list, now: float) -> str:
-    """Delivery state of one request. request: {id, created, expires, targets:[{session, host}], delivered}. An ack counts only
-    when it names this request id, comes from a targeted session with its targeted host, and is dated inside [created, expires]."""
-    targets = {t["session"]: t["host"] for t in request.get("targets", []) if isinstance(t, dict) and "session" in t}
-    if not targets:
+    """Delivery state of one request. request: {id, created, expires, targets:[{session, host}], delivered}. Fails closed: an
+    incomplete request, a malformed target or a missing window gives NOT_DELIVERED. An ack counts only when it names this request
+    id, comes from a targeted session with its (valid) targeted host, and is dated inside [created, min(expires, now)]."""
+    if not isinstance(request, dict) or not isinstance(acks, list):
         return "NOT_DELIVERED"
-    lo, hi = request.get("created", 0), request.get("expires", 0)
-    good = {a.get("session") for a in acks
-            if a.get("request") == request.get("id") and a.get("session") in targets and a.get("host") == targets[a["session"]]
-            and isinstance(a.get("at"), (int, float)) and lo <= a["at"] <= hi}
+    rid, lo, hi = request.get("id"), request.get("created"), request.get("expires")
+    raw = request.get("targets")
+    if not (isinstance(rid, str) and rid and _num(lo) and _num(hi) and lo < hi and _num(now) and isinstance(raw, list) and raw):
+        return "NOT_DELIVERED"
+    targets = {}
+    for t in raw:
+        if not (isinstance(t, dict) and isinstance(t.get("session"), str) and t["session"] and valid_host(t.get("host"))):
+            return "NOT_DELIVERED"
+        targets[t["session"]] = t["host"]
+    good = set()
+    for a in acks:
+        if (isinstance(a, dict) and a.get("request") == rid and a.get("session") in targets and valid_host(a.get("host"))
+                and a["host"] == targets[a["session"]] and _num(a.get("at")) and lo <= a["at"] <= min(hi, now)):
+            good.add(a["session"])
     if set(targets) <= good:
         return "ACKNOWLEDGED"
-    delivered = bool(request.get("delivered")) or bool(good)
+    delivered = request.get("delivered") is True or bool(good)
     if now > hi:
         return "EXPIRED" if delivered else "NOT_DELIVERED"
     return "DELIVERED" if delivered else "CREATED"
@@ -197,8 +223,12 @@ def main(argv=None) -> int:
         print(h or "UNVERIFIED")
         return 0 if h else 1
     if a.cmd == "route":
-        doc = json.loads(pathlib.Path(a.request).read_text())
-        print(json.dumps(route(doc["request"], host_id(), doc.get("peers", [])), indent=1, sort_keys=True))
+        try:
+            doc = json.loads(pathlib.Path(a.request).read_text())
+            req, peers = doc.get("request"), doc.get("peers", [])
+        except (OSError, ValueError, AttributeError):
+            req, peers = None, None
+        print(json.dumps(route(req, host_id(), peers), indent=1, sort_keys=True))
         return 0
     ctx = a.context
     if ctx is not None and (not ctx or ctx.startswith("-")):
