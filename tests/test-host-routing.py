@@ -118,14 +118,20 @@ class DockerContexts(unittest.TestCase):
         self.assertIsNone(hr.same_daemon(hr.docker_scope("unix:///a", None), hr.docker_scope("unix:///b", None)))
 
     def test_unix_socket_without_daemon_id_is_not_local(self):
-        s = hr.docker_scope("unix:///x.sock", None)
+        s = hr.docker_scope("unix:///var/run/docker.sock", None)
         self.assertFalse(s["local"])
         self.assertFalse(s["verified"])
 
-    def test_unix_socket_with_id_is_local_but_flags_forwarding_risk(self):
-        s = hr.docker_scope("unix:///x.sock", "A")
+    def test_default_socket_with_id_is_local(self):
+        self.assertTrue(hr.docker_scope("unix:///var/run/docker.sock", "A")["local"])
+        s = hr.docker_scope("unix:///Users/u/.docker/run/docker.sock", "A", home="/Users/u")
         self.assertTrue(s["local"])
-        self.assertEqual(s["basis"], "unix-socket-forwarding-not-excluded")
+        self.assertEqual(s["basis"], "default-socket-path")
+
+    def test_forwarded_or_nonstandard_socket_is_not_local(self):
+        self.assertFalse(hr.docker_scope("unix:///tmp/d.sock", "A")["local"])
+        self.assertFalse(hr.docker_scope("unix:///Users/other/.docker/run/docker.sock", "A", home="/Users/u")["local"])
+        self.assertFalse(hr.docker_scope("npipe:////./pipe/docker_engine", "A")["local"])
 
     def test_remote_endpoint_not_local_unless_daemon_known_local(self):
         self.assertFalse(hr.docker_scope("ssh://user@intel-mac", "R")["local"])
@@ -134,7 +140,7 @@ class DockerContexts(unittest.TestCase):
         self.assertTrue(hr.docker_scope("tcp://localhost:2375", "X", local_daemon_ids=["X"])["local"])
 
     def test_docker_resource_host_only_when_verified_local(self):
-        self.assertEqual(hr.docker_resource_host(hr.docker_scope("unix:///a", "A"), M3), M3)
+        self.assertEqual(hr.docker_resource_host(hr.docker_scope("unix:///var/run/docker.sock", "A"), M3), M3)
         self.assertIsNone(hr.docker_resource_host(hr.docker_scope("ssh://x", "A"), M3))
         self.assertIsNone(hr.docker_resource_host(hr.docker_scope("unix:///a", None), M3))
 
@@ -215,13 +221,55 @@ class ReliableAck(unittest.TestCase):
         self.assertEqual(hr.ack_state({"targets": []}, [], 1), "NOT_DELIVERED")
 
 
+class StrictAck(unittest.TestCase):
+    OK = {"id": "r1", "created": 10, "expires": 100, "targets": [{"session": "s1", "host": M3}], "delivered": True}
+    A = {"session": "s1", "host": M3, "request": "r1", "at": 20}
+
+    def test_baseline_acknowledged(self):
+        self.assertEqual(hr.ack_state(self.OK, [self.A], 30), "ACKNOWLEDGED")
+
+    def test_fail_closed_on_incomplete_request(self):
+        for bad in ({**self.OK, "id": None}, {**self.OK, "id": ""}, {k: v for k, v in self.OK.items() if k != "created"},
+                    {k: v for k, v in self.OK.items() if k != "expires"}, {**self.OK, "created": 100, "expires": 100},
+                    {**self.OK, "created": "10"}, {**self.OK, "targets": []}, {**self.OK, "targets": [self.OK["targets"][0], "junk"]},
+                    {**self.OK, "targets": [{"session": "s1", "host": None}]}, {**self.OK, "targets": [{"name": "x"}]},
+                    {**self.OK, "targets": [{"session": ["s"], "host": M3}]}):
+            self.assertEqual(hr.ack_state(bad, [self.A], 30), "NOT_DELIVERED", bad)
+
+    def test_ack_without_request_id_or_with_none_host_rejected(self):
+        self.assertNotEqual(hr.ack_state(self.OK, [{**self.A, "request": None}], 30), "ACKNOWLEDGED")
+        self.assertNotEqual(hr.ack_state(self.OK, [{**self.A, "host": None}], 30), "ACKNOWLEDGED")
+
+    def test_future_dated_ack_rejected(self):
+        self.assertNotEqual(hr.ack_state(self.OK, [{**self.A, "at": 90}], 30), "ACKNOWLEDGED")
+
+    def test_truthy_delivered_string_not_delivered(self):
+        self.assertEqual(hr.ack_state({**self.OK, "delivered": "false"}, [], 30), "CREATED")
+
+    def test_malformed_acks_do_not_crash(self):
+        self.assertNotEqual(hr.ack_state(self.OK, ["x", None, {"session": ["a"]}, {"at": "z"}], 30), "ACKNOWLEDGED")
+
+    def test_malformed_route_input_refused_not_crash(self):
+        self.assertEqual(hr.route(None, M3, [])["targets"], [])
+        self.assertEqual(hr.route({"kind": "disk"}, M3, None)["targets"], [])
+        self.assertEqual(hr.route({"kind": "disk"}, M3, ["x"])["targets"], [])
+
+
 class HostIdPlatform(unittest.TestCase):
-    def test_placeholder_machine_id_rejected(self):
+    def _linux(self, text):
         import unittest.mock as mock
         with mock.patch.object(hr.platform, "system", lambda: "Linux"), \
                 mock.patch.object(hr.pathlib.Path, "is_file", lambda self: True), \
-                mock.patch.object(hr.pathlib.Path, "read_text", lambda self: "uninitialized\n"):
-            self.assertIsNone(hr.host_id())
+                mock.patch.object(hr.pathlib.Path, "read_text", lambda self: text):
+            return hr.host_id()
+
+    def test_placeholder_machine_ids_rejected(self):
+        for bad in ("uninitialized\n", "0" * 32, "f" * 32, "not-hex!!", "abc", ""):
+            self.assertIsNone(self._linux(bad), bad)
+        self.assertTrue(hr.valid_host(self._linux("0123456789abcdef0123456789abcdef\n")))
+
+    def test_valid_host_rejects_trailing_newline(self):
+        self.assertFalse(hr.valid_host("0123456789abcdef\n"))
 
     def test_undecodable_machine_id_is_unverified_not_a_crash(self):
         import unittest.mock as mock
