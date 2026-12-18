@@ -9,12 +9,17 @@ share a machine: only a verified host id does, and an unknown host id is never a
   host-routing.py route --request FILE.json        decide targets for one request (read-only, no message is sent)
   host-routing.py docker --context NAME            effective Docker context, endpoint locality and daemon id (read-only)
 
+Trust model: the ORIGIN host id is computed locally. Peer and resource host ids arrive from the caller's peer registry and are
+only format-checked here, so the registry that supplies them must itself be trusted (written by the owning host's own session).
+`docker_scope` cannot prove that a unix socket is not a forwarded socket to another machine; `basis` says so.
+
 Pure decision functions (`route`, `objection_applies`, `ack_state`, `docker_scope`) take all facts as arguments so tests need no
 real host, daemon or peer.
 """
 import argparse
 import hashlib
 import json
+import os
 import pathlib
 import platform
 import re
@@ -51,8 +56,9 @@ def _raw_hardware_id() -> str | None:
             m = re.search(r'"IOPlatformUUID"\s*=\s*"([0-9A-Fa-f-]{36})"', out)
             return m.group(1) if m else None
         p = pathlib.Path("/etc/machine-id")
-        return p.read_text().strip() if p.is_file() else None
-    except (OSError, subprocess.SubprocessError):
+        v = p.read_text().strip() if p.is_file() else None
+        return v if v and v.lower() not in ("uninitialized", "unknown") else None
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
 
@@ -70,39 +76,58 @@ def scope_of(kind: str, explicitly_shared: bool = False) -> str:
 
 
 def route(request: dict, origin_host, peers: list) -> dict:
-    """Decide who may be asked. request: {kind, resource_host?, shared?}. peers: [{name, host}] (host None = unverified)."""
+    """Decide who may be asked. request: {kind, resource_host?, shared?}. peers: [{session, name, host}] (host None = unverified).
+    A peer is identified by its unique `session` id; names are labels and may repeat. `targets` are {session, name, host} dicts."""
+    out = {"scope": "UNKNOWN", "decision": REFUSE_UNVERIFIED, "targets": [], "excluded": [], "reason": ""}
     kind = request.get("kind")
-    scope = scope_of(kind, bool(request.get("shared")))
-    out = {"scope": scope, "decision": REFUSE_UNVERIFIED, "targets": [], "excluded": [], "reason": ""}
+    if not isinstance(kind, str):
+        out.update(decision=REFUSE_UNKNOWN_KIND, reason="resource kind missing or not text; not routed")
+        return out
+    scope = scope_of(kind, request.get("shared") is True)
+    out["scope"] = scope
+    ids = [p.get("session") for p in peers]
+    if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
+        out["reason"] = "peers need unique non-empty session ids"
+        return out
     if scope == "UNKNOWN":
         out.update(decision=REFUSE_UNKNOWN_KIND, reason="resource kind is not classified; not routed")
         return out
+
+    def item(p):
+        return {"session": p["session"], "name": p.get("name", ""), "host": p.get("host")}
+
+    def drop(why):
+        out["excluded"] = [{"session": p["session"], "name": p.get("name", ""), "why": why} for p in peers]
+
     if scope == "SHARED":
-        out.update(decision=CROSS_HOST_ALLOWED, targets=[p["name"] for p in peers], reason="explicitly shared resource")
+        out.update(decision=CROSS_HOST_ALLOWED, targets=[item(p) for p in peers if valid_host(p.get("host"))],
+                   reason="explicitly shared resource; peers with an unverified host are not addressed")
+        out["excluded"] = [{"session": p["session"], "name": p.get("name", ""), "why": "peer host unverified"}
+                           for p in peers if not valid_host(p.get("host"))]
         return out
     resource_host = request.get("resource_host")
     if not valid_host(origin_host):
         out["reason"] = "origin host not verified"
-        out["excluded"] = [{"name": p["name"], "why": "origin unverified"} for p in peers]
+        drop("origin unverified")
         return out
     if not valid_host(resource_host):
         out["reason"] = "resource host not verified"
-        out["excluded"] = [{"name": p["name"], "why": "resource host unverified"} for p in peers]
+        drop("resource host unverified")
         return out
     if resource_host != origin_host:
         out["reason"] = "resource belongs to another host than the requester"
-        out["excluded"] = [{"name": p["name"], "why": "resource not on requester host"} for p in peers]
+        drop("resource not on requester host")
         return out
     for p in peers:
         h = p.get("host")
         if not valid_host(h):
-            out["excluded"].append({"name": p["name"], "why": "peer host unverified"})
+            out["excluded"].append({"session": p["session"], "name": p.get("name", ""), "why": "peer host unverified"})
         elif h != resource_host:
-            out["excluded"].append({"name": p["name"], "why": "peer on another host"})
+            out["excluded"].append({"session": p["session"], "name": p.get("name", ""), "why": "peer on another host"})
         else:
-            out["targets"].append(p["name"])
+            out["targets"].append(item(p))
     out["decision"] = SAME_HOST_PEERS
-    out["reason"] = "host-local resource: same-host peers only"
+    out["reason"] = "host-local resource: same-host peers only" if out["targets"] else "no verified same-host peer; nothing sent"
     return out
 
 
@@ -115,36 +140,47 @@ def objection_applies(objector_host, resource_host, scope: str) -> bool:
 
 
 def docker_scope(endpoint: str, daemon_id, local_daemon_ids=()) -> dict:
-    """Locality of a Docker endpoint. A unix socket on this host is local; tcp/ssh endpoints are not assumed local. Two
-    contexts are the same daemon only when their daemon ids match, never because of equal names or equal architecture."""
+    """Locality of a Docker endpoint. `local` is True only with a daemon id: a unix socket with an id is local (basis says a forwarded
+    socket cannot be ruled out); a tcp/ssh endpoint is local only if that daemon id is already known to run on this host."""
     ep = endpoint or ""
-    if ep.startswith("unix://") or ep.startswith("npipe://"):
-        local = True
+    verified = bool(daemon_id)
+    if ep.startswith(("unix://", "npipe://")):
+        local, basis = verified, "unix-socket-forwarding-not-excluded"
     elif ep.startswith(("tcp://", "ssh://", "http://", "https://")):
-        local = bool(daemon_id) and daemon_id in set(local_daemon_ids)
+        local, basis = verified and daemon_id in set(local_daemon_ids), "network-endpoint"
     else:
-        local = False
-    return {"local": local, "daemon_id": daemon_id or None, "verified": bool(daemon_id)}
+        local, basis = False, "unknown-endpoint"
+    return {"local": local, "daemon_id": daemon_id or None, "verified": verified, "basis": basis}
+
+
+def docker_resource_host(scope: dict, own_host):
+    """The host a Docker resource belongs to: this host only when the daemon is verified local; otherwise unknown (None)."""
+    return own_host if scope.get("local") and valid_host(own_host) else None
 
 
 def same_daemon(a: dict, b: dict):
-    """True/False when both daemon ids are known; None (unknown) otherwise."""
+    """True/False when both daemon ids are known; None (unknown) otherwise. Equal ids are not proof of one host (cloned images)."""
     if a.get("daemon_id") and b.get("daemon_id"):
         return a["daemon_id"] == b["daemon_id"]
     return None
 
 
 def ack_state(request: dict, acks: list, now: float) -> str:
-    """Delivery state of a request. An ack counts only when it comes from the targeted peer on the targeted host."""
-    targets = {t["name"]: t["host"] for t in request.get("targets", [])}
+    """Delivery state of one request. request: {id, created, expires, targets:[{session, host}], delivered}. An ack counts only
+    when it names this request id, comes from a targeted session with its targeted host, and is dated inside [created, expires]."""
+    targets = {t["session"]: t["host"] for t in request.get("targets", []) if isinstance(t, dict) and "session" in t}
     if not targets:
         return "NOT_DELIVERED"
-    good = {a["peer"] for a in acks if a.get("peer") in targets and a.get("host") == targets[a["peer"]]}
+    lo, hi = request.get("created", 0), request.get("expires", 0)
+    good = {a.get("session") for a in acks
+            if a.get("request") == request.get("id") and a.get("session") in targets and a.get("host") == targets[a["session"]]
+            and isinstance(a.get("at"), (int, float)) and lo <= a["at"] <= hi}
     if set(targets) <= good:
         return "ACKNOWLEDGED"
-    if now > request.get("expires", 0):
-        return "NOT_DELIVERED" if not request.get("delivered") else "EXPIRED"
-    return "DELIVERED" if request.get("delivered") else "CREATED"
+    delivered = bool(request.get("delivered")) or bool(good)
+    if now > hi:
+        return "EXPIRED" if delivered else "NOT_DELIVERED"
+    return "DELIVERED" if delivered else "CREATED"
 
 
 def main(argv=None) -> int:
@@ -164,12 +200,23 @@ def main(argv=None) -> int:
         doc = json.loads(pathlib.Path(a.request).read_text())
         print(json.dumps(route(doc["request"], host_id(), doc.get("peers", [])), indent=1, sort_keys=True))
         return 0
-    cmd = ["docker"] + (["--context", a.context] if a.context else []) + ["info", "--format", "{{.ID}}"]
+    ctx = a.context
+    if ctx is not None and (not ctx or ctx.startswith("-")):
+        print(json.dumps({"local": False, "error": "invalid context name"}))
+        return 2
+    # DOCKER_HOST overrides the context for every docker command, so it decides the effective endpoint when no context is named.
+    override = os.environ.get("DOCKER_HOST") if ctx is None else None
     try:
-        did = subprocess.run(cmd, capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL).stdout.strip() or None
-        ep = subprocess.run(["docker", "context", "inspect"] + ([a.context] if a.context else []) +
-                            ["--format", "{{.Endpoints.docker.Host}}"], capture_output=True, text=True, timeout=15,
-                            stdin=subprocess.DEVNULL).stdout.strip()
+        if override:
+            ep = override
+        else:
+            r = subprocess.run(["docker", "context", "inspect"] + ([ctx] if ctx else []) +
+                               ["--format", "{{.Endpoints.docker.Host}}"], capture_output=True, text=True, timeout=15,
+                               stdin=subprocess.DEVNULL)
+            ep = r.stdout.strip() if r.returncode == 0 else ""
+        i = subprocess.run(["docker"] + (["--context", ctx] if ctx else []) + ["info", "--format", "{{.ID}}"],
+                           capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+        did = i.stdout.strip() if i.returncode == 0 and i.stdout.strip() not in ("", "<no value>") else None
     except (OSError, subprocess.SubprocessError):
         did, ep = None, ""
     print(json.dumps(docker_scope(ep, did), sort_keys=True))
