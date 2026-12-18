@@ -182,6 +182,19 @@ Omit file chronology and unsupported completion claims.
   authorized owner on the **current** head is required. Dependabot, Renovate and other bots
   are non-owner even with write access. The agent never submits, simulates or substitutes
   that approval; it requests it and continues automatically once it exists.
+- **Approval exceptions (ADR-0024; staged, not yet in effect for bots)**: an approval
+  exception is never a CI, review or merge-governance exception. Class A is the owner
+  exception: owner or delegated-agent PRs need no additional human approval for routine
+  approval, still with independent semantic review, validation and the gate. A verified
+  dependency-bot PR (Class B) may later be merged without the owner's formal approval
+  (`approval_basis=maintenance-exception`) only when every ADR-0024 condition holds,
+  including an independent review of the exact head and base recorded as
+  `OWNER-MERGE-MAINTENANCE-REVIEW`, and never when GitHub requires a review. **Until the
+  gate and runner changes of ADR-0024 PR 3 and PR 4 land and the owner reinstalls the
+  runner, Class B/C approval above applies unchanged.** Non-exempt: approval or governance
+  policy, material architecture or product design, security-sensitive changes needing a
+  designated reviewer, credential/IAM/payment/production authorization, founder-approved
+  release or deployment, unauthorized external contributors.
 - Independent agent engineering review, GitHub review approval, repository merge
   eligibility and host authorization are four separate things; none stands in for another.
   GitHub's own required-review rules (branch protection, rulesets, CODEOWNERS) still
@@ -223,7 +236,7 @@ spelling. `owner-merge-gate.py check --settings <user settings>` prints one `mer
 command (outcome ALLOW; run it as printed after writing the review-evidence file the gate names, and only after an independent review
 PASS at that exact head), otherwise the pinned `gh pr merge` (outcome ASK; the host prompts and a human answers). The runner re-validates
 class, head, checks and repository limits itself; its refusal, like any host or GitHub denial, is final: do not retry through `gh`, `rtk gh`,
-the GitHub MCP merge tool, the API or a wrapper. Non-owner and bot PRs still need the genuine owner approval first.
+the GitHub MCP merge tool, the API or a wrapper. Non-owner and bot PRs still need the genuine owner approval first (bot PRs until ADR-0024 is in effect).
 
 The merge is its own tool call: never combine it with a review comment, CI polling, a readback (`gh pr view`, `gh api`), a pipe, `head`/`tail`, `&&`, `;` or any other chaining. The order is: independent review, check the exact PR head, verify required CI, run `owner-merge-gate.py check`, write the review evidence at the printed `evidence_path` (its own call; only by an authorized path, never self-approved), run the printed `merge_command` alone, then verify the merged state with `owner-merge-gate.py verify` in a separate call. A compound shell call matches no merge rule, so the host asks about the whole thing; that is a workflow error, not a runner failure.
 

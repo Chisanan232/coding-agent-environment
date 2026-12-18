@@ -11,7 +11,7 @@ re-validates everything itself before it starts the one mutating call, `gh pr me
 | Guard | Where decided |
 |---|---|
 | Repository is in the owner's runner allowlist (`~/.claude/owner-merge-runner-allowlist.json`, owner-reviewed) | runner |
-| Author class: A = the authenticated owner identity (no GitHub approval needed), B = verified dependency bot, C = anyone else; B and C need a genuine `APPROVED` review at the exact head | runner (`decide`) |
+| Author class: A = the authenticated owner identity (no GitHub approval needed), B = verified dependency bot, C = anyone else; B and C need a genuine `APPROVED` review at the exact head (B: ADR-0024 maintenance exception staged, not in effect yet) | runner (`decide`) |
 | Exact current head equals `--expect-head`; GitHub enforces it again with `--match-head-commit` | runner + GitHub |
 | Independent engineering review evidence for that head (reviewer id on the allowlist, not older than the allowlist's limit) | runner |
 | The allowlisted required checks are green on that head; no `CHANGES_REQUESTED`; PR open, not draft, mergeable and clean | runner |

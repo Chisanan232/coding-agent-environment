@@ -40,7 +40,7 @@ Classify each PR into one of:
 |---|---|
 | `ready-to-merge` | All `engineering-workflow` merge gates met |
 | `blocked-ci` | CI is red |
-| `blocked-review` | Non-owner or bot PR without a genuine owner `APPROVED` review on the current head, or unresolved review requests. An owner-authored PR is never `blocked-review` for lacking a formal approval alone |
+| `blocked-review` | Non-owner or bot PR without a genuine owner `APPROVED` review on the current head, or unresolved review requests. (ADR-0024 bot exception staged, not in effect.) An owner-authored PR is never `blocked-review` for lacking a formal approval alone |
 | `blocked-conflict` | Merge conflict present |
 | `blocked-comments` | Unresolved blocking review comments |
 | `bot-pr-clean` | Bot author, CI green, no conflict |

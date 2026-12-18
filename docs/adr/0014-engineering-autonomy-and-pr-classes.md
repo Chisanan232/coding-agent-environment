@@ -54,6 +54,8 @@ class, and how personal and corporate machines treat outbound data.
 
 - Third-party PRs cannot be merged on agent evidence alone; the owner's real approval is
   required and `--admin` is never printed for them.
+  (ADR-0024 stages an exception for dependency-bot PRs; it is not in effect until its gate and runner
+  changes land. Until then this rule applies unchanged.)
 - The gate cannot tell whether the owner or the agent (same token) typed an approval. This is
   stated, mitigated by policy and the host's Self-Approval rule, and not hidden.
 - "CI green" is every reported check passing, not the required set; the CI-unavailable
