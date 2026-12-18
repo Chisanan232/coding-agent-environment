@@ -1590,17 +1590,80 @@ class IncidentView(Base):
             self.tick()
             self.assertIsNotNone(self.view()['logged_in_since'])
 
-    def test_a_failure_after_the_window_started_blocks_readiness(self):
+    def make_ready(self):
         self.open_incident()
         self.status_value = 'logged-in'
         self.clock.advance(20)
         self.tick()
-        self.clock.advance(60)
-        self.add('sid-a', None, rec_fail('sid-a', self.clock.now - 5))      # the login did not really fix it
+        self.clock.advance(cw.READY_LOGGED_IN_S + 5)
         self.tick()
-        self.clock.advance(cw.READY_LOGGED_IN_S + 10)
+        self.assertTrue(self.view()['ready'])
+
+    def test_a_late_failure_restarts_the_window_instead_of_defeating_readiness(self):
+        self.make_ready()
+        self.clock.advance(30)
+        self.add('sid-a', None, rec_fail('sid-a', self.clock.now - 5))      # an in-flight error right after sign-in
         self.tick()
         self.assertFalse(self.view()['ready'])
+        self.add('sid-a', None, rec_ok('sid-a', self.clock.now + 1))
+        self.clock.advance(cw.READY_LOGGED_IN_S - 10)
+        self.tick()
+        self.assertFalse(self.view()['ready'])                               # the window has not run its course yet
+        self.clock.advance(20)
+        self.tick()
+        self.assertTrue(self.view()['ready'])                                # and it recovers once the session is clean
+
+    def test_a_failing_session_the_veto_kept_out_of_the_incident_still_blocks_readiness(self):
+        self.make_ready()
+        self.clock.advance(30)
+        self.add('sid-c', 'gamma', rec_ok('sid-c', self.clock.now - 60), rec_fail('sid-c', self.clock.now - 5))
+        self.tick()
+        self.assertFalse(self.view()['ready'])
+
+    def test_track_login_counts_failures_of_sessions_that_never_joined_the_incident(self):
+        auth = cw.empty_state()['auth']
+        auth.update(active=True, logged_in_since=1000.0, sids={})
+        analysis = {'sessions': {'x': {'hash': 'a' * 12, 'native_last': 1500.0, 'oauth_last': None}}}
+        cw._track_login(auth, analysis, 'logged-in', 2000.0)
+        self.assertEqual(auth['last_fail'], 1500.0)
+        self.assertEqual(auth['logged_in_since'], 2000.0)                    # window restarted after the failure
+        analysis['sessions']['x']['native_last'] = 3000.0                    # future-dated: not evidence
+        cw._track_login(auth, analysis, 'logged-in', 2100.0)
+        self.assertEqual(auth['last_fail'], 1500.0)
+        self.assertEqual(auth['logged_in_since'], 2000.0)
+
+    def test_stale_ticks_and_gaps_never_report_ready(self):
+        self.make_ready()
+        self.clock.advance(10 * HOUR)                                        # agent stopped: nothing observed the login since
+        self.assertFalse(self.view()['ready'])
+        self.tick()                                                          # the gap tick restarts the window
+        v = self.view()
+        self.assertFalse(v['ready'])
+        self.assertEqual(v['logged_in_since'], self.state()['auth']['logged_in_since'])
+        self.clock.advance(cw.READY_LOGGED_IN_S + 5)
+        self.tick()
+        self.assertTrue(self.view()['ready'])
+
+    def test_profile_is_the_one_that_opened_the_incident(self):
+        with unittest.mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.root / 'cfg-a')}):
+            self.open_incident()
+            opened = cw.profile_id()
+        with unittest.mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.root / 'cfg-b')}):
+            self.assertEqual(self.view()['profile'], opened)                 # a caller with another environment cannot relabel it
+            self.assertNotEqual(cw.profile_id(), opened)
+
+    def test_incident_opened_by_older_code_reports_unknown_profile_and_is_not_ready(self):
+        self.open_incident()
+        st = self.state()
+        for k in ('profile', 'logged_in_since', 'last_fail'):
+            st['auth'].pop(k, None)
+        (self.root / 'watch/state.json').write_text(json.dumps(st))
+        v = self.view()
+        self.assertIsNone(v['profile'])
+        self.assertFalse(v['ready'])
+        self.status_value = 'logged-in'
+        self.clock.advance(10)
+        self.assertEqual(self.tick()['notices'], [])                         # no re-alert from the upgrade
 
     def test_closed_schema_has_hashes_only(self):
         self.open_incident()
