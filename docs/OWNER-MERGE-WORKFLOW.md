@@ -406,7 +406,7 @@ Unchanged: `self`, `author`, `coordinator` and the authenticated login are never
 - Provenance stays in the review comment: the actual agent, session or run identifier, the exact reviewed SHA, the findings and the evidence. If a later commit lands after the review, say what changed and whether it was re-reviewed. Never relabel a self-review as independent and never invent an identity.
 - The author, or the coordinator that wrote a fix, is not the reviewer of that fix. A reviewed fix still needs a review of its own head.
 - The runner reads `~/.claude/owner-merge-runner-allowlist.json`: a repository needs an entry with its real `required_checks` and `reviewers` before the runner will merge it, and its base branch needs server-side required checks that cover them (`protection_capability: private-free-app-level` only for a private repository on a plan without branch protection; that mode is app-level enforcement, not server-side protection). Editing that file is an owner-authorized step, so a session reports the repository name instead of editing it.
-- Pull requests by anyone other than the owner (class B and C below) still need the owner's genuine GitHub approval on the exact head. Agent review does not replace it.
+- Pull requests by anyone other than the owner (class B and C below) still need the owner's genuine GitHub approval on the exact head. Agent review does not replace it. The only planned exception is the class B maintenance exception of ADR-0024, which is **not in effect** until the gate and runner changes land and the runner is reinstalled.
 - Publication, tagging and deployment are not covered by any of this and keep their own approval.
 
 ## What this does not do
@@ -434,6 +434,15 @@ changes it and fails closed when it cannot verify the author.
 | B | A verified dependency bot (`dependabot`, `renovate`: bot flag, bot branch, bot-only commits, dependency manifests only) | A real GitHub APPROVE by the owner identity itself (not any other reviewer or bot) on the exact head | `WAIT` with `approve_command` until the owner (never the agent) approves, then the pinned merge command |
 | C | Anyone else, including a failed bot check | A genuine GitHub APPROVED review by the owner on the exact head; the agent's comment never substitutes; `--admin` is never printed | the pinned merge command |
 | unverified | Missing, deleted or ghost author | Refused: request owner review | nothing |
+
+Class B approval basis (ADR-0024, **staged: not in effect until the gate and runner support it**; today every class B PR needs the
+approval in the table): `owner-approval` (the table) or `maintenance-exception`, which replaces the formal approval with an independent
+review of the exact head and `base_sha` and only when pinned bot ids and `Bot` type, verified-signed bot commits, a narrow dependency file
+set, no provable major bump, no `REVIEW_REQUIRED`/`BLOCKED` state, behind-base 0, no conflicts and resolved threads all hold. The record is
+the `OWNER-MERGE-REVIEW` and `OWNER-MERGE-PROVENANCE` lines plus `OWNER-MERGE-MAINTENANCE-REVIEW head=<40hex> base_sha=<baseRefOid>
+reviewer=<role> compatibility=PASS regressions=PASS security=PASS architecture=PASS integration=PASS scope=dependency-maintenance
+decision_required=none`. It is not a CI exception and never covers the non-exempt categories of ADR-0024. The agent still never submits
+or simulates a GitHub approval.
 
 For B and C the owner identity must be the repository owner account or an active org
 administrator; write access alone is not enough.
