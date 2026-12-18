@@ -28,6 +28,7 @@ import os
 import pathlib
 import platform
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -221,44 +222,75 @@ MAX_CHAIN = 64
 OK, UNVERIFIED = "OK", "UNVERIFIED"
 
 
+def _etime_seconds(text: str) -> int | None:
+    """ps etime `[[dd-]hh:]mm:ss` to seconds. Elapsed time is timezone- and DST-independent, unlike lstart."""
+    m = re.fullmatch(r"(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)", text.strip())
+    if not m:
+        return None
+    d, h, mi, se = (int(x or 0) for x in m.groups())
+    return ((d * 24 + h) * 60 + mi) * 60 + se
+
+
+def _claude_bin() -> str | None:
+    """Absolute path of the claude CLI: HOST_ROUTING_CLAUDE_BIN if set (must be an absolute executable), else PATH lookup."""
+    cfg = os.environ.get("HOST_ROUTING_CLAUDE_BIN")
+    cand = cfg if cfg else shutil.which("claude")
+    return cand if cand and os.path.isabs(cand) and os.access(cand, os.X_OK) else None
+
+
+def _valid_pid(pid) -> bool:
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+
+
 class Probe:
-    """Every process/file/env fact `local_peers` and `caller_is` need, so tests can substitute them."""
+    """Every process/file/env fact `local_peers` and `caller_is` need, so tests can substitute them.
+
+    Trust assumption: all checks are same-uid. A same-uid process could create a 0600 socket or fake a listing, so a socket that
+    exists does not prove it belongs to that pid; this only separates this user's local sessions from other hosts and users."""
 
     def agents_json(self) -> str | None:
+        exe = _claude_bin()
+        if exe is None:
+            return None
         try:
-            r = subprocess.run(["claude", "agents", "--json"], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL)
+            r = subprocess.run([exe, "agents", "--json"], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError):
             return None
         return r.stdout if r.returncode == 0 else None
 
     def uid(self) -> int:
-        return os.getuid()
+        return os.geteuid()
+
+    def _ps(self, pid: int):
+        """(uid, stat, elapsed_seconds, ppid) from one ps call, or None."""
+        if not _valid_pid(pid):
+            return None
+        try:
+            out = subprocess.run(["ps", "-o", "uid=,stat=,etime=,ppid=", "-p", str(pid)], capture_output=True, text=True,
+                                 timeout=5, stdin=subprocess.DEVNULL, env={"LC_ALL": "C", "PATH": "/bin:/usr/bin"}).stdout.split()
+            if len(out) != 4:
+                return None
+            el = _etime_seconds(out[2])
+            return (int(out[0]), out[1], el, int(out[3])) if el is not None else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
 
     def alive(self, pid: int) -> bool:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return False  # exists but is not ours
-        return True
+        """Exists, is owned by this uid (not inferred from EPERM) and is not a zombie."""
+        info = self._ps(pid)
+        return info is not None and info[0] == self.uid() and not info[1].startswith("Z")
+
+    def now(self) -> float:
+        return time.time()
 
     def start_time(self, pid: int) -> float | None:
-        """Process start as epoch seconds (ps lstart, local time), or None."""
-        try:
-            out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5,
-                                 stdin=subprocess.DEVNULL, env={"LC_ALL": "C", "PATH": "/bin:/usr/bin"}).stdout.strip()
-            return time.mktime(time.strptime(out, "%a %b %d %H:%M:%S %Y")) if out else None
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return None
+        """Process start as epoch seconds, from elapsed time (no timezone involved), or None."""
+        info = self._ps(pid)
+        return self.now() - info[2] if info else None
 
     def parent(self, pid: int) -> int | None:
-        try:
-            out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True, timeout=5,
-                                 stdin=subprocess.DEVNULL, env={"LC_ALL": "C", "PATH": "/bin:/usr/bin"}).stdout.strip()
-            return int(out) if out else None
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return None
+        info = self._ps(pid)
+        return info[3] if info else None
 
     def lstat(self, path: str):
         try:
@@ -284,7 +316,7 @@ def _private_socket(probe, pid: int) -> bool:
 
 def _same_host_session(probe, s: dict) -> bool:
     pid, started = s.get("pid"), s.get("startedAt")
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or not _num(started) or not probe.alive(pid):
+    if not _valid_pid(pid) or not _num(started) or not probe.alive(pid):
         return False
     t = probe.start_time(pid)
     if t is None or abs(t - started / 1000.0) > START_TOLERANCE_S:
@@ -313,37 +345,46 @@ def local_peers(probe: Probe | None = None, own_host=None) -> dict:
     if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
         out["reason"] = "sessions need unique non-empty sessionId"
         return out
+    pids = [s.get("pid") for s in doc if _valid_pid(s.get("pid"))]
+    if len(set(pids)) != len(pids):
+        out["reason"] = "duplicate pids across sessions"
+        return out
     me = own_host if own_host is not None else host_id()
     for s in doc:
         same = _same_host_session(probe, s)
         out["peers"].append({"session": s["sessionId"], "name": s.get("name") if isinstance(s.get("name"), str) else "",
-                             "host": me if same and valid_host(me) else None, "pid": s.get("pid") if same else None,
-                             "kind": s.get("kind"), "state": s.get("status")})
+                             "host": me if same and valid_host(me) else None, "pid": s["pid"] if same else None,
+                             "started_at": s["startedAt"] if same else None,
+                             "kind": s["kind"] if isinstance(s.get("kind"), str) else None,
+                             "state": s["status"] if isinstance(s.get("status"), str) else None})
     out["status"], out["reason"] = OK, "listing parsed; host set only for proven same-host sessions"
     return out
 
 
-def caller_is(session_id: str, probe: Probe | None = None, peers: dict | None = None) -> bool:
+def caller_is(session_id: str, probe: Probe | None = None) -> bool:
     """True only when the caller's session env id equals `session_id` AND the caller's parent-process chain reaches that
-    session's verified local pid. Fails closed on an unverified listing, an unproven session or a broken chain."""
+    session's verified local pid. The same-host proof is always recomputed here (a caller cannot supply peers), and is repeated
+    after the chain walk so a pid reused meanwhile is rejected. Fails closed on an unverified listing, an unproven session or a
+    broken chain. Same-uid trust assumption: see Probe."""
     probe = probe or Probe()
     if not isinstance(session_id, str) or not session_id or probe.session_env() != session_id:
         return False
-    listing = peers if peers is not None else local_peers(probe)
+    listing = local_peers(probe)
     if listing.get("status") != OK:
         return False
     target = next((p for p in listing["peers"] if p["session"] == session_id and p.get("host") and p.get("pid")), None)
     if target is None:
         return False
-    pid, seen = probe.own_pid(), set()
+    pid, seen, reached = probe.own_pid(), set(), False
     for _ in range(MAX_CHAIN):
         if pid == target["pid"]:
-            return True
-        if pid is None or pid <= 1 or pid in seen:
+            reached = True
+            break
+        if not _valid_pid(pid) or pid <= 1 or pid in seen:
             return False
         seen.add(pid)
         pid = probe.parent(pid)
-    return False
+    return reached and _same_host_session(probe, {"pid": target["pid"], "startedAt": target["started_at"]})
 
 
 def main(argv=None) -> int:
