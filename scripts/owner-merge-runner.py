@@ -74,8 +74,12 @@ LOCAL_CI_KEYS = {"classification", "head", "run_at", "checks"}
 LOCAL_CI_CHECK_KEYS = {"name", "exit_code", "tests"}
 # SPE-259 hosted_equivalents: a local check may also state the platform it genuinely ran on (the recorder proves it with a nonce
 # probe, owner-merge-local-ci.py). Evidence without it is treated as run on the evidence host's own platform.
-LOCAL_CI_OPTIONAL_CHECK_KEYS = {"platform"}
+LOCAL_CI_OPTIONAL_CHECK_KEYS = {"platform", "arch"}
 EXEC_PLATFORMS = ("darwin", "linux", "win32")
+# The CPU architecture a check proved (owner-merge-local-ci.py four-token probe). Pinned equal to owner-merge-gate.py by tests.
+EXEC_ARCHS = ("x86_64", "aarch64")
+# Architecture hints a hosted job name may carry (whole tokens, so "alarm" never counts). x86 and x64 both mean x86_64.
+HOSTED_ARCH_TOKENS = {"arm": "aarch64", "arm64": "aarch64", "aarch64": "aarch64", "x64": "x86_64", "x86": "x86_64", "amd64": "x86_64"}
 PLAN_LIMIT_RE = re.compile(r"Upgrade to GitHub Pro or make this repository public")
 CAPABILITIES = {"server-enforced", "private-free-app-level"}
 TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
@@ -459,7 +463,8 @@ def valid_hosted_equivalents(eq, local_equivalent_ci, required_local):
         return False
     for name, spec in eq.items():
         if not (isinstance(name, str) and name.strip() and name == name.strip() and isinstance(spec, dict)
-                and set(spec) == {"checks", "platform"} and spec["platform"] in EXEC_PLATFORMS):
+                and {"checks", "platform"} <= set(spec) <= {"checks", "platform", "arch"} and spec["platform"] in EXEC_PLATFORMS
+                and spec.get("arch", EXEC_ARCHS[0]) in EXEC_ARCHS):
             return False
         checks = spec["checks"]
         if not (isinstance(checks, list) and checks
@@ -467,6 +472,8 @@ def valid_hosted_equivalents(eq, local_equivalent_ci, required_local):
                 and len(set(checks)) == len(checks)):
             return False
         if hosted_label_platforms(name) - {spec["platform"]}:
+            return False
+        if "arch" in spec and hosted_label_archs(name) - {spec["arch"]}:   # a name saying arm64 or x64 cannot map to the other CPU
             return False
     return True
 
@@ -530,7 +537,8 @@ def repo_config(allow, repo):
             "max_evidence_age_hours": age, "require_signed_evidence": signed, "local_equivalent_ci": lci,
             "independent_github_reviewers": [x.lower() for x in ind], "protection_capability": cap,
             "required_local_checks": list(rlc), "local_gate_only": gate_only,
-            "hosted_equivalents": {k: {"checks": list(v["checks"]), "platform": v["platform"]} for k, v in equivalents.items()},
+            "hosted_equivalents": {k: {"checks": list(v["checks"]), "platform": v["platform"], **({"arch": v["arch"]} if "arch" in v else {})}
+                                 for k, v in equivalents.items()},
             "merge_method": method, "jira_projects": list(projects)}
 
 
@@ -566,10 +574,12 @@ def fresh_ts(value, label, cfg, now):
 
 
 class LocalChecks(dict):
-    """{check name: tests} of validated local_ci evidence; `platforms` holds the execution platform a check recorded, if it did."""
+    """{check name: tests} of validated local_ci evidence; `platforms` and `archs` hold the execution platform and CPU architecture
+    a check recorded, if it did."""
     def __init__(self):
         super().__init__()
         self.platforms = {}
+        self.archs = {}
 
 
 def check_local_ci(lc, head, cfg, now):
@@ -590,7 +600,8 @@ def check_local_ci(lc, head, cfg, now):
         raise Refused(bad + ["local_ci checks missing or empty"])
     for e in entries:
         ok = isinstance(e, dict) and LOCAL_CI_CHECK_KEYS <= set(e) <= LOCAL_CI_CHECK_KEYS | LOCAL_CI_OPTIONAL_CHECK_KEYS \
-            and isinstance(e["name"], str) and e["name"] and e.get("platform", EXEC_PLATFORMS[0]) in EXEC_PLATFORMS
+            and isinstance(e["name"], str) and e["name"] and e.get("platform", EXEC_PLATFORMS[0]) in EXEC_PLATFORMS \
+            and e.get("arch", EXEC_ARCHS[0]) in EXEC_ARCHS and ("arch" not in e or "platform" in e)
         ok = ok and all(isinstance(e[k], int) and not isinstance(e[k], bool) for k in ("exit_code", "tests"))
         if not ok:
             raise Refused(bad + ["local_ci check entry is malformed"])
@@ -601,6 +612,8 @@ def check_local_ci(lc, head, cfg, now):
         out[e["name"]] = e["tests"]
         if "platform" in e:
             out.platforms[e["name"]] = e["platform"]
+        if "arch" in e:
+            out.archs[e["name"]] = e["arch"]
     if bad:
         raise Refused(bad)
     return out
@@ -1102,6 +1115,11 @@ def hosted_label_platforms(name):
     return {plat for label, plat in HOSTED_PLATFORMS if label in low}
 
 
+def hosted_label_archs(name):
+    """CPU architectures hinted by whole tokens of a hosted job name (arm64, aarch64, x64, amd64...); empty when it names none."""
+    return {HOSTED_ARCH_TOKENS[t] for t in re.split(r"[^a-z0-9]+", name.lower()) if t in HOSTED_ARCH_TOKENS}
+
+
 def hosted_platform_problem(name, platform=None):
     """A reason when the hosted job name carries an OS label the evidence platform cannot cover, else None. Unless the check's own
     recorded platform is given, the local evidence stands in for a hosted job only on this host's platform."""
@@ -1141,7 +1159,21 @@ def recorded_platform(local, name):
     return "darwin" if h.startswith("darwin") else "win32" if h.startswith("win") else "linux" if h.startswith("linux") else h
 
 
-def local_covers(cfg, local, name, by_set):
+def mapped_arch_problem(spec, local):
+    """Why the evidence does not carry the CPU architecture a mapping declares, else None. No fall-back to the host's CPU: an
+    aarch64 container never stands in for an x86_64 hosted job, and unlabelled evidence proves no architecture."""
+    if "arch" not in spec:
+        return None
+    archs = getattr(local, "archs", {})
+    for c in spec["checks"]:
+        if archs.get(c) != spec["arch"]:
+            have = archs.get(c)
+            return (f"architecture mismatch: check {c} recorded " + (f"{have}" if have else "no architecture")
+                    + f", the mapping requires {spec['arch']}")
+    return None
+
+
+def local_covers(cfg, local, name, by_set, notes=None):
     """Whether this head's local evidence may stand in for the hosted check `name` (hosted-side proof is separate).
     1. An owner-approved hosted_equivalents entry (SPE-259) decides alone, with no fall-through to the routes below: every mapped
        local check must be present, passing (load_evidence) and must have recorded exactly the required execution platform
@@ -1153,13 +1185,18 @@ def local_covers(cfg, local, name, by_set):
         # An explicit recorded platform is required: unlike the unmapped routes there is no host fallback, so legacy or
         # unlabelled evidence never counts as proof of the mapped platform.
         platforms = getattr(local, "platforms", {})
-        return all(c in local and platforms.get(c) == spec["platform"] for c in spec["checks"])
+        if not all(c in local and platforms.get(c) == spec["platform"] for c in spec["checks"]):
+            return False
+        problem = mapped_arch_problem(spec, local)
+        if problem and notes is not None:
+            notes.append(f"hosted check {name}: {problem}")
+        return problem is None
     if name in local:
         return not hosted_platform_problem(name, recorded_platform(local, name))
     return by_set and not hosted_platform_problem(name)
 
 
-def unavailable_checks(runner, repo, facts, head, cfg, local):
+def unavailable_checks(runner, repo, facts, head, cfg, local, notes=None):
     """Checks the LOCAL_EQUIVALENT_CI exception may stand in for (SPE-259, one policy shared with owner-merge-gate.py).
     Hosted side: every non-SUCCESS entry of the check is a GitHub Actions CheckRun of this exact head that GitHub reports
     as never started (completed, zero steps, no runner) AND carries GitHub's billing annotation, or is a matrix job
@@ -1177,7 +1214,7 @@ def unavailable_checks(runner, repo, facts, head, cfg, local):
     optional = {check_entry(c)[0] for c in rollup} - set(cfg["required_checks"])
     cause, names = {}, {}
     for name in list(cfg["required_checks"]) + sorted(optional):
-        if not local_covers(cfg, local, name, by_set):
+        if not local_covers(cfg, local, name, by_set, notes):
             continue
         bad = [(c, verdict) for c in rollup for n, verdict in [check_entry(c)] if n == name and verdict != "SUCCESS"]
         if not bad or not only_actions_runs(runner, repo, head, name):
@@ -1322,9 +1359,13 @@ def evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin=None):
     # Same pre-pass idea for path-filtered skips: assume every required skip is provable until the real proof runs.
     decide(facts, repo, pr, head, me, cfg, pre, frozenset(cfg["required_checks"]))
     digest, local = load_evidence(evidence, head, repo, pr, base, cfg, key, clock())
-    exempt = unavailable_checks(runner, repo, facts, head, cfg, local)
+    notes = []
+    exempt = unavailable_checks(runner, repo, facts, head, cfg, local, notes)
     skip_ok = path_filtered_skips(runner, repo, facts, head, cfg)
-    pr_class, checks = decide(facts, repo, pr, head, me, cfg, exempt, skip_ok)
+    try:
+        pr_class, checks = decide(facts, repo, pr, head, me, cfg, exempt, skip_ok)
+    except Refused as e:
+        raise Refused(e.reasons + notes) from None
     if pin is not None and digest != pin["evidence"]:
         raise Refused(["evidence file changed since the first read"])
     info = {"waived": True}
