@@ -9,6 +9,8 @@ the admission monitor must NOT detect or alert on authentication; hosting this s
   claude-auth-watch.py scan [--json]                 read-only, closed-schema classification of every affected session
   claude-auth-watch.py tick [--send] [--if-due]      scan; with --send, ONE deduplicated notice per incident, ONE on recovery
   claude-auth-watch.py status                        last tick result, read-only
+  claude-auth-watch.py incident                      read-only closed-schema view of the open incident (hashes only) for its resume owner: ready after
+                                                     a definite logged-in run of READY_LOGGED_IN_S with no later failure (SPE-262)
   claude-auth-watch.py reconcile --since EPOCH       read-only post-sign-in report: survivors, results, resumed work, duplicates
   claude-auth-watch.py plist --checkout DIR          print the launchd agent; installs nothing
 
