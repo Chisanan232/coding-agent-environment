@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -1528,6 +1529,120 @@ class Cli(Base):
         observe = self.run_cli('plist', '--checkout', str(ROOT), '--observe-only').stdout
         self.assertNotIn('--send', observe)
         self.assertEqual(self.run_cli('plist', '--checkout', str(self.root)).returncode, 2)
+
+
+class IncidentView(Base):
+    """SPE-262: the read-only incident view the resume owner polls. Never calls the real `claude auth status` (status is injected)."""
+    KEYS = {'schema', 'at', 'active', 'phase', 'key', 'epoch', 'logged_in_since', 'ready', 'host', 'uid', 'profile', 'sessions', 'alert_handed_off'}
+
+    def view(self):
+        return cw.incident_view(cw.sanitize_state(self.state())[0], self.clock(), 'testhost')
+
+    def open_incident(self):
+        self.two_failures()
+        self.tick()
+
+    def test_inactive_incident_is_never_ready(self):
+        self.status_value = 'logged-in'
+        self.tick()
+        v = cw.incident_view(cw.empty_state(), self.clock(), 'testhost')
+        self.assertFalse(v['active'])
+        self.assertFalse(v['ready'])
+        self.assertEqual(v['sessions'], [])
+
+    def test_not_ready_while_logged_out(self):
+        self.open_incident()
+        self.clock.advance(300)
+        self.tick()
+        v = self.view()
+        self.assertTrue(v['active'])
+        self.assertFalse(v['ready'])
+        self.assertIsNone(v['logged_in_since'])
+
+    def test_ready_after_logged_in_window_even_though_failed_sessions_still_look_fresh(self):
+        self.open_incident()
+        self.status_value = 'logged-in'
+        self.clock.advance(20)
+        self.tick()                                    # first logged-in tick starts the window; both failures are still inside FRESH_S
+        self.assertFalse(self.view()['ready'])
+        self.clock.advance(cw.READY_LOGGED_IN_S - 1)
+        self.tick()
+        self.assertFalse(self.view()['ready'])
+        self.clock.advance(5)
+        self.tick()
+        v = self.view()
+        self.assertTrue(v['ready'])
+        self.assertEqual(v['phase'], 'alerting')       # readiness is not recovery: the watch still announces recovery only on its own evidence
+
+    def test_logged_in_window_resets_on_unknown_or_logged_out(self):
+        self.open_incident()
+        self.status_value = 'logged-in'
+        self.clock.advance(20)
+        self.tick()
+        self.assertIsNotNone(self.view()['logged_in_since'])
+        for other in ('unknown', 'logged-out'):
+            self.status_value = other
+            self.clock.advance(30)
+            self.tick()
+            self.assertIsNone(self.view()['logged_in_since'], other)
+            self.status_value = 'logged-in'
+            self.clock.advance(30)
+            self.tick()
+            self.assertIsNotNone(self.view()['logged_in_since'])
+
+    def test_a_failure_after_the_window_started_blocks_readiness(self):
+        self.open_incident()
+        self.status_value = 'logged-in'
+        self.clock.advance(20)
+        self.tick()
+        self.clock.advance(60)
+        self.add('sid-a', None, rec_fail('sid-a', self.clock.now - 5))      # the login did not really fix it
+        self.tick()
+        self.clock.advance(cw.READY_LOGGED_IN_S + 10)
+        self.tick()
+        self.assertFalse(self.view()['ready'])
+
+    def test_closed_schema_has_hashes_only(self):
+        self.open_incident()
+        v = self.view()
+        self.assertEqual(set(v), self.KEYS)
+        blob = json.dumps(v)
+        for leaked in ('alpha', 'beta', 'sid-a', 'sid-b', str(self.root)):
+            self.assertNotIn(leaked, blob)
+        self.assertEqual(len(v['sessions']), 2)
+        self.assertTrue(all(len(h) == 12 for h in v['sessions']))
+
+    def test_key_is_scoped_to_profile_and_user(self):
+        with unittest.mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.root / 'cfg-a')}):
+            a = cw._signature('testhost', 1000)
+            self.assertEqual(a, cw._signature('testhost', 1000))
+        with unittest.mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.root / 'cfg-b')}):
+            b = cw._signature('testhost', 1000)
+        self.assertNotEqual(a, b)
+        with unittest.mock.patch.object(cw.os, 'getuid', lambda: 99999):
+            self.assertNotEqual(cw._signature('testhost', 1000), b)
+        self.assertNotEqual(cw.profile_id(), str(self.root / 'cfg-a'))
+
+    def test_new_state_fields_survive_sanitize_and_corrupt_values_reset(self):
+        self.open_incident()
+        self.status_value = 'logged-in'
+        self.clock.advance(20)
+        self.tick()
+        st = self.state()
+        self.assertGreater(st['auth']['logged_in_since'], 0)
+        st['auth']['logged_in_since'] = 'nope'
+        st['auth']['last_fail'] = float('inf')
+        clean = cw.sanitize_state(st)[0]['auth']
+        self.assertEqual(clean['logged_in_since'], 0.0)
+        self.assertEqual(clean['last_fail'], 0.0)
+
+    def test_incident_cli_reads_state_without_ticking_or_calling_status(self):
+        out = subprocess.run([sys.executable, str(ROOT / 'scripts/claude-auth-watch.py'), 'incident'], capture_output=True, text=True,
+                             timeout=60, env=dict(os.environ))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        v = json.loads(out.stdout)
+        self.assertEqual(set(v), self.KEYS)
+        self.assertFalse(v['active'])
 
 
 class SafetyShape(unittest.TestCase):
