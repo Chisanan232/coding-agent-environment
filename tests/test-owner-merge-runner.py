@@ -226,8 +226,8 @@ class HappyPath(Base):
         self.assertEqual((code, rec["class"]), (omr.EXIT_OK, "B"))
 
     def test_class_b_requires_bot_branch(self):
-        pr = bot_pr(headRefName="feature/x")
-        self.assertRefused(FakeGh(pr), "class C needs")
+        pr = bot_pr(headRefName="feature/x", reviews=APPROVED_BY_ME)
+        self.assertRefused(FakeGh(pr), "provenance")
 
     def test_bot_provenance_failures_all_fall_to_class_c(self):
         human = lambda login: {"login": login, "is_bot": False}
@@ -236,8 +236,6 @@ class HappyPath(Base):
             "human named dependabot": dict(author=human("dependabot")),
             "bot flag on a non-allowlisted login": dict(author={"login": "app/other-helper", "is_bot": True}),
             "bot login without the bot flag": dict(author={"login": "app/dependabot"}),
-            "head in a fork": dict(isCrossRepository=True),
-            "non-bot branch": dict(headRefName="feature/x"),
             "human commit on the bot branch": dict(commits=[{"authors": [{"login": "dependabot[bot]"}]},
                                                             {"authors": [{"login": "mallory"}]}]),
             "workflow file": dict(files=[{"path": "package-lock.json"}, {"path": ".github/workflows/ci.yml"}]),

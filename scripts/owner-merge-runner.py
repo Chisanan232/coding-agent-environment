@@ -1340,6 +1340,15 @@ def decide(p, repo, pr, head, me, cfg, exempt=frozenset(), skip_ok=frozenset()):
         pr_class = "B"
         if latest.get(me_l, (None, None))[:2] != ("APPROVED", head):
             bad.append("class B needs an APPROVED review by the authenticated user at the expected head")
+    elif norm_bot(author) in BOT_LOGINS or require(p, "author", dict).get("is_bot") is True:
+        # Bot-looking author that failed provenance: the gate calls it class C, but the runner never accepts anything it
+        # accepted less strictly before (ADR-0024 PR 1), so the authenticated user's own approval at the head stays mandatory,
+        # and a bad branch or a fork head stays an outright refusal.
+        pr_class = "C"
+        if not BOT_BRANCH.match(branch) or cross:
+            bad.append("bot PR lacks verified bot branch provenance")
+        if latest.get(me_l, (None, None))[:2] != ("APPROVED", head):
+            bad.append("bot PR failing provenance needs an APPROVED review by the authenticated user at the expected head")
     else:
         pr_class = "C"
         mine = latest.get(me_l, (None, None))[:2] == ("APPROVED", head)
