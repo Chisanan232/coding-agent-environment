@@ -686,7 +686,7 @@ def detail_text(host, names, more=0, missed=0, inc=''):
 def empty_state():
     return {'schema': 1, 'last_tick': None, 'gaps': 0, 'sent_log': [], 'missed': 0, 'rate': {'suppressed': 0, 'last': 0.0},
             'closed': [],
-            'auth': {'active': False, 'phase': 'none', 'epoch': 0, 'key': '', 'started': 0.0, 'last_fresh': 0.0, 'clean_since': 0.0, 'logged_in_since': 0.0, 'last_fail': 0.0, 'profile': '', 'closed_at': 0.0, 'recurred': 0, 'fold_pending': False, 'recurred_at': 0.0, 'sids': {}, 'names': [], 'more': 0, 'alert': new_notice(), 'recovery': new_notice()},
+            'auth': {'active': False, 'phase': 'none', 'epoch': 0, 'key': '', 'started': 0.0, 'last_fresh': 0.0, 'clean_since': 0.0, 'logged_in_since': 0.0, 'last_fail': 0.0, 'tracked_at': 0.0, 'profile': '', 'closed_at': 0.0, 'recurred': 0, 'fold_pending': False, 'recurred_at': 0.0, 'sids': {}, 'names': [], 'more': 0, 'alert': new_notice(), 'recovery': new_notice()},
             'rc': {'active': False, 'epoch': 0, 'key': '', 'last_start': 0.0, 'names': [], 'more': 0, 'notice': new_notice()}, 'last': None}
 
 
@@ -727,7 +727,7 @@ def sanitize_state(raw):
         a['active'] = auth.get('active') is True
         a['phase'] = auth.get('phase') if auth.get('phase') in ('none', 'alerting', 'recovered') else 'none'
         a['epoch'] = inum(auth.get('epoch'), 0, 4 * 10 ** 9) or 0
-        for k in ('started', 'last_fresh', 'clean_since', 'logged_in_since', 'last_fail', 'closed_at', 'recurred_at'):
+        for k in ('started', 'last_fresh', 'clean_since', 'logged_in_since', 'last_fail', 'tracked_at', 'closed_at', 'recurred_at'):
             a[k] = fnum(auth.get(k)) or 0.0
         a['fold_pending'] = auth.get('fold_pending') is True
         a['profile'] = auth['profile'] if isinstance(auth.get('profile'), str) and re.fullmatch(r'[0-9a-f]{12}', auth['profile']) else ''
@@ -762,7 +762,7 @@ def clamp_state(state, now):
     """Schedule times read from disk can never push work out of reach: a retry time is at most RETRY_LOW_S ahead, any recorded past time is at most now."""
     for rec in (state['auth']['alert'], state['auth']['recovery'], state['rc']['notice']):
         rec['next_try'] = min(rec['next_try'], now + RETRY_LOW_S)
-    for holder, keys in ((state['auth'], ('started', 'last_fresh', 'clean_since', 'logged_in_since', 'last_fail', 'closed_at', 'recurred_at')), (state['rc'], ('last_start',)), (state['rate'], ('last',))):
+    for holder, keys in ((state['auth'], ('started', 'last_fresh', 'clean_since', 'logged_in_since', 'last_fail', 'tracked_at', 'closed_at', 'recurred_at')), (state['rc'], ('last_start',)), (state['rate'], ('last',))):
         for k in keys:
             holder[k] = min(holder[k], now)
 
@@ -907,7 +907,7 @@ def _join(auth, analysis, classes):
 def _open_incident(env, state, analysis, epoch, classes, host, names_of, now, out):
     auth = state['auth']
     names = names_of('auth-required')
-    auth.update(active=True, phase='alerting', epoch=epoch, key=_signature(host, epoch), started=now, last_fresh=now, clean_since=0.0, logged_in_since=0.0, last_fail=0.0, profile=profile_id(), closed_at=0.0, recurred=0,
+    auth.update(active=True, phase='alerting', epoch=epoch, key=_signature(host, epoch), started=now, last_fresh=now, clean_since=0.0, logged_in_since=0.0, last_fail=0.0, tracked_at=0.0, profile=profile_id(), closed_at=0.0, recurred=0,
                 fold_pending=False, recurred_at=0.0, names=names[:NAMES_LISTED], more=max(0, len(names) - NAMES_LISTED), alert=new_notice(), recovery=new_notice(), sids={})
     _join(auth, analysis, classes)
     out['notices'].append(_send(state, env.notifier, 'auth-required', auth['alert'], _alert_args(state, auth, host), now))
@@ -986,6 +986,7 @@ def _track_login(auth, analysis, status, now):
     """Maintain `logged_in_since` (start of the current unbroken run of definite logged-in ticks) and `last_fail` (newest failure record seen in ANY
     session, joined or not: a failure the veto kept out of the incident is still a failure). A failure record newer than the window start restarts
     the window, so an in-flight error just after sign-in delays readiness instead of defeating it. Records dated after `now` are not evidence."""
+    auth['tracked_at'] = now          # only send-mode ticks get here: `ready` is bounded by THIS, not by observe-only ticks
     for v in analysis['sessions'].values():
         for ts in (v['native_last'], v['oauth_last']):
             if ts is not None and ts <= now:
@@ -998,13 +999,12 @@ def _track_login(auth, analysis, status, now):
 
 def incident_view(state, now, host):
     """Closed-schema, read-only view of the open incident for its resume owner. Hashes only: no names, paths, ids, accounts or tokens.
-    `ready` means: the watch ticked recently, the status reported logged-in for READY_LOGGED_IN_S with no failure record after the run began,
+    `ready` means: a send-mode tick updated the login window recently (observe-only ticks never refresh it), the status reported logged-in for READY_LOGGED_IN_S with no failure record after the run began,
     and the incident is open. It does NOT prove a usable token (ADR 0020 section 3 risk): the resume owner must still verify real progress.
     `profile` is the profile that opened the incident (None for an incident opened before it was recorded)."""
     a = state['auth']
     since = a['logged_in_since']
-    tick = state['last_tick']
-    fresh_tick = bool(tick) and 0 <= now - tick['wall'] <= 3 * INTERVAL_S
+    fresh_tick = 0 <= now - a['tracked_at'] <= 3 * INTERVAL_S and a['tracked_at'] > 0
     ready = bool(a['active'] and since and fresh_tick and now - since >= READY_LOGGED_IN_S and a['last_fail'] <= since)
     return {'schema': 1, 'at': iso(now), 'active': a['active'], 'phase': a['phase'], 'key': a['key'], 'epoch': a['epoch'],
             'logged_in_since': since or None, 'ready': ready, 'host': host, 'uid': os.getuid(), 'profile': a['profile'] or None,
