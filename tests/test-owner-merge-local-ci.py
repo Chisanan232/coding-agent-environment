@@ -298,6 +298,62 @@ class Recorder(unittest.TestCase):
         _, out, _ = self.record(py("print('x')"))
         self.assertNotIn("platform", json.loads(out.split(" ", 1)[1])["commands"][0])
 
+    # SPE-259: a check may also declare the CPU architecture its probe proves (four-token probe line).
+    NONCE = "os.environ['OWNER_MERGE_PLATFORM_NONCE']"
+
+    def record_arch(self, command, platform="linux", arch="x86_64"):
+        e = self.entry(command)
+        e["platforms"], e["archs"] = {"c0": platform}, {"c0": arch}
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rec.record(REPO, 7, "main", self.wt, e, self.logs)
+        return code, out.getvalue(), err.getvalue()
+
+    def arch_probe(self, tail=" linux x86_64", nonce_expr=NONCE, extra=""):
+        return py(f"import os; {extra}print('OWNER-MERGE-PLATFORM ' + {nonce_expr} + '{tail}')")
+
+    def arch_exit(self, out):
+        return json.loads(out.split(" ", 1)[1])["commands"][0]["exit_code"]
+
+    def test_a_declared_arch_is_recorded_only_when_the_four_token_probe_proves_it(self):
+        code, out, _ = self.record_arch(self.arch_probe())
+        self.assertEqual(code, 0)
+        record = json.loads(out.split(" ", 1)[1])
+        self.assertEqual({k: record["commands"][0][k] for k in ("exit_code", "platform", "arch")}, {"exit_code": 0, "platform": "linux", "arch": "x86_64"})
+        omg.parse_local_record(record)
+        code, out, _ = self.record_arch(self.arch_probe(" linux aarch64"), arch="aarch64")
+        self.assertEqual((code, json.loads(out.split(" ", 1)[1])["commands"][0]["arch"]), (0, "aarch64"))
+
+    def test_a_declared_arch_is_not_proven_by_a_wrong_missing_or_forged_probe(self):
+        cases = {"three-token line only": self.arch_probe(" linux"),
+                 "aarch64 container for an x86_64 declaration": self.arch_probe(" linux aarch64"),
+                 "wrong platform": self.arch_probe(" darwin x86_64"),
+                 "unnormalized arch": self.arch_probe(" linux amd64"),
+                 "guessed nonce": self.arch_probe(nonce_expr="'0' * 32"),
+                 "no probe": py("print('no probe')"),
+                 "extra token": self.arch_probe(" linux x86_64 extra"),
+                 "conflicting arch line": self.arch_probe(extra="print('OWNER-MERGE-PLATFORM ' + os.environ['OWNER_MERGE_PLATFORM_NONCE'] + ' linux aarch64'); "),
+                 "extra three-token line": self.arch_probe(extra="print('OWNER-MERGE-PLATFORM ' + os.environ['OWNER_MERGE_PLATFORM_NONCE'] + ' linux'); ")}
+        for label, command in cases.items():
+            with self.subTest(label):
+                code, out, _ = self.record_arch(command)
+                self.assertEqual(code, 1)
+                self.assertEqual(self.arch_exit(out), rec.PROBE_EXIT)
+
+    def test_a_failed_arch_probe_never_records_a_pass_and_a_failing_check_keeps_its_exit(self):
+        code, out, _ = self.record_arch(self.arch_probe(" linux aarch64"))
+        self.assertNotEqual(self.arch_exit(out), 0)
+        code, out, _ = self.record_arch(py("import os, sys; print('OWNER-MERGE-PLATFORM ' + os.environ['OWNER_MERGE_PLATFORM_NONCE'] + ' linux x86_64'); sys.exit(4)"))
+        self.assertEqual(self.arch_exit(out), 4)
+
+    def test_the_four_token_line_does_not_prove_a_platform_only_declaration(self):
+        code, out, _ = self.record_declared(self.arch_probe(" linux x86_64"))
+        self.assertEqual((code, self.arch_exit(out)), (1, rec.PROBE_EXIT))
+
+    def test_platform_only_checks_record_no_arch(self):
+        _, out, _ = self.record_declared(self.probe())
+        self.assertNotIn("arch", json.loads(out.split(" ", 1)[1])["commands"][0])
+
     def test_argv_is_never_given_to_a_shell(self):
         _, out, _ = self.record(py(f"import sys; print(sys.argv)") + [f"; touch {self.marker}", f"$(touch {self.marker})", "`id`"])
         self.assertFalse(os.path.exists(self.marker))
@@ -753,6 +809,51 @@ class Evidence(unittest.TestCase):
         data["commands"][1]["platform"] = "linux"
         pathlib.Path(self.record_file).write_text(json.dumps(data))
         self.refused("platforms differ")
+
+    def arch_checks(self, tail=" linux x86_64"):
+        probe = py(f"import os; print('OWNER-MERGE-PLATFORM ' + os.environ['OWNER_MERGE_PLATFORM_NONCE'] + '{tail}')")
+        return (py("print('one')"), probe)
+
+    def arch_entry(self, archs=None, tail=" linux x86_64"):
+        e = self.entry(*self.arch_checks(tail))
+        e["platforms"] = {"c1": "linux"}
+        e["archs"] = {"c1": "x86_64"} if archs is None else archs
+        return e
+
+    def record_arch(self, entry):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"HOME": self.home}), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = rec.record(REPO, 7, "main", self.wt, entry, "~/.claude/owner-merge-evidence")
+        return code
+
+    def test_a_proven_arch_flows_into_signed_evidence_and_the_runner_reads_it(self):
+        self.assertEqual(self.record_arch(self.arch_entry()), 0)
+        code, out, err = self.evidence(entry=self.arch_entry())
+        self.assertEqual(code, 0, err)
+        checks = json.loads(pathlib.Path(self.evidence_file).read_text())["local_ci"]["checks"]
+        self.assertEqual(checks[1], {"name": "c1", "exit_code": 0, "tests": 0, "platform": "linux", "arch": "x86_64"})
+        self.assertNotIn("arch", checks[0])
+        cfg = runner_mod.repo_config(runner_mod.load_allowlist(self.allow), REPO)
+        _, local = runner_mod.load_evidence(self.evidence_file, self.head, REPO, "7", "main", cfg, None, time.time())
+        self.assertEqual((local.platforms, local.archs), ({"c1": "linux"}, {"c1": "x86_64"}))
+
+    def test_evidence_refuses_when_recorded_archs_differ_from_the_trust_file(self):
+        self.assertEqual(self.record_arch(self.arch_entry()), 0)
+        self.refused("architectures differ", entry=self.arch_entry(archs={}))
+        self.refused("architectures differ", entry=self.arch_entry(archs={"c1": "aarch64"}))
+
+    def test_a_forged_arch_in_the_record_is_refused(self):
+        data = json.loads(pathlib.Path(self.record_file).read_text())
+        data["commands"][1]["arch"] = "x86_64"   # an arch without a platform is not even a well-formed record
+        pathlib.Path(self.record_file).write_text(json.dumps(data))
+        self.refused("malformed")
+        data["commands"][1]["platform"] = "linux"
+        pathlib.Path(self.record_file).write_text(json.dumps(data))
+        self.refused("platforms differ")
+
+    def test_an_aarch64_run_does_not_become_x86_64_evidence(self):
+        self.assertEqual(self.record_arch(self.arch_entry(archs={"c1": "aarch64"}, tail=" linux aarch64")), 0)
+        self.refused("architectures differ", entry=self.arch_entry(archs={"c1": "x86_64"}, tail=" linux aarch64"))
 
     def test_stale_record_refuses(self):
         self.refused("stale", now=time.time() + 25 * 3600)

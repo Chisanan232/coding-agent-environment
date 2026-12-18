@@ -310,6 +310,52 @@ class PlatformTrustFile(unittest.TestCase):
                 omg.load_local_first(plat_trust(check))
 
 
+class ArchTrustFile(unittest.TestCase):
+    """SPE-259: a declared CPU architecture next to the platform."""
+
+    def check(self, **over):
+        return dict({"name": "linux-test", "argv": ["/opt/owner/linux-check.sh"], "platform": "linux"}, **over)
+
+    def load(self, *checks):
+        return omg.load_local_first(plat_trust(*checks))[PLAT_REPO.lower()]
+
+    def test_a_declared_arch_is_loaded_per_check(self):
+        for arch in ("x86_64", "aarch64"):
+            self.assertEqual(self.load(self.check(arch=arch), {"name": "ruff", "argv": ["ruff"]})["archs"], {"linux-test": arch})
+
+    def test_no_arch_leaves_the_entry_and_the_digest_unchanged(self):
+        entry = self.load(self.check())
+        self.assertNotIn("archs", entry)
+        with_platform_only = omg.local_first_recipe_sha256(entry)
+        self.assertEqual(with_platform_only, omg.local_first_recipe_sha256({"checks": entry["checks"], "env": {}, "platforms": {"linux-test": "linux"}}))
+        # the pre-arch recipe form: platforms only, no archs key
+        import hashlib
+        legacy = {"checks": [{"name": n, "argv": list(a)} for n, a in entry["checks"]], "env": {}, "platforms": {"linux-test": "linux"}}
+        self.assertEqual(with_platform_only, hashlib.sha256(json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()).hexdigest())
+
+    def test_a_declared_arch_changes_the_digest_and_each_arch_differs(self):
+        digests = {omg.local_first_recipe_sha256(self.load(self.check(**over))) for over in ({}, {"arch": "x86_64"}, {"arch": "aarch64"})}
+        self.assertEqual(len(digests), 3)
+
+    def test_malformed_arch_declarations_are_refused(self):
+        bad = {"unknown arch": self.check(arch="arm64"), "amd64 is not normalized": self.check(arch="amd64"), "non string": self.check(arch=1),
+               "empty": self.check(arch=""), "arch without platform": {"name": "a", "argv": ["/x"], "arch": "x86_64"}}
+        for label, check in bad.items():
+            with self.subTest(label), self.assertRaises(ValueError):
+                self.load(check)
+
+
+class ArchRecord(unittest.TestCase):
+    def test_an_arch_field_needs_a_platform_and_a_known_value(self):
+        omg.parse_local_record(plat_record(plat_command(platform="linux", arch="x86_64")))
+        omg.parse_local_record(plat_record(plat_command(platform="linux", arch="aarch64")))
+        omg.parse_local_record(plat_record(plat_command(platform="linux")))
+        for label, command in {"arch without platform": plat_command(arch="x86_64"), "unknown": plat_command(platform="linux", arch="arm64"),
+                               "none": plat_command(platform="linux", arch=None), "int": plat_command(platform="linux", arch=3)}.items():
+            with self.subTest(label), self.assertRaises(ValueError):
+                omg.parse_local_record(plat_record(command))
+
+
 class PlatformRecord(unittest.TestCase):
     def test_a_platform_field_is_accepted_only_with_a_known_value(self):
         omg.parse_local_record(plat_record(plat_command(platform="linux")))

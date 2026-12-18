@@ -1312,6 +1312,26 @@ class LocalFirst(unittest.TestCase):
             with self.subTest(label):
                 self.refused(self.fake(lf_comment(lf_record(commands=commands))), "LOCAL_CI_COMMANDS_MISMATCH")
 
+    def test_a_recorded_platform_or_arch_the_owner_did_not_declare_is_a_commands_mismatch(self):
+        suite, lint = lf_record()["commands"]
+        for label, extra in (("platform", {"platform": "linux"}), ("platform and arch", {"platform": "linux", "arch": "x86_64"})):
+            with self.subTest(label):
+                self.refused(self.fake(lf_comment(lf_record(commands=[dict(suite, **extra), lint]))), "LOCAL_CI_COMMANDS_MISMATCH")
+
+    def test_the_recorded_arch_must_equal_the_one_the_owner_declared(self):
+        argv = ["/opt/owner/linux-check.sh"]
+        config = {"schema": 1, "repos": {"Chisanan232/r": dict(LF_CONFIG["repos"]["Chisanan232/r"], checks=[
+            {"name": "suite", "argv": argv, "platform": "linux", "arch": "x86_64"}, {"name": "lint", "argv": ["ruff", "check", "."]}])}}
+        suite, lint = lf_record()["commands"]
+
+        def record(**extra):
+            return lf_comment(lf_record(commands=[dict(suite, argv=argv, platform="linux", **extra), lint]))
+        _, reasons, _ = self.evaluate(self.fake(record(arch="x86_64")), config=config)
+        self.assertFalse([r for r in reasons if r.startswith("LOCAL_CI_COMMANDS_MISMATCH")], reasons)
+        for label, extra in (("aarch64 for x86_64", {"arch": "aarch64"}), ("no arch recorded", {})):
+            with self.subTest(label):
+                self.refused(self.fake(record(**extra)), "LOCAL_CI_COMMANDS_MISMATCH", config=config)
+
     def test_the_recorded_pr_context_must_match_the_pr_now(self):
         self.refused(self.fake(title="feat: renamed"), "LOCAL_CI_CONTEXT_MISMATCH")
         self.refused(self.fake(headRefName="feat/renamed"), "LOCAL_CI_CONTEXT_MISMATCH")

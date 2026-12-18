@@ -2355,6 +2355,91 @@ class HostedEquivalents(Base):
         self.assertEqual(code, omr.EXIT_REFUSED, rec)
         self.assertIn("signature", " | ".join(rec["reasons"]))
 
+    # SPE-259: CPU architecture. GitHub's ubuntu-latest is x86_64, so an aarch64 container must never stand in for it.
+    def arch_policy(self, arch="x86_64", name=CIRC_UBU):
+        self.policy(hosted_equivalents={name: {"checks": [self.LINUX], "platform": "linux", **({"arch": arch} if arch else {})}})
+
+    def arch_lc(self, arch="x86_64", platform="linux"):
+        lc = self.lc()
+        for k, v in (("arch", arch), ("platform", platform)):
+            if v is None:
+                lc["checks"][1].pop(k, None)
+            else:
+                lc["checks"][1][k] = v
+        return lc
+
+    def test_matching_arch_evidence_covers_the_job_and_aarch64_mappings_work_too(self):
+        self.arch_policy()
+        self.write_evidence(local_ci=self.arch_lc("x86_64"))
+        code, rec = self.go(self.gh())
+        self.assertEqual((code, rec["outcome"], rec["checks"]["local_equivalent"]), (omr.EXIT_OK, "MERGED", [CIRC_UBU]), rec)
+        self.arch_policy("aarch64")
+        self.write_evidence(local_ci=self.arch_lc("aarch64"))
+        code, rec = self.go(self.gh())
+        self.assertEqual((code, rec["outcome"]), (omr.EXIT_OK, "MERGED"), rec)
+
+    def test_aarch64_or_unlabelled_evidence_never_covers_an_x86_64_mapping(self):
+        self.arch_policy()
+        for label, lc in {"aarch64 evidence": self.arch_lc("aarch64"), "no arch recorded": self.arch_lc(None)}.items():
+            with self.subTest(label):
+                self.write_evidence(local_ci=lc)
+                gh = self.gh()
+                code, rec = self.go(gh)
+                self.assertEqual(code, omr.EXIT_REFUSED, rec)
+                self.assertEqual(gh.merges(), [])
+                self.assertIn("architecture mismatch", " | ".join(rec["reasons"]))
+        self.arch_policy("aarch64")
+        self.write_evidence(local_ci=self.arch_lc("x86_64"))
+        code, rec = self.go(self.gh())
+        self.assertEqual(code, omr.EXIT_REFUSED, rec)
+
+    def test_a_mapping_without_arch_behaves_as_before_whatever_arch_the_evidence_records(self):
+        for label, lc in {"none": self.arch_lc(None), "x86_64": self.arch_lc("x86_64"), "aarch64": self.arch_lc("aarch64")}.items():
+            with self.subTest(label):
+                self.policy()
+                self.write_evidence(local_ci=lc)
+                code, rec = self.go(self.gh())
+                self.assertEqual((code, rec["outcome"]), (omr.EXIT_OK, "MERGED"), rec)
+
+    def test_arch_in_a_mapping_or_in_evidence_must_be_well_formed(self):
+        for arch in ("arm64", "amd64", "", None, 7, ["x86_64"]):
+            with self.subTest(mapping=arch):
+                self.policy(hosted_equivalents={CIRC_UBU: {"checks": [self.LINUX], "platform": "linux", "arch": arch}})
+                code, rec = self.go(self.gh())
+                self.assertEqual(code, omr.EXIT_REFUSED, rec)
+                self.assertIn("allowlist config for repo is invalid", " | ".join(rec["reasons"]))
+        self.arch_policy()
+        for label, lc in {"unknown arch": self.arch_lc("arm64"), "arch without platform": self.arch_lc("x86_64", None)}.items():
+            with self.subTest(evidence=label):
+                self.write_evidence(local_ci=lc)
+                code, rec = self.go(self.gh())
+                self.assertEqual(code, omr.EXIT_REFUSED, rec)
+                self.assertIn("local_ci check entry is malformed", " | ".join(rec["reasons"]))
+
+    def test_an_arch_hint_in_the_hosted_name_cannot_contradict_the_mapped_arch(self):
+        ok = lambda name, arch: omr.valid_hosted_equivalents({name: {"checks": ["l"], "platform": "linux", "arch": arch}}, True, ["l"])
+        self.assertTrue(ok("test (ubuntu-latest)", "x86_64"))
+        self.assertTrue(ok("test (ubuntu-latest)", "aarch64"))
+        self.assertTrue(ok("test (ubuntu-22.04-arm)", "aarch64"))
+        self.assertTrue(ok("test (ubuntu-latest, x64)", "x86_64"))
+        self.assertFalse(ok("test (ubuntu-22.04-arm)", "x86_64"))
+        self.assertFalse(ok("test (ubuntu-24.04-arm64)", "x86_64"))
+        self.assertFalse(ok("test (ubuntu-latest, x64)", "aarch64"))
+        self.assertFalse(ok("test (linux-amd64)", "aarch64"))
+        self.assertFalse(ok("test (linux x64 arm)", "x86_64"))   # a name hinting both CPUs fits neither
+        self.assertTrue(ok("alarm (ubuntu-latest)", "x86_64"))   # whole tokens only
+        self.assertEqual(omr.hosted_label_archs("test (ubuntu-latest)"), set())
+
+    def test_the_arch_mapping_is_compared_per_mapped_check_and_never_falls_back_to_the_host(self):
+        spec = {"checks": ["a", "b"], "platform": "linux", "arch": "x86_64"}
+        local = omr.LocalChecks()
+        local.archs = {"a": "x86_64", "b": "aarch64"}
+        self.assertIn("architecture mismatch", omr.mapped_arch_problem(spec, local))
+        local.archs["b"] = "x86_64"
+        self.assertIsNone(omr.mapped_arch_problem(spec, local))
+        self.assertIsNone(omr.mapped_arch_problem({"checks": ["a"], "platform": "linux"}, omr.LocalChecks()))
+        self.assertIn("no architecture", omr.mapped_arch_problem(spec, omr.LocalChecks()))
+
     def test_a_matrix_name_naming_several_platforms_needs_all_of_them_covered(self):
         self.assertIsNotNone(omr.hosted_platform_problem("test (ubuntu-latest, macos-latest)", "darwin"))
         self.assertIsNotNone(omr.hosted_platform_problem("test (ubuntu-latest, macos-latest)", "linux"))
