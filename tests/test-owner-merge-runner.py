@@ -229,6 +229,55 @@ class HappyPath(Base):
         pr = bot_pr(headRefName="feature/x")
         self.assertRefused(FakeGh(pr), "class C needs")
 
+    def test_bot_provenance_failures_all_fall_to_class_c(self):
+        human = lambda login: {"login": login, "is_bot": False}
+        cases = {
+            "human named renovate": dict(author=human("renovate"), headRefName="renovate/x"),
+            "human named dependabot": dict(author=human("dependabot")),
+            "bot flag on a non-allowlisted login": dict(author={"login": "app/other-helper", "is_bot": True}),
+            "bot login without the bot flag": dict(author={"login": "app/dependabot"}),
+            "head in a fork": dict(isCrossRepository=True),
+            "non-bot branch": dict(headRefName="feature/x"),
+            "human commit on the bot branch": dict(commits=[{"authors": [{"login": "dependabot[bot]"}]},
+                                                            {"authors": [{"login": "mallory"}]}]),
+            "workflow file": dict(files=[{"path": "package-lock.json"}, {"path": ".github/workflows/ci.yml"}]),
+            "non-manifest path": dict(files=[{"path": "src/app.py"}]),
+            "commits field missing": dict(commits=DROP),
+            "commits empty": dict(commits=[]),
+            "commits truncated": dict(commits=[{"authors": [{"login": "dependabot[bot]"}]}] * 100),
+            "commit without authors list": dict(commits=[{}]),
+            "files empty": dict(files=[]),
+            "files truncated": dict(files=[{"path": "package-lock.json"}] * 100),
+        }
+        for name, over in cases.items():
+            pr = bot_pr(reviews=APPROVED_BY_ME)
+            for k, v in over.items():
+                if v is DROP:
+                    pr.pop(k, None)
+                else:
+                    pr[k] = v
+            with self.subTest(name):
+                self.setUp()
+                code, rec = self.go(FakeGh(pr))
+                self.assertEqual(rec["class"], "C", name)
+
+    def test_genuine_bot_pr_is_class_b_with_unchanged_owner_approval_rule(self):
+        self.assertRefused(FakeGh(bot_pr()), "class B needs")
+        code, rec = self.go(FakeGh(bot_pr(reviews=APPROVED_BY_ME)))
+        self.assertEqual((code, rec["class"]), (omr.EXIT_OK, "B"))
+
+    def test_gate_and_runner_pin_the_same_bot_provenance_constants(self):
+        spec = importlib.util.spec_from_file_location("omg_pin_bot", ROOT / "scripts/owner-merge-gate.py")
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        self.assertEqual(gate.BOT_LOGINS, omr.BOT_LOGINS)
+        self.assertEqual(gate.BOT_BRANCH.pattern, omr.BOT_BRANCH.pattern)
+        self.assertEqual(gate.DEP_FILES.pattern, omr.DEP_FILES.pattern)
+        self.assertEqual(gate.norm_bot("App/Renovate[bot]"), omr.norm_bot("App/Renovate[bot]"))
+        for field in ("commits", "files", "author", "isCrossRepository", "headRefName"):
+            self.assertIn(field, omr.PR_FIELDS.split(","))
+            self.assertIn(field, gate.PR_FIELDS.split(","))
+
     def test_class_c_needs_nonauthor_approval_at_head(self):
         pr = base_pr(author={"login": "someone"})
         self.assertRefused(FakeGh(pr), "class C needs")
