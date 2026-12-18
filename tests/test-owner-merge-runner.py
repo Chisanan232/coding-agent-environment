@@ -67,6 +67,9 @@ def base_pr(**over):
 APPROVED_BY_ME = [{"author": {"login": ME}, "state": "APPROVED", "authorAssociation": "MEMBER", "commit": {"oid": HEAD}}]
 
 
+COLLABORATOR_APPROVAL = [{"author": {"login": "rev"}, "state": "APPROVED", "authorAssociation": "MEMBER", "commit": {"oid": HEAD}}]
+
+
 def bot_pr(**over):
     """A genuine dependency-bot PR: bot flag, bot login and branch, same-repo head, bot-only commits, manifest-only files."""
     pr = base_pr(author={"login": "app/dependabot", "is_bot": True}, headRefName="dependabot/npm/x",
@@ -229,7 +232,7 @@ class HappyPath(Base):
         pr = bot_pr(headRefName="feature/x", reviews=APPROVED_BY_ME)
         self.assertRefused(FakeGh(pr), "provenance")
 
-    def test_bot_provenance_failures_all_fall_to_class_c(self):
+    def test_bad_provenance_bot_pr_is_class_c_and_needs_my_approval(self):
         human = lambda login: {"login": login, "is_bot": False}
         cases = {
             "human named renovate": dict(author=human("renovate"), headRefName="renovate/x"),
@@ -244,20 +247,43 @@ class HappyPath(Base):
             "commits empty": dict(commits=[]),
             "commits truncated": dict(commits=[{"authors": [{"login": "dependabot[bot]"}]}] * 100),
             "commit without authors list": dict(commits=[{}]),
+            "non-dict commit entry": dict(commits=["x"]),
+            "None author login": dict(commits=[{"authors": [{"login": None}]}]),
+            "non-str author login": dict(commits=[{"authors": [{"login": 7}]}]),
+            "non-dict author entry": dict(commits=[{"authors": ["dependabot"]}]),
+            "non-dict file entry": dict(files=["package-lock.json"]),
+            "file entry without path": dict(files=[{}]),
+            "non-str file path": dict(files=[{"path": 3}]),
+            "commits not a list": dict(commits="x"),
             "files empty": dict(files=[]),
             "files truncated": dict(files=[{"path": "package-lock.json"}] * 100),
         }
         for name, over in cases.items():
-            pr = bot_pr(reviews=APPROVED_BY_ME)
-            for k, v in over.items():
-                if v is DROP:
-                    pr.pop(k, None)
-                else:
-                    pr[k] = v
+            def make(reviews):
+                pr = bot_pr(reviews=reviews)
+                for k, v in over.items():
+                    if v is DROP:
+                        pr.pop(k, None)
+                    else:
+                        pr[k] = v
+                return pr
             with self.subTest(name):
                 self.setUp()
-                code, rec = self.go(FakeGh(pr))
-                self.assertEqual(rec["class"], "C", name)
+                code, rec = self.go(FakeGh(make(APPROVED_BY_ME)))  # the authenticated user's approval, as before
+                self.assertEqual((code, rec["class"]), (omr.EXIT_OK, "C"), name)
+                self.setUp()
+                self.assertRefused(FakeGh(make([])), "bot PR failing provenance needs")
+                self.setUp()
+                self.assertRefused(FakeGh(make(COLLABORATOR_APPROVAL)), "bot PR failing provenance needs")
+
+    def test_bad_branch_or_fork_bot_pr_stays_refused_even_with_my_approval(self):
+        for name, over in {"fork head": dict(isCrossRepository=True), "non-bot branch": dict(headRefName="feature/x"),
+                           "human named renovate on a plain branch": dict(author={"login": "renovate", "is_bot": False},
+                                                                          headRefName="feature/x")}.items():
+            for reviews in (APPROVED_BY_ME, COLLABORATOR_APPROVAL):
+                with self.subTest((name, len(reviews))):
+                    self.setUp()
+                    self.assertRefused(FakeGh(bot_pr(reviews=reviews, **over)), "bot PR")
 
     def test_genuine_bot_pr_is_class_b_with_unchanged_owner_approval_rule(self):
         self.assertRefused(FakeGh(bot_pr()), "class B needs")
@@ -275,6 +301,43 @@ class HappyPath(Base):
         for field in ("commits", "files", "author", "isCrossRepository", "headRefName"):
             self.assertIn(field, omr.PR_FIELDS.split(","))
             self.assertIn(field, gate.PR_FIELDS.split(","))
+
+    def test_runner_and_gate_bot_provenance_agree_on_the_same_fixtures(self):
+        spec = importlib.util.spec_from_file_location("omg_diff_bot", ROOT / "scripts/owner-merge-gate.py")
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        bot = {"authors": [{"login": "dependabot[bot]"}]}
+        wf = [{"path": ".github/workflows/ci.yml"}]
+        fixtures = {
+            "genuine": {}, "renovate bot": dict(commits=[{"authors": [{"login": "renovate[bot]"}]}]),
+            "empty authors": dict(commits=[{"authors": []}]),
+            "non-bot branch": dict(headRefName="feature/x"), "fork": dict(isCrossRepository=True),
+            "human commit": dict(commits=[bot, {"authors": [{"login": "mallory"}]}]),
+            "no commits": dict(commits=[]), "truncated commits": dict(commits=[bot] * 100),
+            "no files": dict(files=[]), "truncated files": dict(files=[{"path": "uv.lock"}] * 100),
+            "workflow": dict(files=wf), "non-manifest": dict(files=[{"path": "src/a.py"}]),
+        }
+        for name, over in fixtures.items():
+            pr = bot_pr(**over)
+            with self.subTest(name):
+                self.assertEqual(bool(omr.bot_provenance(pr, pr["headRefName"], pr["isCrossRepository"])),
+                                 bool(gate.bot_provenance(pr, gate.BOT_LOGINS)), name)
+        # Malformed entries: the runner must be at least as strict as the gate (the gate may raise, which also fails closed).
+        for name, over in {"non-dict commit": dict(commits=["x"]), "None login": dict(commits=[{"authors": [{"login": None}]}]),
+                           "non-str login": dict(commits=[{"authors": [{"login": 7}]}]), "non-dict file": dict(files=["uv.lock"]),
+                           "commit authors null": dict(commits=[{"authors": None}]), "commits dict": dict(commits={})}.items():
+            pr = bot_pr(**over)
+            with self.subTest(name):
+                self.assertTrue(omr.bot_provenance(pr, pr["headRefName"], pr["isCrossRepository"]), name)
+
+    def test_bot_provenance_never_raises_on_wrongly_typed_fields(self):
+        for name, over in {"author not a dict": dict(author="app/dependabot"), "author None": dict(author=None),
+                           "commits int": dict(commits=5), "commits dict": dict(commits={"a": 1}),
+                           "commits None": dict(commits=None), "files int": dict(files=5), "files None": dict(files=None),
+                           "files str": dict(files="uv.lock")}.items():
+            pr = bot_pr(**over)
+            with self.subTest(name):
+                self.assertTrue(omr.bot_provenance(pr, pr["headRefName"], pr["isCrossRepository"]), name)
 
     def test_class_c_needs_nonauthor_approval_at_head(self):
         pr = base_pr(author={"login": "someone"})
