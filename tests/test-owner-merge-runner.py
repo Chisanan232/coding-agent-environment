@@ -2510,6 +2510,32 @@ class EnrollHostedEquivalents(Base):
     def doc(self):
         return json.loads(self.allow.read_text())
 
+    def test_enrol_refuses_to_drop_or_change_a_declared_arch(self):
+        code, _, err = self.run_enroll("--apply", "--arch", "x86_64")
+        self.assertEqual(code, 0, err)
+        before = self.allow.read_bytes()
+        for extra in ((), ("--arch", "aarch64")):
+            code, _, err = self.run_enroll("--apply", *extra)
+            self.assertEqual(code, 1)
+            self.assertIn("declares arch", err)
+            self.assertEqual(self.allow.read_bytes(), before)
+        code, out, _ = self.run_enroll("--apply", "--arch", "x86_64")   # the same value stays idempotent
+        self.assertEqual(code, 0)
+        self.assertIn("no change", out)
+        self.assertEqual(self.doc()["repos"][REPO]["hosted_equivalents"][CIRC_UBU]["arch"], "x86_64")
+
+    def test_enrol_can_add_arch_to_an_existing_arch_less_mapping(self):
+        self.run_enroll("--apply")
+        code, _, err = self.run_enroll("--apply", "--arch", "x86_64")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.doc()["repos"][REPO]["hosted_equivalents"][CIRC_UBU]["arch"], "x86_64")
+
+    def test_gate_and_runner_pin_the_same_architectures(self):
+        spec = importlib.util.spec_from_file_location("omg_pin", ROOT / "scripts/owner-merge-gate.py")
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        self.assertEqual(gate.EXEC_ARCHS, omr.EXEC_ARCHS)
+
     def test_plan_changes_nothing(self):
         before = self.allow.read_bytes()
         code, out, _ = self.run_enroll()
