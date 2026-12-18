@@ -64,6 +64,18 @@ def base_pr(**over):
     return pr
 
 
+APPROVED_BY_ME = [{"author": {"login": ME}, "state": "APPROVED", "authorAssociation": "MEMBER", "commit": {"oid": HEAD}}]
+
+
+def bot_pr(**over):
+    """A genuine dependency-bot PR: bot flag, bot login and branch, same-repo head, bot-only commits, manifest-only files."""
+    pr = base_pr(author={"login": "app/dependabot", "is_bot": True}, headRefName="dependabot/npm/x",
+                 commits=[{"authors": [{"login": "dependabot[bot]"}]}],
+                 files=[{"path": "package-lock.json"}, {"path": "web/package.json"}])
+    pr.update(over)
+    return pr
+
+
 class FakeGh:
     def __init__(self, pr=None, merge_rc=0, merge_err="", merged=True, later=None, user=ME,
                  rules=None, protection=(1, "HTTP 404: Not Found"), ruleset=None, jobs=None, plan_limited=False):
@@ -207,16 +219,15 @@ class HappyPath(Base):
         self.assertEqual(gh.merges(), [])
 
     def test_class_b_bot_needs_owner_approval_at_head(self):
-        pr = base_pr(author={"login": "app/dependabot"}, headRefName="dependabot/npm/x")
+        pr = bot_pr()
         self.assertRefused(FakeGh(pr), "class B needs")
-        pr["reviews"] = [{"author": {"login": ME}, "state": "APPROVED", "authorAssociation": "MEMBER", "commit": {"oid": HEAD}}]
+        pr["reviews"] = APPROVED_BY_ME
         code, rec = self.go(FakeGh(pr))
         self.assertEqual((code, rec["class"]), (omr.EXIT_OK, "B"))
 
     def test_class_b_requires_bot_branch(self):
-        pr = base_pr(author={"login": "dependabot"}, headRefName="feature/x",
-                     reviews=[{"author": {"login": ME}, "state": "APPROVED", "authorAssociation": "MEMBER", "commit": {"oid": HEAD}}])
-        self.assertRefused(FakeGh(pr), "provenance")
+        pr = bot_pr(headRefName="feature/x")
+        self.assertRefused(FakeGh(pr), "class C needs")
 
     def test_class_c_needs_nonauthor_approval_at_head(self):
         pr = base_pr(author={"login": "someone"})

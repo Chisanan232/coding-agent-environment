@@ -89,11 +89,17 @@ MIN_KEY_BYTES = 32
 LOGIN_RE = re.compile(r"(app/)?[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?")
 
 PR_FIELDS = ("state,isDraft,author,baseRefName,headRefName,headRefOid,isCrossRepository,mergeable,"
-             "mergeStateStatus,reviewDecision,reviews,statusCheckRollup,files,title")
+             "mergeStateStatus,reviewDecision,reviews,statusCheckRollup,files,commits,title")
 READBACK_FIELDS = "state,mergeCommit,baseRefName"
 
 BOT_LOGINS = {"dependabot", "renovate"}
 BOT_BRANCH = re.compile(r"(dependabot|renovate)/")
+# Pinned equal to the gate's DEP_FILES by tests/test-owner-merge-runner.py: the runner must not classify a bot PR as class B
+# on weaker evidence than the gate does (ADR-0024, PR 1).
+DEP_FILES = re.compile(
+    r"(^|.*/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock|"
+    r"pyproject\.toml|requirements[\w.-]*\.txt|Pipfile(\.lock)?|Cargo\.(toml|lock)|go\.(mod|sum)|Gemfile(\.lock)?|"
+    r"composer\.(json|lock)|pom\.xml|build\.gradle(\.kts)?|gradle\.lockfile|mise\.toml|\.pre-commit-config\.yaml|Dockerfile)")
 DECISIVE = {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
 SECRET_RE = re.compile(
     r"gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}"
@@ -340,6 +346,38 @@ def norm_bot(login):
     if login.startswith("app/"):
         login = login[4:]
     return login[:-5] if login.endswith("[bot]") else login
+
+
+def bot_provenance(p, branch, cross):
+    """Reasons a PR from an allowlisted bot login is NOT verified dependency-bot provenance (mirrors the gate's bot_provenance;
+    any failure makes the PR class C). Anything missing or malformed counts as a failure."""
+    bad = []
+    author = p.get("author")
+    if not isinstance(author, dict) or author.get("is_bot") is not True:
+        bad.append("author is not flagged as a bot account")
+    if not BOT_BRANCH.match(branch):
+        bad.append("branch is not a bot branch")
+    if cross:
+        bad.append("head is in another repository")
+    commits = p.get("commits")
+    if not isinstance(commits, list) or not commits:
+        bad.append("no commit authorship to verify")
+    else:
+        if len(commits) >= 100:
+            bad.append("commit list may be truncated")
+        for c in commits:
+            authors = c.get("authors") if isinstance(c, dict) else None
+            if not isinstance(authors, list) or any(
+                    not isinstance(a, dict) or not isinstance(a.get("login"), str) or norm_bot(a["login"]) not in BOT_LOGINS
+                    for a in authors):
+                bad.append("a commit on the bot branch was authored by a non-bot or is unreadable")
+                break
+    files = p.get("files")
+    if not isinstance(files, list) or not files or len(files) >= 100:
+        bad.append("changed files unknown or truncated")
+    elif any(not isinstance(f, dict) or not isinstance(f.get("path"), str) or not DEP_FILES.fullmatch(f["path"]) for f in files):
+        bad.append("changes outside dependency manifests")
+    return bad
 
 
 def validate_args(repo, pr, head):
@@ -1298,10 +1336,8 @@ def decide(p, repo, pr, head, me, cfg, exempt=frozenset(), skip_ok=frozenset()):
     a, me_l = author.lower(), me.lower()
     if a == me_l:
         pr_class = "A"
-    elif norm_bot(author) in BOT_LOGINS:
+    elif norm_bot(author) in BOT_LOGINS and not bot_provenance(p, branch, cross):
         pr_class = "B"
-        if not BOT_BRANCH.match(branch) or cross:
-            bad.append("bot PR lacks verified bot branch provenance")
         if latest.get(me_l, (None, None))[:2] != ("APPROVED", head):
             bad.append("class B needs an APPROVED review by the authenticated user at the expected head")
     else:
