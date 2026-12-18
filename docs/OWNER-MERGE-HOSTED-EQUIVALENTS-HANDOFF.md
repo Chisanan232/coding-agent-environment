@@ -87,3 +87,5 @@ Agents then run `owner-merge-local-ci.py record` and `evidence --key-file /Users
 ## Rollback
 
 Restore the newest backup over `/Users/bryant/.claude/owner-merge-runner-allowlist.json`; remove the `linux-test` entry from the trust file. The previous runner binary is not kept by the installer: reinstall from an earlier commit with `--update` if needed.
+
+**Migration.** A mapping enrolled before the architecture proof exists has no `arch` and still accepts evidence of any architecture. Re-run the enrolment with `--arch x86_64` for `test (ubuntu-latest)` (the script updates the mapping idempotently and refuses to later drop or change a declared `arch`), and make sure the owner's wrapper prints the four-token probe, otherwise the check is recorded failed.
