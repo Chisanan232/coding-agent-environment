@@ -2386,6 +2386,147 @@ class HostedEquivalents(Base):
                 self.assertIn("local_ci check entry is malformed", " | ".join(rec["reasons"]))
 
 
+ENROLL_SPEC = importlib.util.spec_from_file_location(
+    "enroll", pathlib.Path(__file__).resolve().parents[1] / "scripts/owner-merge-enroll-hosted-equivalents.py")
+enroll = importlib.util.module_from_spec(ENROLL_SPEC)
+ENROLL_SPEC.loader.exec_module(enroll)
+
+
+class EnrollHostedEquivalents(Base):
+    """SPE-259: the owner-run enrolment is idempotent, changes one repository's behaviour only and validates what it writes."""
+
+    OTHER = "Chisanan232/other-repo"
+
+    def setUp(self):
+        super().setUp()
+        keys = self.tmp_real / "keys"
+        keys.mkdir(mode=0o700)
+        self.key = keys / "evidence.key"
+        self.key.write_bytes(b"SYNTHETIC-TEST-KEY-0123456789abcdef-NOT-A-SECRET")
+        os.chmod(self.key, 0o600)
+        self.backups = self.tmp_real / "backups"
+        circ = {"required_checks": [], "reviewers": ["independent-1"], "local_equivalent_ci": True,
+                "required_local_checks": ["ruff"]}
+        other = {"required_checks": REQUIRED, "reviewers": ["independent-1"]}
+        self.allow.write_text(json.dumps({"repos": {REPO: circ, self.OTHER: other}}))
+        os.chmod(self.allow, 0o600)
+
+    def run_enroll(self, *extra, **over):
+        args = dict(repo=REPO, name=CIRC_UBU, platform="linux", key=str(self.key))
+        args.update(over)
+        argv = ["--repo", args["repo"], "--hosted-name", args["name"], "--check", "linux-test", "--platform", args["platform"],
+                "--key-file", args["key"], "--allowlist", str(self.allow), "--backup-dir", str(self.backups), *extra]
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = enroll.main(argv, out=out)
+        return code, out.getvalue(), err.getvalue()
+
+    def doc(self):
+        return json.loads(self.allow.read_text())
+
+    def test_plan_changes_nothing(self):
+        before = self.allow.read_bytes()
+        code, out, _ = self.run_enroll()
+        self.assertEqual(code, 0)
+        self.assertIn("plan only", out)
+        self.assertEqual(self.allow.read_bytes(), before)
+        self.assertFalse(self.backups.exists())
+
+    def test_apply_enrols_one_repository_and_pins_every_other_one_unchanged(self):
+        code, out, err = self.run_enroll("--apply")
+        self.assertEqual(code, 0, err)
+        doc = self.doc()
+        self.assertEqual(doc["evidence_key_file"], str(self.key))
+        circ, other = doc["repos"][REPO], doc["repos"][self.OTHER]
+        self.assertTrue(circ["require_signed_evidence"])
+        self.assertEqual(circ["required_local_checks"], ["ruff", "linux-test"])
+        self.assertEqual(circ["hosted_equivalents"], {CIRC_UBU: {"checks": ["linux-test"], "platform": "linux"}})
+        self.assertIs(other["require_signed_evidence"], False)
+        self.assertNotIn("hosted_equivalents", other)
+        allow = omr.load_allowlist(str(self.allow))
+        self.assertFalse(omr.repo_config(allow, self.OTHER)["require_signed_evidence"])
+        self.assertTrue(omr.repo_config(allow, REPO)["require_signed_evidence"])
+        self.assertEqual(len(list(self.backups.iterdir())), 1)
+
+    def test_apply_is_idempotent(self):
+        self.run_enroll("--apply")
+        first = self.allow.read_bytes()
+        code, out, _ = self.run_enroll("--apply")
+        self.assertEqual((code, self.allow.read_bytes()), (0, first))
+        self.assertIn("already enrolled", out)
+        self.assertEqual(len(list(self.backups.iterdir())), 1)
+
+    def test_refusals_leave_the_allowlist_untouched(self):
+        before = self.allow.read_bytes()
+        cases = {"unknown repo": dict(repo="Chisanan232/nope"), "label contradicts platform": dict(platform="darwin"),
+                 "relative key": dict(key="evidence.key"), "missing key": dict(key=str(self.tmp_real / "keys" / "absent.key"))}
+        for label, over in cases.items():
+            with self.subTest(label):
+                code, _, err = self.run_enroll("--apply", **over)
+                self.assertEqual(code, 1, err)
+                self.assertEqual(self.allow.read_bytes(), before)
+        doc = self.doc()
+        doc["repos"][REPO]["local_equivalent_ci"] = False
+        self.allow.write_text(json.dumps(doc))
+        before = self.allow.read_bytes()
+        self.assertEqual(self.run_enroll("--apply")[0], 1)
+        self.assertEqual(self.allow.read_bytes(), before)
+
+    def test_a_different_existing_key_file_is_never_replaced(self):
+        doc = self.doc()
+        doc["evidence_key_file"] = str(self.tmp_real / "keys" / "other.key")
+        self.allow.write_text(json.dumps(doc))
+        before = self.allow.read_bytes()
+        code, _, err = self.run_enroll("--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("different evidence_key_file", err)
+        self.assertEqual(self.allow.read_bytes(), before)
+
+    def test_malformed_documents_refuse_without_a_traceback_and_write_nothing(self):
+        for label, mutate in {"null checks": lambda d: d["repos"][REPO].update(required_local_checks=None),
+                              "bad mapping": lambda d: d["repos"][REPO].update(hosted_equivalents=[]),
+                              "unknown top-level key": lambda d: d.update(extra=1),
+                              "case duplicate": lambda d: d["repos"].update({REPO.upper(): dict(d["repos"][REPO])})}.items():
+            with self.subTest(label):
+                doc = self.doc()
+                mutate(doc)
+                self.allow.write_text(json.dumps(doc))
+                before = self.allow.read_bytes()
+                code, _, err = self.run_enroll("--apply")
+                self.assertEqual(code, 1, err)
+                self.assertNotIn("Traceback", err)
+                self.assertEqual(self.allow.read_bytes(), before)
+        self.allow.write_text("[]")
+        self.assertEqual(self.run_enroll("--apply")[0], 1)
+
+    def test_a_failing_revalidation_restores_the_exact_previous_bytes(self):
+        before = self.allow.read_bytes()
+        with mock.patch.object(enroll, "validate", side_effect=[None, OSError("boom")]):
+            code, _, err = self.run_enroll("--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("rolled back", err)
+        self.assertEqual(self.allow.read_bytes(), before)
+
+    def test_a_concurrent_edit_between_plan_and_write_is_not_overwritten(self):
+        real = enroll.validate_document
+
+        def edit_then_validate(directory, new):
+            real(directory, new)
+            doc = self.doc()
+            doc["repos"][self.OTHER]["max_evidence_age_hours"] = 5
+            self.allow.write_text(json.dumps(doc))
+        with mock.patch.object(enroll, "validate_document", edit_then_validate):
+            code, _, err = self.run_enroll("--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("changed while planning", err)
+        self.assertEqual(self.doc()["repos"][self.OTHER]["max_evidence_age_hours"], 5)
+
+    def test_a_loose_key_file_is_refused(self):
+        os.chmod(self.key, 0o644)
+        self.assertEqual(self.run_enroll("--apply")[0], 1)
+
+
 class SameNameRouteChecksPlatform(Base):
     """SPE-259: a local check named exactly like the hosted job covers it only on the platform its OS label names."""
 
