@@ -1644,6 +1644,14 @@ class IncidentView(Base):
         self.tick()
         self.assertTrue(self.view()['ready'])
 
+    def test_observe_only_ticks_never_keep_ready_alive(self):
+        self.make_ready()
+        self.status_value = 'logged-out'
+        for _ in range(5):
+            self.clock.advance(cw.INTERVAL_S)
+            self.tick(send=False)                                            # observe-only: refreshes last_tick but not the login window
+        self.assertFalse(self.view()['ready'])
+
     def test_profile_is_the_one_that_opened_the_incident(self):
         with unittest.mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.root / 'cfg-a')}):
             self.open_incident()
@@ -1655,7 +1663,7 @@ class IncidentView(Base):
     def test_incident_opened_by_older_code_reports_unknown_profile_and_is_not_ready(self):
         self.open_incident()
         st = self.state()
-        for k in ('profile', 'logged_in_since', 'last_fail'):
+        for k in ('profile', 'logged_in_since', 'last_fail', 'tracked_at'):
             st['auth'].pop(k, None)
         (self.root / 'watch/state.json').write_text(json.dumps(st))
         v = self.view()
