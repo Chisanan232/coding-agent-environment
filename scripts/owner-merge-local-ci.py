@@ -210,10 +210,21 @@ def prepare_codex_dir(logs):
         os.close(root_fd)
 
 
-def run_check(worktree, name, argv, logs, head, tag, env=None, context=None, caps=None, platform=None):
+def probe_claims(data, nonce, platform, arch=None):
+    """True only when every `OWNER-MERGE-PLATFORM <nonce> ...` line of this run says exactly what the check declared.
+    Without an arch the three-token form of probe_lines applies unchanged. With an arch the probe must print the four-token form
+    `<nonce> <platform> <arch>`; a three-token line, another arch or any other nonce-bearing line fails closed."""
+    if arch is None:
+        return set(probe_lines(data, nonce)) == {platform}
+    text = data.decode("utf-8", "replace")
+    rest = [m.group(1) for m in re.finditer(r"(?m)^OWNER-MERGE-PLATFORM " + re.escape(nonce) + r"(?: ([^\r\n]*?))?\r?$", text)]
+    return set(rest) == {f"{platform} {arch}"}
+
+
+def run_check(worktree, name, argv, logs, head, tag, env=None, context=None, caps=None, platform=None, arch=None):
     """Run one argv without a shell; the combined output goes to a private log and only its digest is returned.
     A check that declares a platform (SPE-259) is recorded with it only when the owner's own probe, which receives a fresh nonce,
-    printed that platform for this run; otherwise the check is recorded as failed (exit 126) and never as a pass."""
+    printed that platform (and, when one is declared, that CPU architecture) for this run; otherwise the check is recorded as failed (exit 126) and never as a pass."""
     started = time.time()
     path = log_path(logs, name, head, tag)
     nonce = secrets.token_hex(16) if platform else None
@@ -225,15 +236,18 @@ def run_check(worktree, name, argv, logs, head, tag, env=None, context=None, cap
         code, data = 124, (e.stdout or b"") + (e.stderr or b"")
     except OSError as e:   # the program cannot start: that is a failed check, not a crash
         code, data = 127, str(e).encode()
-    if platform and code == 0 and set(probe_lines(data, nonce)) != {platform}:
+    if platform and code == 0 and not probe_claims(data, nonce, platform, arch):
         code = PROBE_EXIT
-        data += f"\nowner-merge-local-ci: no probe line proved platform {platform}; check recorded as failed\n".encode()
+        data += (f"\nowner-merge-local-ci: no probe line proved platform {platform}" + (f" architecture {arch}" if arch else "")
+                 + "; check recorded as failed\n").encode()
     with open_log(path) as f:
         f.write(data)
     result = {"name": name, "argv": list(argv), "exit_code": code, "started_at": stamp(started), "finished_at": stamp(),
               "log_sha256": hashlib.sha256(data).hexdigest()}
     if platform:
         result["platform"] = platform
+        if arch:
+            result["arch"] = arch
     return result, path
 
 
@@ -254,6 +268,7 @@ def record(repo, pr, base, worktree, entry, logs, expect_head=None, evidence_hos
     if len({gate.log_slug(n) for n, _ in entry["checks"]}) != len(entry["checks"]):
         return refuse("two checks would share one log file")
     platforms = entry.get("platforms") or {}
+    archs = entry.get("archs") or {}
     for name, argv in entry["checks"]:
         if any(SECRET_RE.search(a) for a in argv):
             return refuse(f"check {name!r} has a credential-shaped argument")
@@ -305,7 +320,7 @@ def record(repo, pr, base, worktree, entry, logs, expect_head=None, evidence_hos
     commands = []
     for name, argv in entry["checks"]:
         result, path = run_check(worktree, name, argv, logs, head, tag, entry.get("env"), check_context, effective_caps,
-                                 platforms.get(name))
+                                 platforms.get(name), archs.get(name))
         commands.append(result)
         print(f"owner-merge-local-ci: {name} exit {result['exit_code']} log {path}", file=sys.stderr)
     failed = any(c["exit_code"] != 0 for c in commands)
@@ -428,6 +443,8 @@ def build_evidence(run, a, now=None):
         raise EvidenceRefused("the recorded checks or env differ from the owner's trust file (extra, missing, renamed or reordered)")
     if {c["name"]: c["platform"] for c in rec["commands"] if "platform" in c} != entry.get("platforms", {}):
         raise EvidenceRefused("the recorded platforms differ from the platforms the owner's trust file declares")
+    if {c["name"]: c["arch"] for c in rec["commands"] if "arch" in c} != entry.get("archs", {}):
+        raise EvidenceRefused("the recorded CPU architectures differ from the architectures the owner's trust file declares")
     bad = [c["name"] for c in rec["commands"] if c["exit_code"] != 0]
     if bad:
         raise EvidenceRefused("recorded check did not pass: " + ", ".join(bad))
@@ -469,7 +486,8 @@ def build_evidence(run, a, now=None):
     except ValueError as e:
         raise EvidenceRefused(str(e)) from None
     ev["local_ci"] = {"classification": "LOCAL_EQUIVALENT_PASS", "head": a.head, "run_at": stamp(run_at),
-                      "checks": [{"name": c["name"], "exit_code": 0, "tests": 0, **({"platform": c["platform"]} if "platform" in c else {})}
+                      "checks": [{"name": c["name"], "exit_code": 0, "tests": 0, **({"platform": c["platform"]} if "platform" in c else {}),
+                                    **({"arch": c["arch"]} if "arch" in c else {})}
                                  for c in rec["commands"]]}
     if a.key_file:
         try:

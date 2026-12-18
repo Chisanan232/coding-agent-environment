@@ -2,7 +2,7 @@
 """Owner-run, idempotent enrolment of ONE repository's hosted_equivalents mapping in the runner allowlist (SPE-259).
 
   owner-merge-enroll-hosted-equivalents.py --repo OWNER/NAME --hosted-name 'test (ubuntu-latest)' --check linux-test \
-        [--check ...] --platform linux --key-file /abs/evidence.key [--allowlist PATH]          plan only: prints what would change
+        [--check ...] --platform linux [--arch x86_64] --key-file /abs/evidence.key [--allowlist PATH]          plan only: prints what would change
   ... --apply                                                                                      back up, write atomically, re-validate
 
 What it changes, and nothing else:
@@ -33,7 +33,7 @@ class Refused(Exception):
     pass
 
 
-def plan(doc, repo, hosted_name, checks, platform, key_file):
+def plan(doc, repo, hosted_name, checks, platform, key_file, arch=None):
     """(new document, human-readable list of changes). Raises Refused; never mutates `doc`."""
     new = json.loads(json.dumps(doc))
     repos = new.get("repos") if isinstance(new, dict) else None
@@ -70,7 +70,12 @@ def plan(doc, repo, hosted_name, checks, platform, key_file):
         if check not in required:
             required.append(check)
             changes.append(f"{key}: required_local_checks += {check}")
-    want = {"checks": list(checks), "platform": platform}
+    want = {"checks": list(checks), "platform": platform, **({"arch": arch} if arch else {})}
+    existing = mapping.get(hosted_name)
+    if isinstance(existing, dict) and existing.get("arch") and existing.get("arch") != arch:
+        # Dropping or changing a declared architecture silently weakens the evidence requirement.
+        raise Refused(f"{key}: the mapping for {hosted_name!r} declares arch {existing.get('arch')!r}; refusing to drop or change it "
+                      "(pass the same --arch, or edit the allowlist by hand if the owner really means it)")
     if mapping.get(hosted_name) != want:
         mapping[hosted_name] = want
         changes.append(f"{key}: hosted_equivalents[{hosted_name!r}] = {want}")
@@ -118,6 +123,7 @@ def main(argv=None, out=sys.stdout):
     p.add_argument("--hosted-name", required=True)
     p.add_argument("--check", action="append", required=True, dest="checks")
     p.add_argument("--platform", required=True, choices=omr.EXEC_PLATFORMS)
+    p.add_argument("--arch", choices=omr.EXEC_ARCHS, help="CPU architecture the mapped checks must prove (omit to leave the mapping architecture-agnostic)")
     p.add_argument("--key-file", required=True)
     p.add_argument("--allowlist", default=DEFAULT_ALLOWLIST)
     p.add_argument("--backup-dir", default=BACKUP_DIR)
@@ -130,10 +136,10 @@ def main(argv=None, out=sys.stdout):
         omr.load_key(a.key_file)   # exists, user-owned, private, outside a worktree, usable length; never printed
         raw = omr.read_trusted_file(path, "allowlist", 0o022)
         doc = json.loads(raw.decode("utf-8"))
-        new, changes = plan(doc, a.repo, a.hosted_name, a.checks, a.platform, a.key_file)
+        new, changes = plan(doc, a.repo, a.hosted_name, a.checks, a.platform, a.key_file, a.arch)
         if not omr.valid_hosted_equivalents(new["repos"][next(k for k in new["repos"] if k.lower() == a.repo.lower())]["hosted_equivalents"],
                                              True, new["repos"][next(k for k in new["repos"] if k.lower() == a.repo.lower())]["required_local_checks"]):
-            raise Refused("the resulting hosted_equivalents entry is not valid (OS label vs platform, or mapped check not required locally)")
+            raise Refused("the resulting hosted_equivalents entry is not valid (OS label vs platform, architecture hint vs arch, or mapped check not required locally)")
         if not changes:
             print("already enrolled: no change", file=out)
             validate(path)
@@ -147,7 +153,7 @@ def main(argv=None, out=sys.stdout):
         backups = os.path.expanduser(a.backup_dir)
         os.makedirs(backups, mode=0o700, exist_ok=True)
         os.chmod(backups, 0o700)
-        backup = os.path.join(backups, f"owner-merge-runner-allowlist.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.json")
+        backup = os.path.join(backups, f"owner-merge-runner-allowlist.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.{time.time_ns() % 10**6:06d}.json")
         fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "wb") as f:
             f.write(raw)

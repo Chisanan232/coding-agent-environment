@@ -32,17 +32,19 @@ The key is tamper evidence only (see `owner-merge-evidence-sign.py`): it binds t
 
 The recorder runs the wrapper with a fresh `OWNER_MERGE_PLATFORM_NONCE`. The wrapper must print the probe line **from the same Linux image that runs the tests**
 (the template starts a second container from the same pinned image tag; use an image digest to make that exact) and must not pass the nonce to the tests. Replace the last line with the repository's reviewed Linux gate command
-(Circinus: its `heavy-run` container-suite gate for `ubuntu:24.04`; state the architecture, aarch64 or x86_64, in the PR).
+(Circinus: its `heavy-run` container-suite gate for `ubuntu:24.04`). GitHub's `ubuntu-latest` is x86_64, so the wrapper runs **both** the probe and the tests with `--platform linux/amd64`. That is emulated on the M3 Max (aarch64) and therefore slow, but it is genuine x86_64 execution when the probe inside the container reports it. Never use a native aarch64 container for an x86_64 mapping: the recorder rejects it.
 
 ```sh
 #!/bin/sh
 # /Users/bryant/.config/coding-agent-environment/local/circinus-linux-test.sh   (mode 0700, owned by you)
 set -eu
 IMG=ubuntu:24.04
-PLAT=$(docker run --rm "$IMG" uname -s | tr 'A-Z' 'a-z')
-echo "OWNER-MERGE-PLATFORM ${OWNER_MERGE_PLATFORM_NONCE} ${PLAT}"
+PF=linux/amd64
+PLAT=$(docker run --rm --platform "$PF" "$IMG" uname -s | tr 'A-Z' 'a-z')
+ARCH=$(docker run --rm --platform "$PF" "$IMG" uname -m | sed -e 's/^arm64$/aarch64/' -e 's/^amd64$/x86_64/')
+echo "OWNER-MERGE-PLATFORM ${OWNER_MERGE_PLATFORM_NONCE} ${PLAT} ${ARCH}"
 unset OWNER_MERGE_PLATFORM_NONCE
-exec docker run --rm -v "$PWD:/work" -w /work "$IMG" <the repository's Linux test command>
+exec docker run --rm --platform "$PF" -v "$PWD:/work" -w /work "$IMG" <the repository's Linux test command>
 ```
 
 Then: `chmod 700 /Users/bryant/.config/coding-agent-environment/local/circinus-linux-test.sh`.
@@ -52,7 +54,7 @@ Then: `chmod 700 /Users/bryant/.config/coding-agent-environment/local/circinus-l
 In the `horonomy/circinus` entry's `checks`, append (the program must be an absolute path outside the worktree):
 
 ```json
-{"name": "linux-test", "argv": ["/Users/bryant/.config/coding-agent-environment/local/circinus-linux-test.sh"], "platform": "linux"}
+{"name": "linux-test", "argv": ["/Users/bryant/.config/coding-agent-environment/local/circinus-linux-test.sh"], "platform": "linux", "arch": "x86_64"}
 ```
 
 ## 5. Enrol the mapping in the runner allowlist (plan first, then apply; idempotent, backs up the old file)
@@ -60,7 +62,7 @@ In the `horonomy/circinus` entry's `checks`, append (the program must be an abso
 ```bash
 cd /Users/bryant/Bryant-Developments/coding-agent-environment-main-view
 scripts/owner-merge-enroll-hosted-equivalents.py --repo horonomy/circinus --hosted-name 'test (ubuntu-latest)' \
-  --check linux-test --platform linux --key-file /Users/bryant/.config/coding-agent-environment/local/owner-merge-evidence.key
+  --check linux-test --platform linux --arch x86_64 --key-file /Users/bryant/.config/coding-agent-environment/local/owner-merge-evidence.key
 # read the plan, then add --apply
 ```
 
@@ -85,3 +87,5 @@ Agents then run `owner-merge-local-ci.py record` and `evidence --key-file /Users
 ## Rollback
 
 Restore the newest backup over `/Users/bryant/.claude/owner-merge-runner-allowlist.json`; remove the `linux-test` entry from the trust file. The previous runner binary is not kept by the installer: reinstall from an earlier commit with `--update` if needed.
+
+**Migration.** A mapping enrolled before the architecture proof exists has no `arch` and still accepts evidence of any architecture. Re-run the enrolment with `--arch x86_64` for `test (ubuntu-latest)` (the script updates the mapping idempotently and refuses to later drop or change a declared `arch`), and also add `"arch": "x86_64"` next to `"platform": "linux"` on the trust-file check, so the recorder demands the four-token probe and records the arch; without it the probe stays three-token, the evidence carries no arch and the migrated mapping refuses with "architecture mismatch". Make sure the owner's wrapper prints the four-token probe, otherwise the check is recorded failed.
