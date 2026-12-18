@@ -26,15 +26,16 @@ non-exempt categories, identity verification, exact-head review, validation, bas
    approval solely to satisfy a routine PR approval requirement. This is today's Class A. Agents use the owner's token, so no new class or
    agent identity layer is added. Known limit: the token proves the account, not who typed. It still needs independent semantic review,
    regression validation, security checks, repository-specific engineering requirements and the merge gate.
-2. **Automated Dependency Maintenance exception.** A PR by an authorized dependency bot (Dependabot, Renovate) may be merged
-   autonomously by an authorized maintenance agent without routine human approval when **all** hold: the update is within authorized
+2. **Automated Dependency Maintenance exception.** Once effective (see Staged rollout; not before), a PR by an authorized dependency
+   bot (Dependabot, Renovate) may be merged autonomously by an authorized maintenance agent without routine human approval when **all** hold: the update is within authorized
    maintenance scope; the PR is synchronized with its latest target base; no unresolved conflicts; existing functionality, architecture,
    design, API contracts, security boundaries and performance are preserved; all applicable validation passed; independent semantic
    review was completed against the exact final head SHA; all blocking findings are resolved; no material product, architecture,
    security or governance decision is required. A formal GitHub `APPROVED` review is **not** an additional requirement unless GitHub
    enforces it or a higher-priority repository policy does.
-3. **Evidence rule.** Independent review evidence may come from an authorized human, an independent coding agent or an automated review
-   service, and must state affirmative, evidence-based conclusions on compatibility, regressions, security, architectural integrity and
+3. **Evidence rule.** Independent review evidence may come from an authorized human or an independent coding agent. An automated review
+   service is accepted in principle but is unsupported until the gate recognizes such a reviewer role; until then it is not evidence. It
+   must state affirmative, evidence-based conclusions on compatibility, regressions, security, architectural integrity and
    final integration state. A generic no-findings comment, a successful tool run, green CI or the implementation agent's own review is
    insufficient on its own.
 4. **Non-exempt (always the existing route, never this exception):** changes to approval or governance policies; material
@@ -83,6 +84,20 @@ independent.
 | PR 3 | Gate exception path (`approval_basis`, new record line, advisory fact) | gate can print the pinned merge for an eligible bot PR |
 | PR 4 | Runner relaxation and skill flips (`bot-pr-maintainer`, `pr-health-check`) | exception live once the owner reinstalls the runner |
 
+### Open design points for PR 3 and PR 4 (found in review; must be closed before the exception can go live)
+
+- `package.json` "scripts unchanged" needs a blob comparison; the gate has only file paths today.
+- `DEP_FILES` also matches `pyproject.toml`, `Cargo.toml`, `pom.xml` and `build.gradle(.kts)`, which can carry build or executable
+  configuration. The exception must use an explicit allowlist (lockfiles plus a version-only manifest check), not `DEP_FILES`.
+- The "no major bump" guard depends on Dependabot `update-type` metadata whose source is unspecified and on reviewer judgment for Renovate;
+  consider limiting Renovate to lockfile-only updates until a metadata source exists.
+- Decide whether `base_sha` is also required on the generic `OWNER-MERGE-REVIEW` line (as the controlled review line already does), so
+  the existing line's reviewer is bound to the base as well as the head.
+- Runner re-checking is design only until PR 4.
+- Documents that still state the absolute owner-approval rule and must be updated when PR 3 and PR 4 land:
+  `docs/OWNER-MERGE-EVIDENCE-RECORDER.md`, `docs/OWNER-MERGE-AUTONOMY.md`, `docs/OWNER-MERGE-TRUSTED-ALLOW-HANDOFF.md`,
+  `docs/OWNER-MERGE-ASK-FIRST-HANDOFF.md`, `docs/OWNER-MERGE-ACCEPTANCE-LEDGER.md`, the gate's `AWAITING_BOT_APPROVAL` message, ADR-0014.
+
 ## Risks
 
 - **Permission laundering.** The review lines are posted under the owner's token, so the same account can write a record and merge.
@@ -90,6 +105,10 @@ independent.
   base binding, the role allowlist, provenance, and later audit of the evidence trail.
 - **Supply chain.** A malicious or compromised dependency update passes mechanical checks. Mitigations: narrow scope, no major bumps,
   signed bot commits, validation at the exact head, reviewer judgment on the changelog and transitive impact.
+- **Review-to-merge window.** The base can move after the review; the behind-base recheck at merge time is the only mitigation. A stale review
+  line on a head that was pushed over is neutralized by head pinning.
+- **Compromised bot account.** A compromised bot with signed commits passes every mechanical check; the exception then rests on the
+  reviewer's judgment of the changelog and transitive impact.
 - **Identity spoofing.** A look-alike account or forged commit author. Mitigation: numeric ids, `Bot` type and signature checks, never
   names or emails alone.
 
