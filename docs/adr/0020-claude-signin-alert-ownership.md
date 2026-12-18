@@ -34,7 +34,7 @@ admission monitor watches the queue, not the account.
      cluster, or an RC corroboration). **Risk, NOT_VERIFIED:** an expired-but-present token may still report `loggedIn: true`, which is why the override exists and
      why a single strong failure with no corroboration is not enough.
    Otherwise the verdict is `unknown` (fresh but uncorroborated) or `none`. The incident epoch is the first FRESH unrecovered failure (at most 30 min old when the incident opens), never an older failure
-   of a session that has been failing continuously; it is stored when the incident opens, the key is `hash(host, profile, epoch)` (see Addendum 1; it was `hash(host, epoch)` before SPE-262), and neither moves while the incident is open.
+   of a session that has been failing continuously; it is stored when the incident opens, the key is `hash(host, profile id, epoch)`, where the profile id already folds in the OS user (see Addendum 1; it was `hash(host, epoch)` before SPE-262), and neither moves while the incident is open.
    Records or files dated later than now + 5 min are dropped and counted (`future_ts_dropped`), so a future-dated record cannot outrank real later evidence. The Remote Control disconnect verdict ("Session creation failed") has the same 30-minute recency
    rule, and its 6-hour cooldown stays.
 4. **Notices.** One notice on the false-to-true transition (strict delivery; recorded as handed-off, delivered and pending separately, never "delivered"
@@ -121,22 +121,23 @@ This addendum fixes who does what so that no second coordinator appears.
   enrolment, idle-prompt and settle checks. `scripts/campaign-resume.py` remains a reference implementation and is not deployed.
 - Neither component reads, copies or enters credentials, and neither bypasses MFA. The owner's interactive login is the only credential action.
 
-**Incident key scope.** The key is now `hash(host, OS user, profile, epoch)`. Profile is a 12-hex hash of the Claude config directory
-(`CLAUDE_CONFIG_DIR`, default `~/.claude`); the path itself is never stored or printed. The profile that opened the incident is stored and reported, not
-recomputed from the caller's environment. The watch reads one profile (the default `~/.claude` of the user running it); another profile or user needs
-its own instance with its own HOME and `CLAUDE_AUTH_WATCH_DIR`. Intel Mac and M3 Max each run their own instance and state; nothing is shared.
+**Incident key scope.** The key is now `hash(host, profile id, epoch)` and the same scoping applies to the Remote Control incident key. The profile id is a
+12-hex hash of the OS user id and the Claude config directory (`CLAUDE_CONFIG_DIR`, default `~/.claude`); the path itself is never stored or printed. The profile that opened the incident is stored and reported, not
+recomputed from the caller's environment. The watch reads transcript and session evidence only from the default `~/.claude` of the user running it, whatever
+`CLAUDE_CONFIG_DIR` says, so run it without `CLAUDE_CONFIG_DIR` (the LaunchAgent does) or the id would name a profile whose evidence it does not read.
+Another profile or user needs its own instance with its own HOME and `CLAUDE_AUTH_WATCH_DIR`. Intel Mac and M3 Max each run their own instance and state; nothing is shared.
 
 **Readiness.** `claude-auth-watch.py incident` prints a closed-schema, read-only view (schema, at, active, phase, key, epoch, logged_in_since, ready, host,
-uid, profile, session hashes, alert_handed_off). `ready` is true only when the incident is open, the last tick is at most 3 intervals old, the status has
+uid, profile, session hashes, alert_handed_off). `ready` is true only when the incident is open, the last send-mode tracking pass (`tracked_at`) is at most 3 intervals old, the status has
 reported a definite logged-in run of `READY_LOGGED_IN_S` = 120 s, and no failure record from ANY session is newer than the run's start. A failure newer
 than the start restarts the window; a gap (sleep, reboot, stopped agent) resets it; a record dated after now is not evidence.
 `ready` does NOT prove a usable token (section 3 risk: an expired token can still report `loggedIn: true`). The resume owner must treat a probe session's
 successful turn as the real proof before resuming the rest.
 
 **Known limits (accepted for this slice).**
-- Readiness and the logged-in window are updated only by send-mode ticks. An observe-only `tick` refreshes `last_tick` without updating them, so mixing
-  observe-only ticks with a stopped send agent can leave a stale `ready` for up to 3 intervals. The coordinator must poll `incident` at most that old.
-- An incident that closes silently after 15 quiet minutes is no longer `active`; a coordinator that polls less often than that can miss READY.
+- Readiness and the logged-in window are updated only by send-mode ticks, and `ready` is bounded by their own `tracked_at`, so observe-only ticks can never
+  keep a stale `ready` alive: after the send agent stops, `ready` falls false within 3 intervals.
+- An incident that closes (silently after 15 quiet minutes with no resume evidence, or after the recovery notice) is no longer `active`; a coordinator that polls less often than that can miss READY.
   The coordinator should poll at the watch interval (60 s) or be driven by the watch's state-file change.
 - The window starts at the first tick that observes the login, so a failure written within one interval before it counts as before login.
 
