@@ -282,5 +282,363 @@ class HostIdPlatform(unittest.TestCase):
             self.assertIsNone(hr.host_id())
 
 
+class FakeProbe(hr.Probe):
+    """Substitutes every process/file/env fact; defaults describe one healthy same-user session."""
+    UID = 501
+
+    def __init__(self, listing, alive=(), starts=None, files=None, parents=None, own=900, env=None):
+        self.listing, self._alive, self.starts = listing, set(alive), starts or {}
+        self.files, self.parents, self.own, self.env = files if files is not None else {}, parents or {}, own, env
+
+    def agents_json(self):
+        return self.listing
+
+    def uid(self):
+        return self.UID
+
+    def alive(self, pid):
+        return pid in self._alive
+
+    def start_time(self, pid):
+        return self.starts.get(pid)
+
+    def parent(self, pid):
+        return self.parents.get(pid)
+
+    def lstat(self, path):
+        return self.files.get(path)
+
+    def own_pid(self):
+        return self.own
+
+    def session_env(self):
+        return self.env
+
+
+class St:
+    def __init__(self, kind, mode, uid=FakeProbe.UID):
+        self.st_mode, self.st_uid = kind | mode, uid
+
+
+def good_files(pid, dir_mode=0o700, sock_mode=0o600, sock_uid=FakeProbe.UID, dir_uid=FakeProbe.UID):
+    import stat
+    return {hr.SOCK_DIR: St(stat.S_IFDIR, dir_mode, dir_uid), f"{hr.SOCK_DIR}/{pid}.sock": St(stat.S_IFSOCK, sock_mode, sock_uid)}
+
+
+def sess(sid, pid, name="N", started=1_000_000_000_000):
+    return {"pid": pid, "sessionId": sid, "name": name, "status": "idle", "kind": "interactive", "cwd": "/x", "startedAt": started}
+
+
+def listing(*sessions):
+    return json.dumps(list(sessions))
+
+
+def healthy(pid=100, sid="s1", **kw):
+    return FakeProbe(listing(sess(sid, pid)), alive=[pid], starts={pid: 1_000_000_000.0}, files=good_files(pid), **kw)
+
+
+class LocalPeers(unittest.TestCase):
+    def host_of(self, probe, sid="s1"):
+        r = hr.local_peers(probe, own_host=M3)
+        self.assertEqual(r["status"], hr.OK)
+        return next(p["host"] for p in r["peers"] if p["session"] == sid)
+
+    def test_proven_session_gets_local_host(self):
+        self.assertEqual(self.host_of(healthy()), M3)
+
+    def test_missing_socket(self):
+        p = healthy()
+        del p.files[f"{hr.SOCK_DIR}/100.sock"]
+        self.assertIsNone(self.host_of(p))
+
+    def test_foreign_owned_socket(self):
+        p = healthy()
+        p.files = good_files(100, sock_uid=0)
+        self.assertIsNone(self.host_of(p))
+
+    def test_foreign_owned_dir(self):
+        p = healthy()
+        p.files = good_files(100, dir_uid=0)
+        self.assertIsNone(self.host_of(p))
+
+    def test_wrong_dir_mode(self):
+        p = healthy()
+        p.files = good_files(100, dir_mode=0o755)
+        self.assertIsNone(self.host_of(p))
+
+    def test_socket_mode_not_0600(self):
+        p = healthy()
+        p.files = good_files(100, sock_mode=0o666)
+        self.assertIsNone(self.host_of(p))
+
+    def test_regular_file_is_not_a_socket(self):
+        import stat
+        p = healthy()
+        p.files[f"{hr.SOCK_DIR}/100.sock"] = St(stat.S_IFREG, 0o600)
+        self.assertIsNone(self.host_of(p))
+
+    def test_dead_pid(self):
+        p = healthy()
+        p._alive.clear()
+        self.assertIsNone(self.host_of(p))
+
+    def test_reused_pid_start_time_mismatch(self):
+        p = healthy()
+        p.starts[100] = 1_000_000_000.0 + 3600
+        self.assertIsNone(self.host_of(p))
+
+    def test_unknown_start_time(self):
+        p = healthy()
+        p.starts.clear()
+        self.assertIsNone(self.host_of(p))
+
+    def test_remote_only_session_gets_host_none_and_routes_nowhere(self):
+        p = FakeProbe(listing(sess("r1", 4242, "Remote")), starts={}, files={})
+        r = hr.local_peers(p, own_host=M3)
+        self.assertEqual((r["status"], r["peers"][0]["host"]), (hr.OK, None))
+        routed = hr.route({"kind": "disk", "resource_host": M3}, M3, r["peers"])
+        self.assertEqual(routed["targets"], [])
+
+    def test_duplicate_names_stay_separate(self):
+        p = FakeProbe(listing(sess("a", 100, "CIB"), sess("b", 101, "CIB")), alive=[100], starts={100: 1_000_000_000.0},
+                      files=good_files(100))
+        r = hr.local_peers(p, own_host=M3)
+        self.assertEqual([(x["session"], x["host"]) for x in r["peers"]], [("a", M3), ("b", None)])
+
+    def test_duplicate_session_ids_unverified(self):
+        p = FakeProbe(listing(sess("a", 100), sess("a", 101)))
+        self.assertEqual(hr.local_peers(p, own_host=M3)["status"], hr.UNVERIFIED)
+
+    def test_failure_timeout_or_garbage_is_unverified_not_empty(self):
+        for raw in (None, "", "not json", "{}", "[1, 2]", '[{"pid": 1}]'):
+            r = hr.local_peers(FakeProbe(raw), own_host=M3)
+            self.assertEqual((r["status"], r["peers"]), (hr.UNVERIFIED, []), raw)
+
+    def test_real_probe_failure_and_timeout_are_unverified(self):
+        from unittest import mock
+        for effect in (OSError("no claude"), hr.subprocess.TimeoutExpired("claude", 5)):
+            with mock.patch.object(hr.subprocess, "run", side_effect=effect):
+                self.assertEqual(hr.local_peers(own_host=M3)["status"], hr.UNVERIFIED)
+
+    def test_unverified_own_host_never_marks_peers_local(self):
+        from unittest import mock
+        with mock.patch.object(hr, "host_id", lambda: None):
+            r = hr.local_peers(healthy())
+        self.assertIsNone(r["peers"][0]["host"])
+
+
+class CallerIs(unittest.TestCase):
+    def probe(self, env="s1", parents=None, own=900):
+        p = healthy(parents=parents if parents is not None else {900: 500, 500: 100}, own=own, env=env)
+        return p
+
+    def check(self, sid, p):
+        from unittest import mock
+        with mock.patch.object(hr, "host_id", lambda: M3):
+            return hr.caller_is(sid, p)
+
+    def test_env_and_chain_match(self):
+        self.assertTrue(self.check("s1", self.probe()))
+
+    def test_caller_is_own_pid(self):
+        self.assertTrue(self.check("s1", self.probe(own=100)))
+
+    def test_env_matches_but_chain_does_not(self):
+        self.assertFalse(self.check("s1", self.probe(parents={900: 500, 500: 1})))
+
+    def test_chain_matches_but_env_does_not(self):
+        self.assertFalse(self.check("s1", self.probe(env="other")))
+        self.assertFalse(self.check("s1", self.probe(env=None)))
+
+    def test_unproven_session_fails_even_if_env_and_chain_match(self):
+        p = self.probe()
+        p._alive.clear()
+        self.assertFalse(self.check("s1", p))
+
+    def test_unverified_listing_fails_closed(self):
+        p = self.probe()
+        p.listing = "garbage"
+        self.assertFalse(self.check("s1", p))
+
+    def test_parent_cycle_terminates(self):
+        self.assertFalse(self.check("s1", self.probe(parents={900: 500, 500: 900})))
+
+    def test_empty_or_non_text_id(self):
+        self.assertFalse(self.check("", self.probe(env="")))
+        self.assertFalse(hr.caller_is(None, self.probe()))
+
+    def test_peers_parameter_removed_so_forged_listing_cannot_be_passed(self):
+        forged = {"status": hr.OK, "peers": [{"session": "s1", "host": M3, "pid": 900, "started_at": 1}]}
+        with self.assertRaises(TypeError):
+            hr.caller_is("s1", self.probe(env="s1"), peers=forged)
+
+    def test_pid_reused_during_chain_walk_rejected(self):
+        p = self.probe()
+        calls = {"n": 0}
+        orig = p.start_time
+
+        def drifting(pid):
+            calls["n"] += 1
+            return orig(pid) if calls["n"] == 1 else 1_000_000_000.0 + 3600
+
+        p.start_time = drifting
+        self.assertFalse(self.check("s1", p))
+        self.assertGreaterEqual(calls["n"], 2)
+
+    def test_target_died_during_walk_rejected(self):
+        p = self.probe()
+        orig = p.parent
+
+        def killing(pid):
+            p._alive.discard(100)
+            return orig(pid)
+
+        p.parent = killing
+        self.assertFalse(self.check("s1", p))
+
+    def test_socket_removed_during_walk_rejected(self):
+        p = self.probe()
+        orig = p.parent
+
+        def unlink(pid):
+            p.files.pop(f"{hr.SOCK_DIR}/100.sock", None)
+            return orig(pid)
+
+        p.parent = unlink
+        self.assertFalse(self.check("s1", p))
+
+
+class LocalPeersBoundaries(unittest.TestCase):
+    def host_for(self, started, start_time=1_000_000_000.0, pid=100):
+        s = sess("s1", pid)
+        s["startedAt"] = started
+        p = FakeProbe(listing(s), alive=[pid], starts={pid: start_time}, files=good_files(pid))
+        return hr.local_peers(p, own_host=M3)["peers"][0]["host"]
+
+    def test_tolerance_boundary(self):
+        self.assertEqual(hr.START_TOLERANCE_S, 10)
+        base = 1_000_000_000_000
+        self.assertEqual(self.host_for(base + 9000), M3)
+        self.assertIsNone(self.host_for(base + 11000))
+        self.assertEqual(self.host_for(base - 9000), M3)
+        self.assertIsNone(self.host_for(base - 11000))
+
+    def test_started_at_must_be_a_finite_number(self):
+        for bad in (True, "1000000000000", None, float("nan"), float("inf"), [1]):
+            self.assertIsNone(self.host_for(bad), repr(bad))
+
+    def test_invalid_pids_never_same_host(self):
+        for bad in (0, -5, True, "100", 1.5, None):
+            s = sess("s1", bad)
+            p = FakeProbe(listing(s), alive=[bad] if isinstance(bad, (int, bool)) else [], starts={bad: 1_000_000_000.0} if not isinstance(bad, list) else {},
+                          files=good_files(bad))
+            r = hr.local_peers(p, own_host=M3)
+            self.assertEqual(r["status"], hr.OK)
+            self.assertIsNone(r["peers"][0]["host"], repr(bad))
+
+    def test_duplicate_pids_unverified(self):
+        p = FakeProbe(listing(sess("a", 100), sess("b", 100)), alive=[100], starts={100: 1_000_000_000.0}, files=good_files(100))
+        r = hr.local_peers(p, own_host=M3)
+        self.assertEqual((r["status"], r["peers"]), (hr.UNVERIFIED, []))
+
+    def test_kind_and_state_must_be_text(self):
+        s = sess("s1", 100)
+        s["kind"], s["status"] = {"x": 1}, 7
+        p = FakeProbe(listing(s), alive=[100], starts={100: 1_000_000_000.0}, files=good_files(100))
+        peer = hr.local_peers(p, own_host=M3)["peers"][0]
+        self.assertEqual((peer["kind"], peer["state"]), (None, None))
+
+
+class RealProbeParsing(unittest.TestCase):
+    """Probe against a mocked ps: ownership, zombies, timezone-free start time, claude path resolution."""
+
+    @staticmethod
+    def ps(text, rc=0):
+        from unittest import mock
+        return mock.patch.object(hr.subprocess, "run", return_value=mock.Mock(stdout=text, returncode=rc))
+
+    def probe(self, uid=501):
+        p = hr.Probe()
+        p.uid = lambda: uid
+        return p
+
+    def test_alive_requires_own_uid(self):
+        with self.ps(" 501 S 01:00 7\n"):
+            self.assertTrue(self.probe().alive(10))
+        with self.ps(" 0 S 01:00 7\n"):
+            self.assertFalse(self.probe().alive(10))
+
+    def test_zombie_is_not_alive(self):
+        with self.ps(" 501 Z 01:00 7\n"):
+            self.assertFalse(self.probe().alive(10))
+        with self.ps(" 501 Ss+ 01:00 7\n"):
+            self.assertTrue(self.probe().alive(10))
+
+    def test_missing_or_garbage_ps_output(self):
+        for out in ("", "garbage", "501 S bogus 7"):
+            with self.ps(out):
+                self.assertFalse(self.probe().alive(10), out)
+                self.assertIsNone(self.probe().start_time(10))
+                self.assertIsNone(self.probe().parent(10))
+
+    def test_invalid_pid_never_calls_ps(self):
+        from unittest import mock
+        with mock.patch.object(hr.subprocess, "run") as run:
+            for bad in (0, -1, True, None, "5"):
+                self.assertFalse(hr.Probe().alive(bad))
+            run.assert_not_called()
+
+    def test_etime_formats(self):
+        self.assertEqual(hr._etime_seconds("05:09"), 309)
+        self.assertEqual(hr._etime_seconds("02:05:09"), 7509)
+        self.assertEqual(hr._etime_seconds("3-02:05:09"), 3 * 86400 + 7509)
+        self.assertIsNone(hr._etime_seconds("x"))
+
+    def test_start_time_independent_of_timezone(self):
+        import os
+        import time
+        results = []
+        old = os.environ.get("TZ")
+        try:
+            for tz in ("UTC", "America/Los_Angeles", "Asia/Kolkata"):
+                os.environ["TZ"] = tz
+                time.tzset()
+                p = self.probe()
+                p.now = lambda: 2_000_000_000.0
+                with self.ps(" 501 S 1-00:00:10 7\n"):
+                    results.append(p.start_time(10))
+        finally:
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            time.tzset()
+        self.assertEqual(results, [2_000_000_000.0 - 86410] * 3)
+
+    def test_parent_from_ps(self):
+        with self.ps(" 501 S 01:00 42\n"):
+            self.assertEqual(self.probe().parent(10), 42)
+
+    def test_claude_path_resolution(self):
+        import os
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "claude")
+            open(exe, "w").close()
+            os.chmod(exe, 0o755)
+            with mock.patch.dict(os.environ, {"HOST_ROUTING_CLAUDE_BIN": exe}):
+                self.assertEqual(hr._claude_bin(), exe)
+            with mock.patch.dict(os.environ, {"HOST_ROUTING_CLAUDE_BIN": "claude"}):
+                self.assertIsNone(hr._claude_bin())
+            with mock.patch.dict(os.environ, {"HOST_ROUTING_CLAUDE_BIN": os.path.join(d, "missing")}):
+                self.assertIsNone(hr._claude_bin())
+
+    def test_no_claude_binary_is_unverified(self):
+        from unittest import mock
+        with mock.patch.object(hr, "_claude_bin", lambda: None):
+            self.assertEqual(hr.local_peers(own_host=M3)["status"], hr.UNVERIFIED)
+
+
 if __name__ == "__main__":
     unittest.main()
