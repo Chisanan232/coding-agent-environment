@@ -20,6 +20,13 @@ and keep the PR pending. Never submit it as the owner and never treat an agent r
 a GitHub approval. Once owner approval and every other gate pass, **merge automatically**
 with a merge commit.
 
+**Staged exception (ADR-0024, not in effect):** once the gate and runner support
+`approval_basis=maintenance-exception` and the owner reinstalls the runner, an eligible
+bot PR may merge without the formal approval when an independent review of the exact
+head and base (`OWNER-MERGE-MAINTENANCE-REVIEW`) and every ADR-0024 condition hold.
+It is never a CI exception, never covers the non-exempt categories, and never waives a
+GitHub-required review. Until then the paragraph above applies unchanged.
+
 ### Bot PR with lock-file conflicts
 
 If a bot PR has lock-file conflicts (e.g., `poetry.lock`, `uv.lock`, `package-lock.json`):

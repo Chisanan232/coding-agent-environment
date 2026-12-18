@@ -15,7 +15,7 @@ Five dimensions are judged separately. A PASS in one is never a PASS in all.
 |---|---|---|
 | `PR_OWNER_CLASS` | A owner-authored, B verified dependency bot, C anyone else | `owner-merge-gate.py` (verified identity, never a PR claim) |
 | `ENGINEERING_GATE` | independent review at this head, CI, review threads | gate |
-| `GITHUB_APPROVAL_REQUIREMENT` | class A: none. B/C: a genuine owner `APPROVED` review on the current head | gate |
+| `GITHUB_APPROVAL_REQUIREMENT` | class A: none. B/C: a genuine owner `APPROVED` review on the current head (B: ADR-0024 maintenance exception staged, not in effect yet) | gate |
 | `GITHUB_MERGE_ELIGIBILITY` | open, not draft, same repository, no conflicts, not behind, repository rules | gate and GitHub |
 | `HOST_TOOL_PERMISSION` | what your `permissions` rules say about the exact pinned `gh pr merge` | `check --settings` |
 

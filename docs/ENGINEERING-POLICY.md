@@ -13,7 +13,7 @@ templates). See ADR 0014 for the decision and `docs/OWNER-MERGE-WORKFLOW.md` for
 | Create isolated worktrees; small Gitmoji commits | Releases and irreversible publication |
 | Push owned development branches and open PRs | Changes to effective Auto Mode, permission policy, security hooks, sandbox enforcement or trust boundaries |
 | Independent technical reviews; PR merges under the class rules | |
-| Sequential trusted dependency-bot PRs | |
+| Sequential trusted dependency-bot PRs (owner approval until ADR-0024 is in effect) | |
 | Clean inactive caches, build output and worktrees after confirming ownership and inactivity | |
 | Alpha/Beta deployments within existing cost, scope and reversibility limits | |
 
@@ -58,7 +58,7 @@ Status as of this revision. **Nothing introduced by SPE-116 is deployed**, so ev
 ## 4. PR classes
 
 See the table in `docs/OWNER-MERGE-WORKFLOW.md`. A owner-authored (admin or verified code owner),
-B verified dependency bot (real GitHub APPROVE by the owner, one at a time), C everyone else
+B verified dependency bot (real GitHub APPROVE by the owner, one at a time; the ADR-0024 maintenance exception replaces that approval only after its gate and runner changes land, and is never a CI exception), C everyone else
 (owner's genuine approval on the exact head, never `--admin`). Always a regular merge commit pinned
 with `--match-head-commit`. The gate never prints `--admin`; the normal Class A path does not need
 it (these repositories have no branch protection). Keeping the `--admin` ask therefore does not

@@ -116,6 +116,7 @@ Use `dependency-upgrade-review`/`bot-pr-maintainer` for bot updates: inspect sco
 compatibility/security and exact-head checks; bot rebase owns lockfile conflicts.
 Bot and other non-owner PRs need a genuine owner `APPROVED` review on the current head
 (never submitted by the agent); owner-authored PRs need no formal GitHub approval.
+ADR-0024 adds a staged bot maintenance exception; it is not in effect until the gate and runner change.
 A genuine unrelated required-check failure still blocks merge.
 
 Use `release-preparation`, `release-readiness` and `release-watch` for preparation

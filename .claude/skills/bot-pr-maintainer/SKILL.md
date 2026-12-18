@@ -35,6 +35,8 @@ Auto-used. Run via `pr-health-check` when a PR is classified as
    the agent never submits or simulates that approval. If it is absent, request owner
    approval (report the gate's `approve_command` as an owner action), keep the PR
    pending in the health report, and stop for this PR.
+   (ADR-0024 staged exception: not in effect until the gate and runner support it; then
+   the gate's `approval_basis` replaces the approval requirement in this step for an eligible bot PR. Never simulate it.)
 6. Once owner approval and every other gate pass, merge the PR using **Create a merge
    commit**, as required by `engineering-workflow`. No further manual confirmation is
    needed for an already authorized merge; a host denial is recorded and reported, never
