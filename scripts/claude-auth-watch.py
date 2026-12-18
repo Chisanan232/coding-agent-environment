@@ -9,6 +9,8 @@ the admission monitor must NOT detect or alert on authentication; hosting this s
   claude-auth-watch.py scan [--json]                 read-only, closed-schema classification of every affected session
   claude-auth-watch.py tick [--send] [--if-due]      scan; with --send, ONE deduplicated notice per incident, ONE on recovery
   claude-auth-watch.py status                        last tick result, read-only
+  claude-auth-watch.py incident                      read-only closed-schema view of the open incident (hashes only) for its resume owner: ready after
+                                                     a definite logged-in run of READY_LOGGED_IN_S with no later failure (SPE-262)
   claude-auth-watch.py reconcile --since EPOCH       read-only post-sign-in report: survivors, results, resumed work, duplicates
   claude-auth-watch.py plist --checkout DIR          print the launchd agent; installs nothing
 
@@ -17,6 +19,10 @@ email, account id, token or command line. Evidence comes only from structured fi
 transcript records with `isApiErrorMessage` and `error == "authentication_failed"`, successful assistant records, and the Remote
 Control system records. A Remote Control "OAuth token unavailable" line is auth evidence only when corroborated by a native
 authentication_failed record or by a logged-out status.
+
+Scope: this watch reads one profile, the default `~/.claude` of the OS user running it (plus its own state directory). The incident key and
+the `incident` view carry user and profile ids so a second profile or user cannot be confused with it; watching another profile means
+running another instance with its own HOME and `CLAUDE_AUTH_WATCH_DIR`.
 """
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -53,6 +59,7 @@ RETRY_LOW_S = 3600            # steady re-drive rate of an undelivered alert aft
 AMBIG_S = 6 * 3600            # after the fast hand-offs, an AMBIGUOUS (unknown or pending) alert outcome is re-driven this slowly: at most 4 duplicates a day
 MAX_MISSED = 99
 CLOSED_EPOCHS = 16            # closed incident epochs remembered so the same incident never reopens
+READY_LOGGED_IN_S = 120      # definitely logged in this long with no later failure record: the incident is ready for the resume owner (SPE-262)
 QUIET_RECOVER_S = 900         # logged in and no fresh failure for this long closes an incident without waiting for a resumed turn
 MAX_FILES = 400               # newest transcripts only
 MAX_CANDIDATES = 20000        # stat calls while listing; beyond this the listing is marked truncated
@@ -679,7 +686,7 @@ def detail_text(host, names, more=0, missed=0, inc=''):
 def empty_state():
     return {'schema': 1, 'last_tick': None, 'gaps': 0, 'sent_log': [], 'missed': 0, 'rate': {'suppressed': 0, 'last': 0.0},
             'closed': [],
-            'auth': {'active': False, 'phase': 'none', 'epoch': 0, 'key': '', 'started': 0.0, 'last_fresh': 0.0, 'clean_since': 0.0, 'closed_at': 0.0, 'recurred': 0, 'fold_pending': False, 'recurred_at': 0.0, 'sids': {}, 'names': [], 'more': 0, 'alert': new_notice(), 'recovery': new_notice()},
+            'auth': {'active': False, 'phase': 'none', 'epoch': 0, 'key': '', 'started': 0.0, 'last_fresh': 0.0, 'clean_since': 0.0, 'logged_in_since': 0.0, 'last_fail': 0.0, 'tracked_at': 0.0, 'profile': '', 'closed_at': 0.0, 'recurred': 0, 'fold_pending': False, 'recurred_at': 0.0, 'sids': {}, 'names': [], 'more': 0, 'alert': new_notice(), 'recovery': new_notice()},
             'rc': {'active': False, 'epoch': 0, 'key': '', 'last_start': 0.0, 'names': [], 'more': 0, 'notice': new_notice()}, 'last': None}
 
 
@@ -720,9 +727,10 @@ def sanitize_state(raw):
         a['active'] = auth.get('active') is True
         a['phase'] = auth.get('phase') if auth.get('phase') in ('none', 'alerting', 'recovered') else 'none'
         a['epoch'] = inum(auth.get('epoch'), 0, 4 * 10 ** 9) or 0
-        for k in ('started', 'last_fresh', 'clean_since', 'closed_at', 'recurred_at'):
+        for k in ('started', 'last_fresh', 'clean_since', 'logged_in_since', 'last_fail', 'tracked_at', 'closed_at', 'recurred_at'):
             a[k] = fnum(auth.get(k)) or 0.0
         a['fold_pending'] = auth.get('fold_pending') is True
+        a['profile'] = auth['profile'] if isinstance(auth.get('profile'), str) and re.fullmatch(r'[0-9a-f]{12}', auth['profile']) else ''
         a['key'] = auth['key'] if isinstance(auth.get('key'), str) and re.fullmatch(r'[0-9a-f]{16}', auth['key']) else ''
         sids = auth.get('sids')
         if isinstance(sids, dict):
@@ -754,7 +762,7 @@ def clamp_state(state, now):
     """Schedule times read from disk can never push work out of reach: a retry time is at most RETRY_LOW_S ahead, any recorded past time is at most now."""
     for rec in (state['auth']['alert'], state['auth']['recovery'], state['rc']['notice']):
         rec['next_try'] = min(rec['next_try'], now + RETRY_LOW_S)
-    for holder, keys in ((state['auth'], ('started', 'last_fresh', 'clean_since', 'closed_at', 'recurred_at')), (state['rc'], ('last_start',)), (state['rate'], ('last',))):
+    for holder, keys in ((state['auth'], ('started', 'last_fresh', 'clean_since', 'logged_in_since', 'last_fail', 'tracked_at', 'closed_at', 'recurred_at')), (state['rc'], ('last_start',)), (state['rate'], ('last',))):
         for k in keys:
             holder[k] = min(holder[k], now)
 
@@ -844,6 +852,7 @@ def _tick_locked(env, directory, send, if_due):
         state['gaps'] = min(state['gaps'] + 1, 10 ** 6)
         for rec in (state['auth']['alert'], state['auth']['recovery'], state['rc']['notice']):
             rec['next_try'] = 0.0
+        state['auth']['logged_in_since'] = 0.0      # nothing observed the login across a gap (sleep, reboot, stopped agent): the window restarts
         state['rc']['last_start'] = min(state['rc']['last_start'], now)
     src = env.sources
     analysis = analyze(src, now, env.mono)
@@ -874,8 +883,15 @@ def _tick_locked(env, directory, send, if_due):
     return out
 
 
+def profile_id():
+    """Opaque id of the authentication profile (the Claude config directory) and OS user: the incident key is per host, user and profile.
+    Only a hash of the path leaves this function; the path itself is never stored or printed."""
+    cfg = os.environ.get('CLAUDE_CONFIG_DIR') or str(Path(os.environ.get('HOME') or str(Path.home())) / '.claude')
+    return digest(os.getuid(), cfg, n=12)
+
+
 def _signature(host, epoch, tag=''):
-    return digest(host, tag, epoch)
+    return digest(host, profile_id(), tag, epoch)
 
 
 def _alert_args(state, auth, host):
@@ -891,7 +907,7 @@ def _join(auth, analysis, classes):
 def _open_incident(env, state, analysis, epoch, classes, host, names_of, now, out):
     auth = state['auth']
     names = names_of('auth-required')
-    auth.update(active=True, phase='alerting', epoch=epoch, key=_signature(host, epoch), started=now, last_fresh=now, clean_since=0.0, closed_at=0.0, recurred=0,
+    auth.update(active=True, phase='alerting', epoch=epoch, key=_signature(host, epoch), started=now, last_fresh=now, clean_since=0.0, logged_in_since=0.0, last_fail=0.0, tracked_at=0.0, profile=profile_id(), closed_at=0.0, recurred=0,
                 fold_pending=False, recurred_at=0.0, names=names[:NAMES_LISTED], more=max(0, len(names) - NAMES_LISTED), alert=new_notice(), recovery=new_notice(), sids={})
     _join(auth, analysis, classes)
     out['notices'].append(_send(state, env.notifier, 'auth-required', auth['alert'], _alert_args(state, auth, host), now))
@@ -917,6 +933,7 @@ def _drive_auth(env, state, analysis, verdict, epoch, classes, status, host, nam
             return                                  # a closed incident (same epoch) never reopens; a new fresh failure has a new epoch
         _open_incident(env, state, analysis, epoch, classes, host, names_of, now, out)
         return
+    _track_login(auth, analysis, status, now)
     if fresh:
         auth['last_fresh'] = now
         auth['clean_since'] = 0.0
@@ -963,6 +980,35 @@ def _drive_auth(env, state, analysis, verdict, epoch, classes, status, host, nam
             _close_auth(state, notifier, clear=True, now=now)
         elif auth['recovery']['dropped']:
             _close_auth(state, notifier, clear=False, now=now)
+
+
+def _track_login(auth, analysis, status, now):
+    """Maintain `logged_in_since` (start of the current unbroken run of definite logged-in ticks) and `last_fail` (newest failure record seen in ANY
+    session, joined or not: a failure the veto kept out of the incident is still a failure). A failure record newer than the window start restarts
+    the window, so an in-flight error just after sign-in delays readiness instead of defeating it. Records dated after `now` are not evidence."""
+    auth['tracked_at'] = now          # only send-mode ticks get here: `ready` is bounded by THIS, not by observe-only ticks
+    for v in analysis['sessions'].values():
+        for ts in (v['native_last'], v['oauth_last']):
+            if ts is not None and ts <= now:
+                auth['last_fail'] = max(auth['last_fail'], ts)
+    if status != 'logged-in':
+        auth['logged_in_since'] = 0.0
+    elif not auth['logged_in_since'] or auth['last_fail'] > auth['logged_in_since']:
+        auth['logged_in_since'] = now
+
+
+def incident_view(state, now, host):
+    """Closed-schema, read-only view of the open incident for its resume owner. Hashes only: no names, paths, ids, accounts or tokens.
+    `ready` means: a send-mode tick updated the login window recently (observe-only ticks never refresh it), the status reported logged-in for READY_LOGGED_IN_S with no failure record after the run began,
+    and the incident is open. It does NOT prove a usable token (ADR 0020 section 3 risk): the resume owner must still verify real progress.
+    `profile` is the profile that opened the incident (None for an incident opened before it was recorded)."""
+    a = state['auth']
+    since = a['logged_in_since']
+    fresh_tick = 0 <= now - a['tracked_at'] <= 3 * INTERVAL_S and a['tracked_at'] > 0
+    ready = bool(a['active'] and since and fresh_tick and now - since >= READY_LOGGED_IN_S and a['last_fail'] <= since)
+    return {'schema': 1, 'at': iso(now), 'active': a['active'], 'phase': a['phase'], 'key': a['key'], 'epoch': a['epoch'],
+            'logged_in_since': since or None, 'ready': ready, 'host': host, 'uid': os.getuid(), 'profile': a['profile'] or None,
+            'sessions': sorted(a['sids'])[:SIDS_MAX], 'alert_handed_off': a['alert']['handed_off']}
 
 
 def _recovered(auth, analysis, now):
@@ -1165,6 +1211,7 @@ def main(argv=None):
     t.add_argument('--if-due', action='store_true')
     t.add_argument('--json', action='store_true')
     sub.add_parser('status')
+    sub.add_parser('incident', help='read-only closed-schema view of the open incident for its resume owner')
     r = sub.add_parser('reconcile')
     r.add_argument('--since', required=True, type=since_arg)
     pl = sub.add_parser('plist')
@@ -1185,6 +1232,14 @@ def main(argv=None):
         except ValueError:
             state = empty_state()
         print(json.dumps(state['last'] or {'ran': False, 'why': 'no tick yet'}, indent=1, sort_keys=True))
+        return 0
+    if args.cmd == 'incident':
+        raw = read_small(watch_dir() / 'state.json', STATE_LIMIT)
+        try:
+            state, _ = sanitize_state(json.loads(raw) if raw else None)
+        except ValueError:
+            state = empty_state()
+        print(json.dumps(incident_view(state, time.time(), short_host()), indent=1, sort_keys=True))
         return 0
     src = Sources.home_defaults()
     if args.cmd == 'scan':
