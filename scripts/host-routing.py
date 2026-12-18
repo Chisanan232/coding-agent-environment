@@ -13,6 +13,11 @@ Trust model: the ORIGIN host id is computed locally. Peer and resource host ids 
 only format-checked here, so the registry that supplies them must itself be trusted (written by the owning host's own session).
 `docker_scope` cannot prove that a unix socket is not a forwarded socket to another machine; `basis` says so.
 
+`local_peers` finds same-host peer sessions from `claude agents --json`, accepting one only when its process and its private
+socket are provably this user's on this machine; anything else gets host None. A failed or unparseable listing is UNVERIFIED,
+never an empty "no peers" answer. `caller_is` checks a claimed session identity against the process tree. The sockets are only
+stat'ed, never connected to, and the environment, command lines and tokens are never read into output.
+
 Pure decision functions (`route`, `objection_applies`, `ack_state`, `docker_scope`) take all facts as arguments so tests need no
 real host, daemon or peer.
 """
@@ -23,8 +28,10 @@ import os
 import pathlib
 import platform
 import re
+import stat
 import subprocess
 import sys
+import time
 
 HOST_LOCAL_KINDS = frozenset({"disk", "ram", "swap", "process", "worktree", "docker", "admission", "cache", "port", "tmux"})
 SHARED_KINDS = frozenset({"repository", "remote_service", "deployment_target", "cloud_resource", "shared_infrastructure"})
@@ -207,6 +214,136 @@ def ack_state(request: dict, acks: list, now: float) -> str:
     if now > hi:
         return "EXPIRED" if delivered else "NOT_DELIVERED"
     return "DELIVERED" if delivered else "CREATED"
+
+SOCK_DIR = "/tmp/cc-socks"
+START_TOLERANCE_S = 10  # ps start time has 1 s granularity and the session records startedAt a moment after exec
+MAX_CHAIN = 64
+OK, UNVERIFIED = "OK", "UNVERIFIED"
+
+
+class Probe:
+    """Every process/file/env fact `local_peers` and `caller_is` need, so tests can substitute them."""
+
+    def agents_json(self) -> str | None:
+        try:
+            r = subprocess.run(["claude", "agents", "--json"], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return r.stdout if r.returncode == 0 else None
+
+    def uid(self) -> int:
+        return os.getuid()
+
+    def alive(self, pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return False  # exists but is not ours
+        return True
+
+    def start_time(self, pid: int) -> float | None:
+        """Process start as epoch seconds (ps lstart, local time), or None."""
+        try:
+            out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5,
+                                 stdin=subprocess.DEVNULL, env={"LC_ALL": "C", "PATH": "/bin:/usr/bin"}).stdout.strip()
+            return time.mktime(time.strptime(out, "%a %b %d %H:%M:%S %Y")) if out else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    def parent(self, pid: int) -> int | None:
+        try:
+            out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True, timeout=5,
+                                 stdin=subprocess.DEVNULL, env={"LC_ALL": "C", "PATH": "/bin:/usr/bin"}).stdout.strip()
+            return int(out) if out else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    def lstat(self, path: str):
+        try:
+            return os.lstat(path)
+        except OSError:
+            return None
+
+    def own_pid(self) -> int:
+        return os.getpid()
+
+    def session_env(self) -> str | None:
+        return os.environ.get("CLAUDE_CODE_SESSION_ID")
+
+
+def _private_socket(probe, pid: int) -> bool:
+    uid = probe.uid()
+    d = probe.lstat(SOCK_DIR)
+    if d is None or not stat.S_ISDIR(d.st_mode) or d.st_uid != uid or stat.S_IMODE(d.st_mode) != 0o700:
+        return False
+    sk = probe.lstat(f"{SOCK_DIR}/{pid}.sock")
+    return sk is not None and stat.S_ISSOCK(sk.st_mode) and sk.st_uid == uid and stat.S_IMODE(sk.st_mode) == 0o600
+
+
+def _same_host_session(probe, s: dict) -> bool:
+    pid, started = s.get("pid"), s.get("startedAt")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or not _num(started) or not probe.alive(pid):
+        return False
+    t = probe.start_time(pid)
+    if t is None or abs(t - started / 1000.0) > START_TOLERANCE_S:
+        return False
+    return _private_socket(probe, pid)
+
+
+def local_peers(probe: Probe | None = None, own_host=None) -> dict:
+    """Sessions from `claude agents --json` with host = this host only when proven same-host, else None (route() drops them).
+    Returns {status, reason, peers:[{session, name, host, pid, kind, state}]}. status UNVERIFIED (peers empty) when the listing
+    failed or is unparseable: that means "unknown", never "no peers". Peers are keyed by sessionId; names may repeat."""
+    probe = probe or Probe()
+    out = {"status": UNVERIFIED, "reason": "", "peers": []}
+    raw = probe.agents_json()
+    if raw is None:
+        out["reason"] = "claude agents failed or timed out"
+        return out
+    try:
+        doc = json.loads(raw)
+    except ValueError:
+        doc = None
+    if not isinstance(doc, list) or not all(isinstance(s, dict) for s in doc):
+        out["reason"] = "claude agents output unparseable"
+        return out
+    ids = [s.get("sessionId") for s in doc]
+    if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
+        out["reason"] = "sessions need unique non-empty sessionId"
+        return out
+    me = own_host if own_host is not None else host_id()
+    for s in doc:
+        same = _same_host_session(probe, s)
+        out["peers"].append({"session": s["sessionId"], "name": s.get("name") if isinstance(s.get("name"), str) else "",
+                             "host": me if same and valid_host(me) else None, "pid": s.get("pid") if same else None,
+                             "kind": s.get("kind"), "state": s.get("status")})
+    out["status"], out["reason"] = OK, "listing parsed; host set only for proven same-host sessions"
+    return out
+
+
+def caller_is(session_id: str, probe: Probe | None = None, peers: dict | None = None) -> bool:
+    """True only when the caller's session env id equals `session_id` AND the caller's parent-process chain reaches that
+    session's verified local pid. Fails closed on an unverified listing, an unproven session or a broken chain."""
+    probe = probe or Probe()
+    if not isinstance(session_id, str) or not session_id or probe.session_env() != session_id:
+        return False
+    listing = peers if peers is not None else local_peers(probe)
+    if listing.get("status") != OK:
+        return False
+    target = next((p for p in listing["peers"] if p["session"] == session_id and p.get("host") and p.get("pid")), None)
+    if target is None:
+        return False
+    pid, seen = probe.own_pid(), set()
+    for _ in range(MAX_CHAIN):
+        if pid == target["pid"]:
+            return True
+        if pid is None or pid <= 1 or pid in seen:
+            return False
+        seen.add(pid)
+        pid = probe.parent(pid)
+    return False
 
 
 def main(argv=None) -> int:
