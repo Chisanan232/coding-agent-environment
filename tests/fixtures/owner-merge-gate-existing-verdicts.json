@@ -1,0 +1,1845 @@
+{
+ "A behind": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "STALE_BRANCH: head is 2 commit(s) behind main; rebase or merge the base and revalidate",
+     "resolver": "agent_revalidates"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "NOT_REQUIRED",
+    "GITHUB_MERGE_ELIGIBILITY": "PENDING",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "A"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "feat/x",
+    "title": "feat: x"
+   },
+   "authority": "repository administrator",
+   "base": "main",
+   "checks": 1,
+   "class": "A",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "STALE_BRANCH: head is 2 commit(s) behind main; rebase or merge the base and revalidate"
+  ],
+  "verdict": "REFUSE"
+ },
+ "A blocked": {
+  "decision": {
+   "asks": [],
+   "denies": [
+    {
+     "reason": "BLOCKED_BY_REPOSITORY_RULES: mergeStateStatus BLOCKED (branch protection or ruleset)",
+     "resolver": "none"
+    }
+   ],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "NOT_REQUIRED",
+    "GITHUB_MERGE_ELIGIBILITY": "BLOCKED",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "A"
+   },
+   "outcome": "DENY"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "feat/x",
+    "title": "feat: x"
+   },
+   "authority": "repository administrator",
+   "base": "main",
+   "checks": 1,
+   "class": "A",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "BLOCKED_BY_REPOSITORY_RULES: mergeStateStatus BLOCKED (branch protection or ruleset)"
+  ],
+  "verdict": "REFUSE"
+ },
+ "A canonical reviewer + provenance": {
+  "decision": {
+   "approval_scope": "exactly the pinned operation: gh pr merge 7 --repo Chisanan232/r --merge --match-head-commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "asks": [],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "NOT_REQUIRED",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "A"
+   },
+   "outcome": "ALLOW"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "feat/x",
+    "title": "feat: x"
+   },
+   "authority": "repository administrator",
+   "base": "main",
+   "checks": 1,
+   "class": "A",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "review_provenance": {
+    "harness": "claude",
+    "session": "run-1234"
+   },
+   "reviewer": "claude-independent-agent",
+   "viewer": "chisanan232"
+  },
+  "reasons": [],
+  "verdict": "PASS"
+ },
+ "A changes requested": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "CHANGES_REQUESTED",
+     "resolver": "author_addresses_review"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "PENDING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "A"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "feat/x",
+    "title": "feat: x"
+   },
+   "authority": "repository administrator",
+   "base": "main",
+   "checks": 1,
+   "class": "A",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "CHANGES_REQUESTED"
+  ],
+  "verdict": "REFUSE"
+ },
+ "A ci red": {
+  "decision": {
+   "asks": [],
+   "denies": [
+    {
+     "reason": "CI_FAILED: ['ci']",
+     "resolver": "author_fixes_ci"
+    }
+   ],
+   "dimensions": {
+    "ENGINEERING_GATE": "FAIL",
+    "GITHUB_APPROVAL_REQUIREMENT": "NOT_REQUIRED",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "A"
+   },
+   "outcome": "DENY"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "feat/x",
+    "title": "feat: x"
+   },
+   "authority": "repository administrator",
+   "base": "main",
+   "checks": 1,
+   "class": "A",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "CI_FAILED: ['ci']"
+  ],
+  "verdict": "REFUSE"
+ },
+ "A conflicting": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "CONFLICTS",
+     "resolver": "author_resolves_conflicts"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "NOT_REQUIRED",
+    "GITHUB_MERGE_ELIGIBILITY": "PENDING",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "A"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "feat/x",
+    "title": "feat: x"
+   },
+   "authority": "repository administrator",
+   "base": "main",
+   "checks": 1,
+   "class": "A",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "CONFLICTS"
+  ],
+  "verdict": "REFUSE"
+ },
+ "A draft": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "DRAFT",
+     "resolver": "author_marks_ready"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "NOT_REQUIRED",
+    "GITHUB_MERGE_ELIGIBILITY": "PENDING",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "A"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "feat/x",
+    "title": "feat: x"
+   },
+   "authority": "repository administrator",
+   "base": "main",
+   "checks": 1,
+   "class": "A",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "DRAFT"
+  ],
+  "verdict": "REFUSE"
+ },
+ "A no review": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "NO_REVIEW_EVIDENCE: no OWNER-MERGE-REVIEW record by the authenticated user",
+     "resolver": "agent_runs_independent_review"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PENDING",
+    "GITHUB_APPROVAL_REQUIREMENT": "NOT_REQUIRED",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "A"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "feat/x",
+    "title": "feat: x"
+   },
+   "authority": "repository administrator",
+   "base": "main",
+   "checks": 1,
+   "class": "A",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "NO_REVIEW_EVIDENCE: no OWNER-MERGE-REVIEW record by the authenticated user"
+  ],
+  "verdict": "REFUSE"
+ },
+ "A pass": {
+  "decision": {
+   "approval_scope": "exactly the pinned operation: gh pr merge 7 --repo Chisanan232/r --merge --match-head-commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "asks": [],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "NOT_REQUIRED",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "A"
+   },
+   "outcome": "ALLOW"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "feat/x",
+    "title": "feat: x"
+   },
+   "authority": "repository administrator",
+   "base": "main",
+   "checks": 1,
+   "class": "A",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [],
+  "verdict": "PASS"
+ },
+ "A review required": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "FORMAL_APPROVAL_REQUIRED: the repository requires a formal approving review; the gate never substitutes for it",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "A"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "feat/x",
+    "title": "feat: x"
+   },
+   "authority": "repository administrator",
+   "base": "main",
+   "checks": 1,
+   "class": "A",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "FORMAL_APPROVAL_REQUIRED: the repository requires a formal approving review; the gate never substitutes for it"
+  ],
+  "verdict": "REFUSE"
+ },
+ "A self reviewer": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "REVIEW_NOT_INDEPENDENT: reviewer id is the author or coordinator",
+     "resolver": "agent_runs_independent_review"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PENDING",
+    "GITHUB_APPROVAL_REQUIREMENT": "NOT_REQUIRED",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "A"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "feat/x",
+    "title": "feat: x"
+   },
+   "authority": "repository administrator",
+   "base": "main",
+   "checks": 1,
+   "class": "A",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "self",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "REVIEW_NOT_INDEPENDENT: reviewer id is the author or coordinator"
+  ],
+  "verdict": "REFUSE"
+ },
+ "A stale review": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "REVIEW_STALE: the recorded review is for a different head; the PR changed after review",
+     "resolver": "agent_runs_independent_review"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PENDING",
+    "GITHUB_APPROVAL_REQUIREMENT": "NOT_REQUIRED",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "A"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "feat/x",
+    "title": "feat: x"
+   },
+   "authority": "repository administrator",
+   "base": "main",
+   "checks": 1,
+   "class": "A",
+   "formal_github_approval": false,
+   "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "REVIEW_STALE: the recorded review is for a different head; the PR changed after review"
+  ],
+  "verdict": "REFUSE"
+ },
+ "A threads": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "UNRESOLVED_REVIEW_THREADS: 1",
+     "resolver": "author_resolves_threads"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PENDING",
+    "GITHUB_APPROVAL_REQUIREMENT": "NOT_REQUIRED",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "A"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "feat/x",
+    "title": "feat: x"
+   },
+   "authority": "repository administrator",
+   "base": "main",
+   "checks": 1,
+   "class": "A",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "UNRESOLVED_REVIEW_THREADS: 1"
+  ],
+  "verdict": "REFUSE"
+ },
+ "A workflow files": {
+  "decision": {
+   "approval_scope": "exactly the pinned operation: gh pr merge 7 --repo Chisanan232/r --merge --match-head-commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "asks": [],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "NOT_REQUIRED",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "A"
+   },
+   "outcome": "ALLOW"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "feat/x",
+    "title": "feat: x"
+   },
+   "authority": "repository administrator",
+   "base": "main",
+   "checks": 1,
+   "class": "A",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [],
+  "verdict": "PASS"
+ },
+ "B approved": {
+  "decision": {
+   "approval_scope": "exactly the pinned operation: gh pr merge 7 --repo Chisanan232/r --merge --match-head-commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "asks": [],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "SATISFIED",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "ALLOW"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": true,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": true,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [],
+  "verdict": "PASS"
+ },
+ "B behind": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "STALE_BRANCH: head is 1 commit(s) behind main; rebase or merge the base and revalidate",
+     "resolver": "agent_revalidates"
+    },
+    {
+     "reason": "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "PENDING",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "STALE_BRANCH: head is 1 commit(s) behind main; rebase or merge the base and revalidate",
+   "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check"
+  ],
+  "verdict": "REFUSE"
+ },
+ "B blocked": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [
+    {
+     "reason": "BLOCKED_BY_REPOSITORY_RULES: mergeStateStatus BLOCKED (branch protection or ruleset)",
+     "resolver": "none"
+    }
+   ],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "BLOCKED",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "DENY"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "BLOCKED_BY_REPOSITORY_RULES: mergeStateStatus BLOCKED (branch protection or ruleset)",
+   "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check"
+  ],
+  "verdict": "REFUSE"
+ },
+ "B canonical reviewer + provenance": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "approve_actor": "owner personally; the agent never submits or simulates this approval",
+   "approve_command": "gh pr review 7 --repo Chisanan232/r --approve --body \"Dependency review recorded for head aaaaaaaaaaaa in the OWNER-MERGE-REVIEW comment.\"",
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "needs_approval": true,
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "review_provenance": {
+    "harness": "claude",
+    "session": "run-1234"
+   },
+   "reviewer": "claude-independent-agent",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check"
+  ],
+  "verdict": "WAIT"
+ },
+ "B canonical reviewer, no provenance": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "approve_actor": "owner personally; the agent never submits or simulates this approval",
+   "approve_command": "gh pr review 7 --repo Chisanan232/r --approve --body \"Dependency review recorded for head aaaaaaaaaaaa in the OWNER-MERGE-REVIEW comment.\"",
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "needs_approval": true,
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "claude-independent-agent",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check"
+  ],
+  "verdict": "WAIT"
+ },
+ "B ci pending": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+     "resolver": "owner_github_approval"
+    },
+    {
+     "reason": "CI_PENDING: ['ci']",
+     "resolver": "agent_revalidates"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PENDING",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+   "CI_PENDING: ['ci']"
+  ],
+  "verdict": "WAIT"
+ },
+ "B ci red": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [
+    {
+     "reason": "CI_FAILED: ['ci']",
+     "resolver": "author_fixes_ci"
+    }
+   ],
+   "dimensions": {
+    "ENGINEERING_GATE": "FAIL",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "DENY"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "CI_FAILED: ['ci']",
+   "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check"
+  ],
+  "verdict": "REFUSE"
+ },
+ "B cross repo": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "THIRD_PARTY_NEEDS_OWNER_APPROVAL: a genuine GitHub approval by the owner on this exact head is required; agent comments never substitute",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [
+    {
+     "reason": "CROSS_REPOSITORY_HEAD: head lives in another repository",
+     "resolver": "none"
+    }
+   ],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "BLOCKED",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "C"
+   },
+   "outcome": "DENY"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "admin_merge": "never for third-party PRs",
+   "base": "main",
+   "bot_provenance_failed": [
+    "head is in another repository"
+   ],
+   "checks": 1,
+   "class": "C",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "CROSS_REPOSITORY_HEAD: head lives in another repository",
+   "THIRD_PARTY_NEEDS_OWNER_APPROVAL: a genuine GitHub approval by the owner on this exact head is required; agent comments never substitute"
+  ],
+  "verdict": "REFUSE"
+ },
+ "B human commit": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "THIRD_PARTY_NEEDS_OWNER_APPROVAL: a genuine GitHub approval by the owner on this exact head is required; agent comments never substitute",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "C"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "admin_merge": "never for third-party PRs",
+   "base": "main",
+   "bot_provenance_failed": [
+    "a commit on the bot branch was authored by a non-bot"
+   ],
+   "checks": 1,
+   "class": "C",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "THIRD_PARTY_NEEDS_OWNER_APPROVAL: a genuine GitHub approval by the owner on this exact head is required; agent comments never substitute"
+  ],
+  "verdict": "REFUSE"
+ },
+ "B human lookalike": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "THIRD_PARTY_NEEDS_OWNER_APPROVAL: a genuine GitHub approval by the owner on this exact head is required; agent comments never substitute",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "C"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "admin_merge": "never for third-party PRs",
+   "base": "main",
+   "checks": 1,
+   "class": "C",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "THIRD_PARTY_NEEDS_OWNER_APPROVAL: a genuine GitHub approval by the owner on this exact head is required; agent comments never substitute"
+  ],
+  "verdict": "REFUSE"
+ },
+ "B lockfile only": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "approve_actor": "owner personally; the agent never submits or simulates this approval",
+   "approve_command": "gh pr review 7 --repo Chisanan232/r --approve --body \"Dependency review recorded for head aaaaaaaaaaaa in the OWNER-MERGE-REVIEW comment.\"",
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "needs_approval": true,
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check"
+  ],
+  "verdict": "WAIT"
+ },
+ "B no ci": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "NO_CI_EVIDENCE: no completed checks on this head and no qualified CI_UNAVAILABLE_EXTERNAL record",
+     "resolver": "founder_risk_decision"
+    },
+    {
+     "reason": "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PENDING",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "base": "main",
+   "checks": 0,
+   "class": "B",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "NO_CI_EVIDENCE: no completed checks on this head and no qualified CI_UNAVAILABLE_EXTERNAL record",
+   "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check"
+  ],
+  "verdict": "REFUSE"
+ },
+ "B no review": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "NO_REVIEW_EVIDENCE: no OWNER-MERGE-REVIEW record by the authenticated user",
+     "resolver": "agent_runs_independent_review"
+    },
+    {
+     "reason": "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PENDING",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "NO_REVIEW_EVIDENCE: no OWNER-MERGE-REVIEW record by the authenticated user",
+   "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check"
+  ],
+  "verdict": "REFUSE"
+ },
+ "B non-exempt package.json": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "approve_actor": "owner personally; the agent never submits or simulates this approval",
+   "approve_command": "gh pr review 7 --repo Chisanan232/r --approve --body \"Dependency review recorded for head aaaaaaaaaaaa in the OWNER-MERGE-REVIEW comment.\"",
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "needs_approval": true,
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check"
+  ],
+  "verdict": "WAIT"
+ },
+ "B out of scope": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "THIRD_PARTY_NEEDS_OWNER_APPROVAL: a genuine GitHub approval by the owner on this exact head is required; agent comments never substitute",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "C"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "admin_merge": "never for third-party PRs",
+   "base": "main",
+   "bot_provenance_failed": [
+    "changes outside dependency manifests: ['src/x.py']"
+   ],
+   "checks": 1,
+   "class": "C",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "THIRD_PARTY_NEEDS_OWNER_APPROVAL: a genuine GitHub approval by the owner on this exact head is required; agent comments never substitute"
+  ],
+  "verdict": "REFUSE"
+ },
+ "B pyproject": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "approve_actor": "owner personally; the agent never submits or simulates this approval",
+   "approve_command": "gh pr review 7 --repo Chisanan232/r --approve --body \"Dependency review recorded for head aaaaaaaaaaaa in the OWNER-MERGE-REVIEW comment.\"",
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "needs_approval": true,
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check"
+  ],
+  "verdict": "WAIT"
+ },
+ "B renovate": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "renovate/lodash-4.x",
+    "title": "feat: x"
+   },
+   "approve_actor": "owner personally; the agent never submits or simulates this approval",
+   "approve_command": "gh pr review 7 --repo Chisanan232/r --approve --body \"Dependency review recorded for head aaaaaaaaaaaa in the OWNER-MERGE-REVIEW comment.\"",
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "needs_approval": true,
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check"
+  ],
+  "verdict": "WAIT"
+ },
+ "B review required approved": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "FORMAL_APPROVAL_REQUIRED: the repository requires a formal approving review; the gate never substitutes for it",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": true,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": true,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "FORMAL_APPROVAL_REQUIRED: the repository requires a formal approving review; the gate never substitutes for it"
+  ],
+  "verdict": "REFUSE"
+ },
+ "B review required unapproved": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "approve_actor": "owner personally; the agent never submits or simulates this approval",
+   "approve_command": "gh pr review 7 --repo Chisanan232/r --approve --body \"Dependency review recorded for head aaaaaaaaaaaa in the OWNER-MERGE-REVIEW comment.\"",
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "needs_approval": true,
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check"
+  ],
+  "verdict": "WAIT"
+ },
+ "B stale approval": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "approve_actor": "owner personally; the agent never submits or simulates this approval",
+   "approve_command": "gh pr review 7 --repo Chisanan232/r --approve --body \"Dependency review recorded for head aaaaaaaaaaaa in the OWNER-MERGE-REVIEW comment.\"",
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "needs_approval": true,
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check"
+  ],
+  "verdict": "WAIT"
+ },
+ "B stranger approval": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "approve_actor": "owner personally; the agent never submits or simulates this approval",
+   "approve_command": "gh pr review 7 --repo Chisanan232/r --approve --body \"Dependency review recorded for head aaaaaaaaaaaa in the OWNER-MERGE-REVIEW comment.\"",
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": true,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "needs_approval": true,
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check"
+  ],
+  "verdict": "WAIT"
+ },
+ "B threads": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "UNRESOLVED_REVIEW_THREADS: 1",
+     "resolver": "author_resolves_threads"
+    },
+    {
+     "reason": "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PENDING",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "UNRESOLVED_REVIEW_THREADS: 1",
+   "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check"
+  ],
+  "verdict": "REFUSE"
+ },
+ "B waits": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "approve_actor": "owner personally; the agent never submits or simulates this approval",
+   "approve_command": "gh pr review 7 --repo Chisanan232/r --approve --body \"Dependency review recorded for head aaaaaaaaaaaa in the OWNER-MERGE-REVIEW comment.\"",
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "needs_approval": true,
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check"
+  ],
+  "verdict": "WAIT"
+ },
+ "B workflow": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "THIRD_PARTY_NEEDS_OWNER_APPROVAL: a genuine GitHub approval by the owner on this exact head is required; agent comments never substitute",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "C"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "admin_merge": "never for third-party PRs",
+   "base": "main",
+   "bot_provenance_failed": [
+    "changes outside dependency manifests: ['.github/workflows/ci.yml']"
+   ],
+   "checks": 1,
+   "class": "C",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "THIRD_PARTY_NEEDS_OWNER_APPROVAL: a genuine GitHub approval by the owner on this exact head is required; agent comments never substitute"
+  ],
+  "verdict": "REFUSE"
+ },
+ "C approved": {
+  "decision": {
+   "approval_scope": "exactly the pinned operation: gh pr merge 7 --repo Chisanan232/r --merge --match-head-commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "asks": [],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "SATISFIED",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "C"
+   },
+   "outcome": "ALLOW"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "contrib/fix",
+    "title": "feat: x"
+   },
+   "admin_merge": "never for third-party PRs",
+   "base": "main",
+   "checks": 1,
+   "class": "C",
+   "formal_github_approval": true,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": true,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [],
+  "verdict": "PASS"
+ },
+ "C ci red": {
+  "decision": {
+   "asks": [],
+   "denies": [
+    {
+     "reason": "CI_FAILED: ['ci']",
+     "resolver": "author_fixes_ci"
+    }
+   ],
+   "dimensions": {
+    "ENGINEERING_GATE": "FAIL",
+    "GITHUB_APPROVAL_REQUIREMENT": "SATISFIED",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "C"
+   },
+   "outcome": "DENY"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "contrib/fix",
+    "title": "feat: x"
+   },
+   "admin_merge": "never for third-party PRs",
+   "base": "main",
+   "checks": 1,
+   "class": "C",
+   "formal_github_approval": true,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": true,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "CI_FAILED: ['ci']"
+  ],
+  "verdict": "REFUSE"
+ },
+ "C stale approval": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "OWNER_APPROVAL_STALE: the owner's approval is for a different head or was withdrawn",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "C"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "contrib/fix",
+    "title": "feat: x"
+   },
+   "admin_merge": "never for third-party PRs",
+   "base": "main",
+   "checks": 1,
+   "class": "C",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "OWNER_APPROVAL_STALE: the owner's approval is for a different head or was withdrawn"
+  ],
+  "verdict": "REFUSE"
+ },
+ "C waits": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "THIRD_PARTY_NEEDS_OWNER_APPROVAL: a genuine GitHub approval by the owner on this exact head is required; agent comments never substitute",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "C"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "contrib/fix",
+    "title": "feat: x"
+   },
+   "admin_merge": "never for third-party PRs",
+   "base": "main",
+   "checks": 1,
+   "class": "C",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "THIRD_PARTY_NEEDS_OWNER_APPROVAL: a genuine GitHub approval by the owner on this exact head is required; agent comments never substitute"
+  ],
+  "verdict": "REFUSE"
+ },
+ "unverified author": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "UNVERIFIED_AUTHOR: PR author cannot be verified; fail closed and request owner review",
+     "resolver": "owner_review"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "PENDING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "UNVERIFIED"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "feat/x",
+    "title": "feat: x"
+   },
+   "base": "main",
+   "checks": 1,
+   "class": "UNVERIFIED",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "UNVERIFIED_AUTHOR: PR author cannot be verified; fail closed and request owner review"
+  ],
+  "verdict": "REFUSE"
+ }
+}
