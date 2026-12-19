@@ -7,6 +7,7 @@
   owner-merge-gate.py queue  --repo OWNER/REPO --prs 5,6 --owners a,b      (print-only plan)
   owner-merge-gate.py evidence-line --head SHA --reviewer ROLE-ID [--harness claude|codex|human --session RUN-ID]   (prints the record line; ROLE-ID is a stable reviewer role such as claude-independent-agent, never a run id)
   (controlled script reviews also pass --base-sha, --recipe-sha256, --scope project-scripts and --authorization standing-project-work)
+  owner-merge-gate.py maintenance-evidence-line --head SHA --base-sha SHA --reviewer ROLE-ID --harness claude|codex --session RUN-ID --compatibility TEXT ... (ADR-0024; the record a dependency-maintenance review posts; NOT in effect until the runner supports it)
   owner-merge-gate.py evidence-json --repo R --pr N --head SHA --reviewer ID [--from-review-comment]   (prints the JSON file the owner-merge-runner reads)
 
 `check` evaluates the exact PR head and prints one JSON verdict (PASS, REFUSE or WAIT) plus the
@@ -804,6 +805,186 @@ def bot_provenance(p, bots):
     return bad
 
 
+# --- ADR-0024 maintenance exception (PR 3, gate side only) -------------------------------------------------------------------
+# An approval exception is not a CI, review or merge-governance exception. It can only remove AWAITING_BOT_APPROVAL for a class B
+# PR, and only when a complete, affirmative maintenance record for the exact head and base is present; every other gate stands.
+# Not in effect: the runner (PR 4) still demands the owner's formal approval, so the gate refuses to offer the merge until
+# RUNNER_SUPPORTS_MAINTENANCE is flipped together with the runner change and the owner reinstalls the runner.
+RUNNER_SUPPORTS_MAINTENANCE = False
+MAINT_LOCKFILES = re.compile(
+    r"(^|.*/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock|Pipfile\.lock|Cargo\.lock|"
+    r"Gemfile\.lock|composer\.lock|go\.sum|gradle\.lockfile)")
+MAINT_PACKAGE_JSON = re.compile(r"(^|.*/)package\.json")
+# Deliberately absent from the allowlist: go.mod (replace), requirements*.txt (-e git+, --index-url), pyproject.toml, Cargo.toml,
+# pom.xml, build.gradle*, Gemfile, composer.json, mise.toml, .pre-commit-config.yaml and Dockerfile. They keep the owner-approval route.
+MAINT_DEP_SECTIONS = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
+MAINT_MAX_COMMITS = 10
+# Approval and governance machinery, bot configuration and CI definitions: never inside a maintenance exception. For class A the
+# list is an advisory fact only; for the exception it forces the owner-approval route.
+NON_EXEMPT_PATHS = re.compile(
+    r"(?i)(?:.*/)?(?:\.github/.*|\.claude/.*|docs/adr/.*|docs/OWNER-MERGE[^/]*|CODEOWNERS|renovate\.json5?|\.renovaterc(?:\.json5?)?|"
+    r"dependabot\.ya?ml|owner-merge-[^/]*|pr-merge-policy[^/]*|full-test-gate\.sh|precommit-gate\.sh|CLAUDE\.md)")
+MAINT_DIMENSIONS = ("compatibility", "regressions", "security", "architecture", "integration")
+MAINT_REVIEW_RE = re.compile(
+    r"^OWNER-MERGE-MAINTENANCE-REVIEW head=([0-9a-f]{40}) base_sha=([0-9a-f]{40}) reviewer=(\S+) compatibility=(\w+) regressions=(\w+) "
+    r"security=(\w+) architecture=(\w+) integration=(\w+) scope=dependency-maintenance decision_required=(\w+)\s*$", re.M)
+MAINT_EVIDENCE_RE = re.compile(r"^OWNER-MERGE-MAINTENANCE-EVIDENCE head=([0-9a-f]{40}) (\{.*\})\s*$", re.M)
+GENERIC_EVIDENCE_WORDS = frozenset("no nothing none findings finding issues issue concerns problems blocking found detected identified reported report to "
+                                   "lgtm looks look good ok okay pass passed passes green tests test ci all is are the na n a change changes".split())
+
+
+def non_exempt_paths(files):
+    return sorted({f["path"] for f in files if isinstance(f, dict) and isinstance(f.get("path"), str) and NON_EXEMPT_PATHS.fullmatch(f["path"])})
+
+
+def evidence_text_problem(text):
+    """Why a dimension's evidence string is not an affirmative, specific conclusion, else None. Structure only: the content is judgment."""
+    if not isinstance(text, str) or len(text.strip()) < 40 or len(text.split()) < 6:
+        return "shorter than 40 characters or 6 words"
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    if len(set(words)) < 5 or len([w for w in set(words) if w not in GENERIC_EVIDENCE_WORDS]) < 3:
+        return "generic phrase without specific content"
+    return None
+
+
+def maintenance_review(texts, head):
+    """(record, problems) from the viewer's maintenance lines for this head. (None, []) when none names this head: the exception is not claimed."""
+    lines = {m for t in texts for m in MAINT_REVIEW_RE.findall(t) if m[0] == head}
+    blobs = {m[1] for t in texts for m in MAINT_EVIDENCE_RE.findall(t) if m[0] == head}
+    if not lines and not blobs:
+        return None, []
+    if len(lines) != 1 or len(blobs) != 1:
+        return None, ["MAINTENANCE_RECORD_MISSING_OR_AMBIGUOUS: exactly one maintenance review line and one evidence line must name this head"]
+    _, base_sha, reviewer, *states = next(iter(lines))
+    problems = [f"{name}={value} is not PASS" for name, value in zip(MAINT_DIMENSIONS, states[:5]) if value != "PASS"]
+    if states[5] != "none":
+        problems.append("a decision is required")
+    try:
+        evidence = json.loads(next(iter(blobs)), object_pairs_hook=_no_dup)
+    except ValueError:
+        evidence = None
+    if not isinstance(evidence, dict) or set(evidence) != set(MAINT_DIMENSIONS):
+        problems.append("the evidence line must be a JSON object with exactly the five dimensions")
+    else:
+        for name in MAINT_DIMENSIONS:
+            why = evidence_text_problem(evidence[name])
+            if why:
+                problems.append(f"{name} evidence is not affirmative ({why})")
+        if len({str(v).strip().lower() for v in evidence.values()}) < len(MAINT_DIMENSIONS):
+            problems.append("dimension evidence is copied between dimensions")
+    return {"base_sha": base_sha, "reviewer": reviewer}, problems
+
+
+def maintenance_evidence_lines(head, base_sha, reviewer, harness, session, evidence):
+    """The record a maintenance review posts: generic review line, mandatory provenance, maintenance line, evidence line."""
+    if not re.fullmatch(r"[0-9a-f]{40}", base_sha or ""):
+        raise ValueError("--base-sha must be a full 40-hex sha")
+    if reviewer not in REVIEWER_ROLES.values() or harness not in ("claude", "codex"):
+        raise ValueError("a maintenance review needs a canonical agent reviewer role (%s) and its --harness/--session" % ", ".join(REVIEWER_ROLES.values()))
+    if not isinstance(evidence, dict) or set(evidence) != set(MAINT_DIMENSIONS):
+        raise ValueError("evidence must name exactly: " + ", ".join(MAINT_DIMENSIONS))
+    for name in MAINT_DIMENSIONS:
+        why = evidence_text_problem(evidence[name])
+        if why:
+            raise ValueError(f"{name} evidence is not affirmative ({why})")
+    if len({v.strip().lower() for v in evidence.values()}) < len(MAINT_DIMENSIONS):
+        raise ValueError("dimension evidence is copied between dimensions")
+    generic = evidence_line(head, reviewer, harness=harness, session=session)
+    states = " ".join(f"{name}=PASS" for name in MAINT_DIMENSIONS)
+    return "\n".join([generic, f"OWNER-MERGE-MAINTENANCE-REVIEW head={head} base_sha={base_sha} reviewer={reviewer} {states} "
+                      "scope=dependency-maintenance decision_required=none",
+                      f"OWNER-MERGE-MAINTENANCE-EVIDENCE head={head} " + json.dumps({k: evidence[k] for k in MAINT_DIMENSIONS})])
+
+
+def _maintenance_manifest_problem(before, after):
+    """Why a package.json change is more than dependency version strings, else None (stricter than 'scripts unchanged')."""
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return "package.json is not a JSON object"
+    for key in (set(before) | set(after)) - set(MAINT_DEP_SECTIONS):
+        if key not in before or key not in after or not _typed_json_equal(before[key], after[key]):
+            return f"package.json changes {key!r}, which is outside the dependency version maps"
+    for section in MAINT_DEP_SECTIONS:
+        old, new = before.get(section), after.get(section)
+        if old is None and new is None:
+            continue
+        if not isinstance(old, dict) or not isinstance(new, dict) or set(old) != set(new):
+            return f"package.json adds, removes or retypes entries of {section}"
+        for name, spec in new.items():
+            if not isinstance(spec, str) or not isinstance(old[name], str) or re.search(r"[:/]|\s", spec):
+                return f"package.json {section}.{name} is not a plain registry version range"
+    return None
+
+
+def maintenance_inventory_problems(run, repo, pr, p, head, base_oid):
+    """Reasons the changed files are not a lockfile / version-only manifest bump. Reads the PR file list, both trees and package.json blobs."""
+    files = p.get("files")
+    if (not isinstance(files, list) or not files or len(files) >= 100
+            or any(not isinstance(f, dict) or not isinstance(f.get("path"), str) for f in files)):
+        return ["changed files unknown or truncated"]
+    paths = [f["path"] for f in files]
+    login = norm_bot((p.get("author") or {}).get("login"))
+    out = [f"{x} is outside the maintenance allowlist" for x in paths if not (MAINT_LOCKFILES.fullmatch(x) or MAINT_PACKAGE_JSON.fullmatch(x))]
+    out += [f"{x} is a non-exempt path" for x in non_exempt_paths(files)]
+    if login == "renovate" and any(MAINT_PACKAGE_JSON.fullmatch(x) for x in paths):
+        out.append("renovate has no update-type metadata source: lockfile-only updates are the only eligible shape")
+    if out:
+        return out
+    try:
+        listed = _json(run, "api", f"repos/{repo}/pulls/{pr}/files?per_page=100", "--jq", "[.[] | {filename, previous_filename, status}]")
+        merge_base = run("api", f"repos/{repo}/compare/{base_oid}...{head}", "--jq", ".merge_base_commit.sha").strip()
+        if merge_base != base_oid:
+            return ["the merge base is not the reviewed base commit"]
+        if (not isinstance(listed, list) or len(listed) != len(paths)
+                or any(not isinstance(x, dict) or x.get("status") != "modified" or x.get("previous_filename") for x in listed)
+                or {x.get("filename") for x in listed} != set(paths) or len(set(paths)) != len(paths)):
+            return ["a changed file is added, removed, renamed or inconsistently listed"]
+        before, after = _tree_blobs(run, repo, merge_base), _tree_blobs(run, repo, head)
+        if {x for x in before.keys() | after.keys() if before.get(x) != after.get(x)} != set(paths):
+            return ["the file list does not match the commit trees"]
+        for path in paths:
+            old, new = before.get(path), after.get(path)
+            if (old is None or new is None or old[0] != "blob" or new[0] != "blob" or old[1] not in ("100644", "100755") or new[1] != old[1]
+                    or type(old[3]) is not int or type(new[3]) is not int):
+                return [f"{path} is not a regular modified file"]
+            if MAINT_PACKAGE_JSON.fullmatch(path):
+                why = _maintenance_manifest_problem(_strict_manifest_json(_read_bounded_blob(run, repo, old[2], old[3])),
+                                                    _strict_manifest_json(_read_bounded_blob(run, repo, new[2], new[3])))
+                if why:
+                    return [why]
+    except (ValueError, RuntimeError, KeyError, TypeError) as ex:
+        return [f"file scope could not be proven ({type(ex).__name__})"]
+    return []
+
+
+def maintenance_commit_problems(run, repo, p, bots):
+    """Reasons the commits are not all GitHub-verified-signed by the one bot account, or the update type is not provably patch/minor."""
+    commits = p.get("commits")
+    login = norm_bot((p.get("author") or {}).get("login"))
+    if not isinstance(commits, list) or not 0 < len(commits) <= MAINT_MAX_COMMITS:
+        return [f"commit list is empty or longer than {MAINT_MAX_COMMITS}"]
+    messages = []
+    for c in commits:
+        oid = c.get("oid") if isinstance(c, dict) else None
+        if not isinstance(oid, str) or not re.fullmatch(r"[0-9a-f]{40}", oid):
+            return ["a commit has no readable id"]
+        try:
+            info = _json(run, "api", f"repos/{repo}/commits/{oid}", "--jq",
+                         "{verified: .commit.verification.verified, type: .author.type, login: .author.login, message: .commit.message}")
+        except (ValueError, RuntimeError):
+            return ["a commit could not be read"]
+        if (not isinstance(info, dict) or info.get("verified") is not True or info.get("type") != "Bot"
+                or norm_bot(info.get("login")) != login or login not in bots or not isinstance(info.get("message"), str)):
+            return ["a commit is not verified-signed by the bot account (type Bot)"]
+        messages.append(info["message"])
+    if login == "dependabot":
+        text = "\n".join(messages)
+        kinds = re.findall(r"^\s*(?:- )?update-type:\s*(\S+)\s*$", text, re.M)
+        names = re.findall(r"^\s*(?:- )?dependency-name:\s*\S+", text, re.M)
+        if not kinds or len(kinds) != len(names) or any(k not in ("version-update:semver-patch", "version-update:semver-minor") for k in kinds):
+            return ["the update type is not provably patch or minor (major, prerelease or missing Dependabot metadata)"]
+    return []
+
+
 def _json(run, *args):
     return json.loads(run(*args))
 
@@ -1269,6 +1450,10 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
     else:
         klass = "C"
     facts["class"] = klass
+    if klass in ("A", "B"):
+        touched = non_exempt_paths(p.get("files") or [])  # advisory for A (changes no verdict); forces the owner route for the exception
+        if touched:
+            facts["non_exempt_paths_touched"] = touched
     if klass == "A":
         if perm != "ADMIN":
             co = ""
@@ -1564,6 +1749,8 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
             stable = False
         if not stable:
             wait.append("CONTROLLED_SCOPE_CHANGED: the standing-admin target head or base changed or became unverifiable during gate evaluation")
+    if klass == "B" and not owner_approved and not reasons and wait and all(w.startswith("AWAITING_BOT_APPROVAL") for w in wait):
+        apply_maintenance_exception(run, repo, pr, p, head, base, facts, texts, me, bots, behind, hosted_green, wait)
     if reasons or [w for w in wait if not w.startswith("AWAITING_BOT_APPROVAL")]:
         facts.pop("approve_command", None)  # approve only after every other gate has passed
         facts.pop("needs_approval", None)
@@ -1573,6 +1760,76 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
     if wait:
         return "WAIT", wait, facts
     return "PASS", [], facts
+
+
+def apply_maintenance_exception(run, repo, pr, p, head, base, facts, texts, me, bots, behind, hosted_green, wait):
+    """ADR-0024: replace AWAITING_BOT_APPROVAL by approval_basis=maintenance-exception when every condition holds, else leave the WAIT
+    (the owner-approval route) and record why in facts. A PR with no maintenance record is not touched and costs no extra gh call."""
+    record, unmet = maintenance_review(texts, head)
+    if record is None and not unmet:
+        return
+    unmet = list(unmet)
+    if p["reviewDecision"] == "REVIEW_REQUIRED":
+        unmet.append("GitHub requires a formal review (REVIEW_REQUIRED): protection is never bypassed")
+    if p["mergeStateStatus"] not in ("CLEAN", "HAS_HOOKS") or p["mergeable"] != "MERGEABLE":
+        unmet.append(f"merge state is {p['mergeStateStatus']}/{p['mergeable']}, not clean and mergeable")
+    if behind:
+        unmet.append("head is behind the base")
+    if not hosted_green or facts.get("ci_exception"):
+        unmet.append("genuine green hosted CI is required; an approval exception is not a CI exception")
+    author = p.get("author") or {}
+    login = norm_bot(author.get("login"))
+    if author.get("is_bot") is not True or login not in bots:
+        unmet.append("author is not an allowlisted dependency bot")
+    base_oid = p.get("baseRefOid")
+    if record is not None:
+        reviewer = record["reviewer"]
+        if record["base_sha"] != base_oid:
+            unmet.append("the maintenance review is bound to a different base commit")
+        if reviewer not in REVIEWER_ROLES.values() or reviewer.lower() in (me.lower(), login, *NOT_INDEPENDENT_IDS):
+            unmet.append("the maintenance reviewer is not a canonical independent agent role")
+        if reviewer != facts.get("reviewer"):
+            unmet.append("the maintenance reviewer differs from the OWNER-MERGE-REVIEW reviewer")
+        if not facts.get("review_provenance"):
+            unmet.append("an OWNER-MERGE-PROVENANCE line is mandatory for the exception")
+    if facts.get("non_exempt_paths_touched"):
+        unmet.append("non-exempt paths are touched: " + ", ".join(facts["non_exempt_paths_touched"][:3]))
+    if not unmet and isinstance(base_oid, str) and re.fullmatch(r"[0-9a-f]{40}", base_oid):
+        try:
+            if run("api", f"repos/{repo}/branches/{base}", "--jq", ".commit.sha").strip() != base_oid:
+                unmet.append("the base branch moved after this evaluation began")
+        except RuntimeError:
+            unmet.append("the base branch tip could not be read")
+        if not unmet:
+            unmet += maintenance_inventory_problems(run, repo, pr, p, head, base_oid)
+        if not unmet:
+            unmet += maintenance_commit_problems(run, repo, p, bots)
+    elif not unmet:
+        unmet.append("base commit identity is unavailable")
+    if unmet:
+        facts["maintenance_exception_refused"] = unmet[:8]
+        return
+    wait[:] = [w for w in wait if not w.startswith("AWAITING_BOT_APPROVAL")]
+    for key in ("approve_command", "needs_approval", "approve_actor"):
+        facts.pop(key, None)
+    facts["approval_basis"] = "maintenance-exception"
+    facts["review_kind"] = ("independent maintenance review with affirmative per-dimension evidence, self-attested by the authenticated "
+                            "identity (not a GitHub approval; the gate checks structure and bindings, the judgment is the reviewer's)")
+    facts["maintenance_exception"] = {"bot": login, "base_sha": base_oid, "files": [f["path"] for f in p["files"]],
+                                      "commits": len(p["commits"]), "effective": RUNNER_SUPPORTS_MAINTENANCE}
+
+
+def maintenance_executor_reasons(home, repo, facts):
+    """The exception is gate-side only until PR 4: refuse to offer the merge unless the runner supports it AND is the executor."""
+    if facts.get("approval_basis") != "maintenance-exception":
+        return []
+    installed, repos = runner_available(home)
+    if not RUNNER_SUPPORTS_MAINTENANCE:
+        return ["MAINTENANCE_EXCEPTION_NOT_EFFECTIVE: the runner does not yet re-check the maintenance exception (ADR-0024 PR 4); "
+                "the owner's formal approval is still required"]
+    if facts.get("standing_admin_merge") or not installed or repo.lower() not in repos:
+        return ["MAINTENANCE_EXCEPTION_REQUIRES_RUNNER: the exception may only run through the installed, enrolled owner-merge-runner"]
+    return []
 
 
 def verify_merge_commit(run, repo, pr, head):
@@ -1899,6 +2156,8 @@ REASON_TABLE = {
     "OWNER_APPROVAL_STALE": (ASK, "owner_github_approval", "GITHUB_APPROVAL_REQUIREMENT"),
     "AWAITING_BOT_APPROVAL": (ASK, "owner_github_approval", "GITHUB_APPROVAL_REQUIREMENT"),
     "FORMAL_APPROVAL_REQUIRED": (ASK, "owner_github_approval", "GITHUB_APPROVAL_REQUIREMENT"),
+    "MAINTENANCE_EXCEPTION_NOT_EFFECTIVE": (ASK, "owner_github_approval", "GITHUB_APPROVAL_REQUIREMENT"),
+    "MAINTENANCE_EXCEPTION_REQUIRES_RUNNER": (ASK, "owner_github_approval", "GITHUB_APPROVAL_REQUIREMENT"),
     "UNVERIFIED_AUTHOR": (ASK, "owner_review", "GITHUB_APPROVAL_REQUIREMENT"),
     "CHANGES_REQUESTED": (ASK, "author_addresses_review", "GITHUB_APPROVAL_REQUIREMENT"),
     "NO_REVIEW_EVIDENCE": (ASK, "agent_runs_independent_review", "ENGINEERING_GATE"),
@@ -1975,7 +2234,7 @@ def decide(verdict, reasons, facts, host="not_evaluated", command=None):
     """Combine the dimensions into ALLOW / ASK / DENY. Pure: no I/O, so every cell of the matrix is testable."""
     dims = {"PR_OWNER_CLASS": facts.get("class", "UNKNOWN"), "ENGINEERING_GATE": "PASS", "GITHUB_APPROVAL_REQUIREMENT": "SATISFIED",
             "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE", "HOST_TOOL_PERMISSION": host}
-    if facts.get("class") == "A":
+    if facts.get("class") == "A" or facts.get("approval_basis") == "maintenance-exception":
         dims["GITHUB_APPROVAL_REQUIREMENT"] = "NOT_REQUIRED"
     outcome, asks, denies = "ALLOW", [], []
     if verdict == "ERROR":
@@ -2156,7 +2415,7 @@ def queue_report(run, repo, prs, owners, ci_unavailable=False, settings=None, ve
             lines.append(f"#{n} ERROR  {type(e).__name__}: {str(e)[:200]}")
             continue
         if verdict == "PASS":
-            early = runner_reviewer_reasons(os.path.expanduser("~"), repo, facts)
+            early = runner_reviewer_reasons(os.path.expanduser("~"), repo, facts) + maintenance_executor_reasons(os.path.expanduser("~"), repo, facts)
             if early:
                 verdict, reasons = "REFUSE", reasons + early
         sel = select_executor(settings, facts, os.path.expanduser("~"), *runner_available(os.path.expanduser("~"))) if verdict == "PASS" else None
@@ -2235,6 +2494,14 @@ def main(argv=None, run=None):
     e.add_argument("--authorization", choices=("standing-project-work",))
     e.add_argument("--harness", choices=PROVENANCE_HARNESSES, help="which harness ran the review (writes an OWNER-MERGE-PROVENANCE line)")
     e.add_argument("--session", help="the subagent or session id of this review run; provenance only, never put it in --reviewer")
+    me_ = sub.add_parser("maintenance-evidence-line")
+    me_.add_argument("--head", required=True)
+    me_.add_argument("--base-sha", required=True)
+    me_.add_argument("--reviewer", required=True)
+    me_.add_argument("--harness", choices=("claude", "codex"), required=True)
+    me_.add_argument("--session", required=True)
+    for dimension in MAINT_DIMENSIONS:
+        me_.add_argument(f"--{dimension}", required=True, help=f"one specific, affirmative sentence of evidence on {dimension}")
     ce = sub.add_parser("ci-exception-line")
     ce.add_argument("--head", required=True)
     ej = sub.add_parser("evidence-json")
@@ -2266,6 +2533,10 @@ def main(argv=None, run=None):
                                 recipe_sha256=a.recipe_sha256, scope=a.scope, authorization=a.authorization,
                                 harness=a.harness, session=a.session))
             return 0
+        if a.cmd == "maintenance-evidence-line":
+            print(maintenance_evidence_lines(a.head, a.base_sha, a.reviewer, a.harness, a.session,
+                                             {name: getattr(a, name) for name in MAINT_DIMENSIONS}))
+            return 0
         if a.cmd == "ci-exception-line":
             if not re.fullmatch(r"[0-9a-f]{40}", a.head):
                 raise ValueError("bad head")
@@ -2293,7 +2564,7 @@ def main(argv=None, run=None):
             verdict, reasons, facts = evaluate(run, a.repo, a.pr, owners, a.ci_unavailable, version_policy=policy, ci_exception=a.ci_exception,
                                                local_first=read_local_first(a))
             if verdict == "PASS":
-                early = runner_reviewer_reasons(os.path.expanduser("~"), a.repo, facts)
+                early = runner_reviewer_reasons(os.path.expanduser("~"), a.repo, facts) + maintenance_executor_reasons(os.path.expanduser("~"), a.repo, facts)
                 if early:
                     verdict, reasons = "REFUSE", reasons + early
             out = {"verdict": verdict, "reasons": reasons, **{k: v for k, v in facts.items() if k != "_squash"}}
