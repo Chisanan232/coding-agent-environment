@@ -4,8 +4,9 @@
 
 Accepted for this repository, **effective in stages** (founder directive, SPE-262 policy item). Amends the approval rule of ADR-0014
 (PR classes) and `docs/OWNER-MERGE-WORKFLOW.md`; it replaces neither. **Stages 1-2 are text only and stage 3 (the gate side, `scripts/owner-merge-gate.py`) is implemented. The maintenance exception is
-still NOT in effect**: the gate reports a qualifying bot PR but refuses to print a merge (`MAINTENANCE_EXCEPTION_NOT_EFFECTIVE`) until the
-runner change (PR 4) lands, `RUNNER_SUPPORTS_MAINTENANCE` is flipped with it and the owner reinstalls the runner. Until then a bot PR still needs the owner's genuine formal `APPROVED` review on the exact head, exactly as today, and the agent
+still NOT in effect**: the gate only reports a qualifying bot PR in `facts.maintenance_exception_eligible`; its verdict, `AWAITING_BOT_APPROVAL`, `approve_command`
+and exit code are unchanged until the runner change (PR 4) lands, `RUNNER_SUPPORTS_MAINTENANCE` is flipped with it and the owner
+reinstalls the runner. Until then a bot PR still needs the owner's genuine formal `APPROVED` review on the exact head, exactly as today, and the agent
 never submits, simulates or substitutes it.
 
 ## Context
@@ -81,7 +82,7 @@ independent.
 |---|---|---|
 | PR 1 | Runner parity tightening | none for approval |
 | PR 2 (this ADR and the canonical text) | Documentation only | **none**; bot PRs still need the owner's formal `APPROVED` review |
-| PR 3 | Gate exception path (`approval_basis`, new record lines, advisory fact) | **implemented, inert**: the gate reports eligibility but refuses to offer the merge |
+| PR 3 | Gate exception path (`approval_basis`, new record lines, advisory fact) | **implemented, inert**: the gate reports eligibility only; no verdict changes |
 | PR 4 | Runner relaxation and skill flips (`bot-pr-maintainer`, `pr-health-check`) | exception live once the owner reinstalls the runner |
 
 ### Design points closed in PR 3 (gate side)
@@ -90,20 +91,54 @@ independent.
   the merge base and may change only version strings of existing `*dependencies` entries; this is stricter than "scripts unchanged"
   because `bin`, `overrides` and URL specs also execute or redirect. `go.mod`, `requirements*.txt`, `pyproject.toml`, `Cargo.toml` and the
   other manifests keep the owner route.
+- **Commit authenticity (security review M1).** GitHub's `verified` attests the signer, not the author, and author fields are
+  caller-controlled. Every commit must therefore be authored by the one bot (type Bot) AND have `committer` `web-flow` (GitHub's own API
+  identity, which is what signs Dependabot's API commits); anything else, including a missing committer, takes the owner route. Renovate
+  is accepted only on the same terms (a Renovate setup that signs with its own key takes the owner route).
 - **Major bump.** Dependabot's `update-type` is read from the signed bot commit message (a human cannot edit it, unlike the PR body);
   anything but patch or minor, or missing metadata, is not eligible. Renovate is limited to lockfile-only updates.
 - **`base_sha`.** It is bound on the maintenance line and compared with `baseRefOid` and the live base tip. The generic
   `OWNER-MERGE-REVIEW` line stays head-only: extending it would break every existing record and the runner's parser (PR 4 scope).
-- **Affirmative evidence.** A second line, `OWNER-MERGE-MAINTENANCE-EVIDENCE`, carries one non-generic sentence per dimension. The gate
-  checks shape and rejects generic or copied text; truth remains the reviewer's judgment.
+- **Affirmative evidence (M2).** A second line, `OWNER-MERGE-MAINTENANCE-EVIDENCE` (at most 16 KiB), carries one sentence per dimension.
+  The gate enforces exactly: at least 40 characters and 6 words, at least 5 distinct words and 3 beyond a stop-word list, no sentence
+  repeated across dimensions, and each sentence must name something from this PR (a dependency name or version from the signed commit
+  metadata, a changed path or file name, or a head/base short sha of 7+ hex characters). It does not and cannot check that the sentence is
+  true or meaningful: a reviewer can still cite a name and write nothing of substance. That judgment is self-attested.
+- **Hosted CI (L1).** At least one `SUCCESS` check, none failing or pending. The gate holds no branch-protection data; a missing or
+  failing required check makes GitHub report `BLOCKED`/`UNSTABLE`, and the exception requires `CLEAN`/`HAS_HOOKS`.
+- **Version ranges (L3).** `package.json` specs must be plain numeric ranges (`^1.2.3`, `~1.2`, `1.x`, `>=1.2.3`); `latest`, `*`, tags,
+  URLs, paths, aliases and compound ranges are refused, in the old and the new value.
 - **`non_exempt_paths_touched`.** Advisory fact for class A (no verdict change); for the exception any such path forces the owner route.
-- **Not in effect.** `RUNNER_SUPPORTS_MAINTENANCE` is `False`, so `check` and `queue` refuse to offer the merge. It becomes `True` only
-  with the runner change that re-checks the same conditions.
+- **Not in effect.** `RUNNER_SUPPORTS_MAINTENANCE` is `False`: the gate reports eligibility and changes nothing else. When `True` (PR 4) a
+  PR on this basis passes only through the installed, enrolled runner (`MAINTENANCE_EXCEPTION_REQUIRES_RUNNER` otherwise).
+- **Class A output.** `non_exempt_paths_touched` is the only new fact for existing PR classes and appears only when such a path is
+  touched; the differential test asserts exactly that.
+
+### Preconditions for PR 4 to flip `RUNNER_SUPPORTS_MAINTENANCE`
+
+1. The runner re-checks every condition above at merge time, independently of the gate, with its own tests and mutation run.
+2. A founder decision on lockfile content (see accepted risks): a `resolved`-host allowlist and integrity requirement, or explicit
+   acceptance of their absence.
+3. Founder confirmation that agent review evidence may substitute for the owner's formal approval on bot PRs, and the accepted residual
+   risks below.
+4. Numeric bot account ids pinned from GitHub, or an explicit decision not to.
+5. The documents listed below updated, and the owner reinstalls the runner.
+
+### Accepted and open risks (security review of PR 3)
+
+- **M1, ACCEPTED pending founder:** committer `web-flow` plus a verified signature does not prove who triggered the commit. A writer who
+  can use the Contents API with a custom author can still produce a `web-flow`-signed commit that names the bot as author; the other
+  conditions (file allowlist, version-only manifests, evidence, CI) are what bound the damage.
+- **M3, OPEN:** no lockfile content is inspected. A lockfile may redirect `resolved` URLs to another host or drop integrity hashes, and the
+  exception does not notice; a `resolved`-host and integrity-added check was judged not safe to build in this PR (lockfiles exceed the
+  bounded blob read and each ecosystem has its own format). Renovate has no major-bump guard, only the lockfile-only scope. A `0.x`
+  minor bump may be breaking. Reviewer judgment is the only control for all three.
+- **Self-attestation:** the review record is posted under the owner's own token; it is process evidence, not proof of independence.
 
 ### Open design points for PR 4
 
 - Runner re-checking of every condition above; until then the exception is design only on the runner side.
-- Pin the bots' numeric account ids (not done: the gate checks `type` Bot, login and GitHub's signature verification only).
+- Pin the bots' numeric account ids (not done: the gate checks `type` Bot, login, committer `web-flow` and GitHub's signature verification).
 - Supporting a human reviewer role, and an automated review service, as evidence sources.
 - Documents that still state the absolute owner-approval rule and must be updated when PR 4 lands:
   `docs/OWNER-MERGE-EVIDENCE-RECORDER.md`, `docs/OWNER-MERGE-AUTONOMY.md`, `docs/OWNER-MERGE-TRUSTED-ALLOW-HANDOFF.md`,

@@ -437,31 +437,35 @@ changes it and fails closed when it cannot verify the author.
 | unverified | Missing, deleted or ghost author | Refused: request owner review | nothing |
 
 Class B approval basis (ADR-0024, **gate side implemented, NOT in effect**: the runner still requires the owner's approval, so until the
-runner change (PR 4) lands and the owner reinstalls the runner, `check` refuses to print a merge for a maintenance-exception PR with
-`MAINTENANCE_EXCEPTION_NOT_EFFECTIVE`, and every class B PR needs the approval in the table). The basis is `owner-approval` (the table) or
+runner change (PR 4) lands and the owner reinstalls the runner, `check` only adds `facts.maintenance_exception_eligible` for a qualifying
+PR; its verdict, `approve_command` and exit code stay as in the table, and every class B PR needs the approval in the table). The basis is `owner-approval` (the table) or
 `maintenance-exception`, which replaces only that formal approval. A PR with no maintenance record is evaluated exactly as before. The
 exception holds only when all of these are true; any one failing leaves the PR waiting for the owner's approval, with the reasons in
 `facts.maintenance_exception_refused`:
 
-- class B provenance, every commit GitHub-verified-signed by the bot (`type` Bot, same login as the PR author; numeric bot ids are not
-  pinned yet), at most 10 commits;
+- class B provenance, at most 10 commits, each authored by the bot (`type` Bot, same login as the PR author), GitHub-verified-signed and
+  committed by `web-flow` (a different or missing committer takes the owner route; numeric bot ids are not pinned yet);
 - changed files are modified lockfiles (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`, `uv.lock`, `Cargo.lock`,
   `Gemfile.lock`, `go.sum` and the like) or a `package.json` whose only change is version strings of existing dependency entries (no
-  scripts, `bin`, `overrides`, new entries, or URL/path/alias specs). `go.mod`, `requirements*.txt`, `pyproject.toml`, `Cargo.toml`,
+  scripts, `bin`, `overrides`, new entries, or anything but plain numeric ranges such as `^1.2.3`: no `latest`, `*`, URL, path or alias).
+  Lockfile contents are not inspected (accepted/open risk in ADR-0024); `go.mod`, `requirements*.txt`, `pyproject.toml`, `Cargo.toml`,
   `Dockerfile`, `mise.toml` and the other manifests keep the owner route. No path in `non_exempt_paths_touched` (`.github/`, `.claude/`,
   CODEOWNERS, bot config, ADRs, the merge gate, runner and policy files) may be touched; for a class A PR that fact is advisory only;
 - Dependabot: every `update-type` in the signed commit metadata is patch or minor (missing, prerelease or major means the owner route);
   Renovate: lockfile-only changes, because no metadata source exists;
 - `reviewDecision` is not `REVIEW_REQUIRED`, the merge state is `CLEAN`/`HAS_HOOKS` and mergeable, no conflicts, threads resolved, behind
-  base 0, hosted CI genuinely green (an approval exception is not a CI exception; no `--ci-unavailable` or local-first basis counts);
+  base 0, hosted CI genuinely green: at least one `SUCCESS` check and none failing or pending (an approval exception is not a CI
+  exception; no `--ci-unavailable` or local-first basis counts). Required-check completeness comes from GitHub's merge state, not gate data;
 - the review record, all posted by the authenticated user, bound to the exact head and to `base_sha` (which must equal `baseRefOid` and
   the live base branch tip). Build it with `owner-merge-gate.py maintenance-evidence-line`: the `OWNER-MERGE-REVIEW` line (head only,
   unchanged), a mandatory `OWNER-MERGE-PROVENANCE` line, `OWNER-MERGE-MAINTENANCE-REVIEW head=<40hex> base_sha=<40hex> reviewer=<role>
   compatibility=PASS regressions=PASS security=PASS architecture=PASS integration=PASS scope=dependency-maintenance
-  decision_required=none`, and `OWNER-MERGE-MAINTENANCE-EVIDENCE head=<40hex> {json}` with one specific sentence per dimension (at least
-  40 characters; generic phrases such as "no findings" and sentences copied between dimensions are refused). The reviewer is the canonical
-  `claude-independent-agent` or `codex-independent` and the same on every line. The gate checks structure, bindings and identity; whether
-  the sentences are true is the reviewer's judgment and self-attested.
+  decision_required=none`, and `OWNER-MERGE-MAINTENANCE-EVIDENCE head=<40hex> {json}` (at most 16 KiB) with one sentence per dimension. The gate
+  enforces: at least 40 characters, 6 words, 5 distinct words; mostly-generic wording and sentences copied between dimensions are refused;
+  each sentence names something from this PR (a dependency name or version from the signed commit metadata, a changed path or file name,
+  or a head/base short sha). The reviewer is the canonical
+  `claude-independent-agent` or `codex-independent` and the same on every line. The gate checks structure, bindings, identity and that each sentence cites this PR; it cannot check
+  that a sentence is true or substantive, which is the reviewer's self-attested judgment.
 
 The exception is not a CI exception and never covers the non-exempt categories of ADR-0024. The agent still never submits or simulates a
 GitHub approval.
