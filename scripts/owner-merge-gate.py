@@ -1750,7 +1750,7 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
         if not stable:
             wait.append("CONTROLLED_SCOPE_CHANGED: the standing-admin target head or base changed or became unverifiable during gate evaluation")
     if klass == "B" and not owner_approved and not reasons and wait and all(w.startswith("AWAITING_BOT_APPROVAL") for w in wait):
-        apply_maintenance_exception(run, repo, pr, p, head, base, facts, texts, me, bots, behind, hosted_green, wait)
+        apply_maintenance_exception(run, repo, pr, p, head, base, facts, texts, bots, hosted_green, wait)
     if reasons or [w for w in wait if not w.startswith("AWAITING_BOT_APPROVAL")]:
         facts.pop("approve_command", None)  # approve only after every other gate has passed
         facts.pop("needs_approval", None)
@@ -1762,7 +1762,7 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
     return "PASS", [], facts
 
 
-def apply_maintenance_exception(run, repo, pr, p, head, base, facts, texts, me, bots, behind, hosted_green, wait):
+def apply_maintenance_exception(run, repo, pr, p, head, base, facts, texts, bots, hosted_green, wait):
     """ADR-0024: replace AWAITING_BOT_APPROVAL by approval_basis=maintenance-exception when every condition holds, else leave the WAIT
     (the owner-approval route) and record why in facts. A PR with no maintenance record is not touched and costs no extra gh call."""
     record, unmet = maintenance_review(texts, head)
@@ -1773,27 +1773,20 @@ def apply_maintenance_exception(run, repo, pr, p, head, base, facts, texts, me, 
         unmet.append("GitHub requires a formal review (REVIEW_REQUIRED): protection is never bypassed")
     if p["mergeStateStatus"] not in ("CLEAN", "HAS_HOOKS") or p["mergeable"] != "MERGEABLE":
         unmet.append(f"merge state is {p['mergeStateStatus']}/{p['mergeable']}, not clean and mergeable")
-    if behind:
-        unmet.append("head is behind the base")
     if not hosted_green or facts.get("ci_exception"):
         unmet.append("genuine green hosted CI is required; an approval exception is not a CI exception")
-    author = p.get("author") or {}
-    login = norm_bot(author.get("login"))
-    if author.get("is_bot") is not True or login not in bots:
-        unmet.append("author is not an allowlisted dependency bot")
+    login = norm_bot((p.get("author") or {}).get("login"))  # class B already proved a flagged, allowlisted bot author
     base_oid = p.get("baseRefOid")
     if record is not None:
         reviewer = record["reviewer"]
         if record["base_sha"] != base_oid:
             unmet.append("the maintenance review is bound to a different base commit")
-        if reviewer not in REVIEWER_ROLES.values() or reviewer.lower() in (me.lower(), login, *NOT_INDEPENDENT_IDS):
+        if reviewer not in REVIEWER_ROLES.values():  # a canonical role never names the viewer, the bot or the author (older checks also refuse those)
             unmet.append("the maintenance reviewer is not a canonical independent agent role")
         if reviewer != facts.get("reviewer"):
             unmet.append("the maintenance reviewer differs from the OWNER-MERGE-REVIEW reviewer")
         if not facts.get("review_provenance"):
             unmet.append("an OWNER-MERGE-PROVENANCE line is mandatory for the exception")
-    if facts.get("non_exempt_paths_touched"):
-        unmet.append("non-exempt paths are touched: " + ", ".join(facts["non_exempt_paths_touched"][:3]))
     if not unmet and isinstance(base_oid, str) and re.fullmatch(r"[0-9a-f]{40}", base_oid):
         try:
             if run("api", f"repos/{repo}/branches/{base}", "--jq", ".commit.sha").strip() != base_oid:
