@@ -34,11 +34,11 @@ HEAD, BASE_SHA, ME, REPO, OWNERS = pm.HEAD, base.BASE_SHA, pm.ME, pm.REPO, pm.OW
 BASE_TREE, HEAD_TREE, COMMIT = base.BASE_TREE, base.HEAD_TREE, "e" * 40
 ROLE = "claude-independent-agent"
 EVID = {
-    "compatibility": "Changelog 4.17.20 to 4.17.21 read; a patch release with no API removal or engine change",
-    "regressions": "Ran the unit suite at this head; behaviour differs only inside the patched merge helper",
-    "security": "Advisory reviewed: the patch closes prototype pollution and adds no install scripts or new maintainers",
-    "architecture": "Version bump inside the existing caret range; the lock diff adds no new dependency edges",
-    "integration": "Head contains the current base tip; the lock diff is limited to lodash and its integrity hash",
+    "compatibility": "Changelog for lodash 4.17.20 to 4.17.21 read; a patch release with no API removal or engine change",
+    "regressions": "Ran the unit suite at this head; behaviour differs only inside the patched merge helper listed in package-lock.json",
+    "security": "Advisory for lodash reviewed: the patch closes prototype pollution and adds no install scripts or new maintainers",
+    "architecture": "Version bump of lodash inside the existing caret range; the package.json diff adds no new dependency edges",
+    "integration": "Head aaaaaaa contains the current base tip bbbbbbb; the lock diff holds only the expected integrity hash change",
 }
 MESSAGE = ("Bump lodash from 4.17.20 to 4.17.21\n\n---\nupdated-dependencies:\n- dependency-name: lodash\n  dependency-version: 4.17.21\n"
            "  dependency-type: direct:production\n  update-type: version-update:semver-patch\n...\n")
@@ -60,6 +60,13 @@ def blob(obj):
 
 def record_text(head=HEAD, base_sha=BASE_SHA, reviewer=ROLE, session="run-1234", evidence=None, harness="claude"):
     return omg.maintenance_evidence_lines(head, base_sha, reviewer, harness, session, evidence or EVID)
+
+
+def raw_record(**evidence):
+    """The four record lines with some evidence sentences replaced (the review lines themselves stay valid)."""
+    lines = record_text().split("\n")
+    lines[3] = lines[3].split(" {", 1)[0] + " " + json.dumps({**EVID, **evidence})
+    return "\n".join(lines)
 
 
 class World(pm.Fake):
@@ -85,7 +92,7 @@ class World(pm.Fake):
                 pool.append({"path": path, "mode": "100644", "type": "blob", "sha": sha, "size": len(data)})
         keep = {"path": "README.md", "mode": "100644", "type": "blob", "sha": "9" * 40, "size": 3}
         self.tree_entries = {BASE_TREE: before + [keep], HEAD_TREE: after + [keep]}
-        self.commit_info = {COMMIT: {"verified": True, "type": "Bot", "login": "dependabot[bot]", "message": MESSAGE}}
+        self.commit_info = {COMMIT: {"verified": True, "type": "Bot", "login": "dependabot[bot]", "committer": "web-flow", "message": MESSAGE}}
         self.commit_info.update(commit_info or {})
         self.branch_tip = branch_tip or BASE_SHA
 
@@ -109,6 +116,13 @@ def new_world(**kw):
 
 
 class Case(pm.Case):
+    flag = True
+
+    def setUp(self):
+        patcher = patch.object(omg, "RUNNER_SUPPORTS_MAINTENANCE", self.flag)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def check(self, f, **kw):
         return omg.evaluate(f, REPO, 7, OWNERS, **kw)
 
@@ -149,7 +163,7 @@ class Positive(Case):
         self.assertNotIn("needs_approval", facts)
         self.assertNotIn("approve_command", facts)
         self.assertFalse(facts["owner_approved"])
-        self.assertFalse(facts["maintenance_exception"]["effective"])
+        self.assertTrue(facts["maintenance_exception"]["effective"])
         self.assertIn(f"--match-head-commit {HEAD}", omg.merge_command(facts))
         self.assertNotIn("--admin", omg.merge_command(facts))
         decision = omg.decide("PASS", [], facts, "allow")
@@ -159,9 +173,10 @@ class Positive(Case):
     def test_lockfile_only_renovate_is_eligible_but_renovate_manifest_is_not(self):
         renovate = dict(author={"login": "renovate[bot]", "is_bot": True}, headRefName="renovate/lodash-4.x",
                         commits=[{"oid": COMMIT, "authors": [{"login": "renovate[bot]"}]}])
-        info = {COMMIT: {"verified": True, "type": "Bot", "login": "renovate[bot]", "message": "Update dependency lodash to v4.17.21"}}
+        info = {COMMIT: {"verified": True, "type": "Bot", "login": "renovate[bot]", "committer": "web-flow", "message": "Update dependency lodash to v4.17.21"}}
         lock = {"package-lock.json": (b'{"v":1}\n', b'{"v":2}\n')}
-        self.eligible(World(contents=lock, commit_info=info, **renovate))
+        cited = {k: v + " (package-lock.json)" for k, v in EVID.items()}
+        self.eligible(World(contents=lock, commit_info=info, comments=[{"author": {"login": ME}, "body": record_text(evidence=cited)}], **renovate))
         self.stays_on_owner_route(World(commit_info=info, **renovate), "renovate has no update-type")
 
     def test_an_owner_approval_keeps_the_existing_route(self):
@@ -173,7 +188,7 @@ class Positive(Case):
     def test_the_record_builder_round_trips_through_the_gate_parser(self):
         texts = [record_text()]
         record, problems = omg.maintenance_review(texts, HEAD)
-        self.assertEqual((record, problems), ({"base_sha": BASE_SHA, "reviewer": ROLE}, []))
+        self.assertEqual((record, problems), ({"base_sha": BASE_SHA, "reviewer": ROLE, "evidence": EVID}, []))
 
     def test_builder_refuses_generic_copied_or_non_agent_records(self):
         for bad in ({**EVID, "security": "No findings, looks good, all tests pass and CI is green."},
@@ -399,14 +414,14 @@ class UpdateType(Case):
     def msg(self, *kinds):
         body = "---\nupdated-dependencies:\n"
         for i, kind in enumerate(kinds):
-            body += f"- dependency-name: dep{i}\n  dependency-version: 1.0.{i}\n  update-type: {kind}\n" if kind else f"- dependency-name: dep{i}\n"
-        return {COMMIT: {"verified": True, "type": "Bot", "login": "dependabot[bot]", "message": "Bump deps\n\n" + body + "...\n"}}
+            body += f"- dependency-name: lodash\n  dependency-version: 4.17.{i}\n  update-type: {kind}\n" if kind else "- dependency-name: lodash\n"
+        return {COMMIT: {"verified": True, "type": "Bot", "login": "dependabot[bot]", "committer": "web-flow", "message": "Bump deps\n\n" + body + "...\n"}}
 
     def test_only_provable_patch_and_minor_bumps_qualify(self):
         patch_, minor, major = "version-update:semver-patch", "version-update:semver-minor", "version-update:semver-major"
         self.eligible(World(commit_info=self.msg(patch_, minor)))
         for name, info in {"major": self.msg(major), "major among patches": self.msg(patch_, major), "no metadata": {COMMIT: {
-            "verified": True, "type": "Bot", "login": "dependabot[bot]", "message": "Bump lodash"}},
+            "verified": True, "type": "Bot", "login": "dependabot[bot]", "committer": "web-flow", "message": "Bump lodash"}},
             "entry without update-type": self.msg(patch_, ""), "prerelease": self.msg("version-update:semver-prerelease"),
             "unknown kind": self.msg("anything")}.items():
             with self.subTest(name):
@@ -415,7 +430,7 @@ class UpdateType(Case):
 
 class Commits(Case):
     def test_every_commit_must_be_a_github_verified_bot_signature(self):
-        good = {"verified": True, "type": "Bot", "login": "dependabot[bot]", "message": MESSAGE}
+        good = {"verified": True, "type": "Bot", "login": "dependabot[bot]", "committer": "web-flow", "message": MESSAGE}
         bad = {"unsigned": {**good, "verified": False}, "unknown verification": {**good, "verified": None}, "user type": {**good, "type": "User"},
                "other bot": {**good, "login": "renovate[bot]"}, "human login": {**good, "login": "mallory"},
                "missing message": {**good, "message": None}, "unreadable": "error"}
@@ -490,8 +505,9 @@ class GitHubProtections(Case):
         self.assertNotIn("approval_basis", facts)
 
 
-class ExecutorGate(Case):
-    """The exception is gate-side only: it is never offered while the runner cannot re-check it (PR 4)."""
+class FlagOff(Case):
+    """RUNNER_SUPPORTS_MAINTENANCE is False in the shipped gate: eligibility is reported, nothing else changes."""
+    flag = False
 
     def home(self, runner=True, enrolled=True):
         d = tempfile.TemporaryDirectory()
@@ -506,45 +522,90 @@ class ExecutorGate(Case):
         (home / ".claude/owner-merge-runner-allowlist.json").write_text(json.dumps({"repos": {REPO: {}} if enrolled else {}}))
         return str(home)
 
-    def facts(self):
-        return self.eligible(World())
-
-    def test_default_is_not_effective(self):
-        self.assertFalse(omg.RUNNER_SUPPORTS_MAINTENANCE)
-        reasons = omg.maintenance_executor_reasons(self.home(), REPO, self.facts())
-        self.assertEqual([r.split(":")[0] for r in reasons], ["MAINTENANCE_EXCEPTION_NOT_EFFECTIVE"])
-
-    def test_once_supported_it_still_requires_the_enrolled_runner(self):
-        with patch.object(omg, "RUNNER_SUPPORTS_MAINTENANCE", True):
-            facts = self.facts()
-            self.assertEqual(omg.maintenance_executor_reasons(self.home(), REPO, facts), [])
-            for runner, enrolled in ((False, True), (True, False)):
-                with self.subTest((runner, enrolled)):
-                    reasons = omg.maintenance_executor_reasons(self.home(runner, enrolled), REPO, facts)
-                    self.assertEqual([r.split(":")[0] for r in reasons], ["MAINTENANCE_EXCEPTION_REQUIRES_RUNNER"])
-            self.assertTrue(omg.maintenance_executor_reasons(self.home(), REPO, {**facts, "standing_admin_merge": True}))
-
-    def test_other_prs_are_never_affected(self):
-        self.assertEqual(omg.maintenance_executor_reasons(self.home(), REPO, {"class": "A"}), [])
-        self.assertEqual(omg.maintenance_executor_reasons(self.home(), REPO, {"class": "B", "approval_basis": "owner-approval"}), [])
-
-    def test_reason_codes_are_ask_and_never_deny(self):
-        for code in ("MAINTENANCE_EXCEPTION_NOT_EFFECTIVE", "MAINTENANCE_EXCEPTION_REQUIRES_RUNNER"):
-            self.assertEqual(omg.REASON_TABLE[code][0], omg.ASK)
-
     def run_main(self, fake, home, *argv):
         out = io.StringIO()
         with patch.dict(os.environ, {"HOME": home}), contextlib.redirect_stdout(out):
             rc = omg.main(["check", "--repo", REPO, "--pr", "7", "--owners", "Chisanan232", *argv], run=fake)
         return rc, json.loads(out.getvalue())
 
-    def test_check_command_refuses_to_print_a_merge_while_the_runner_cannot_recheck(self):
+    def test_shipped_default_is_off(self):
+        self.assertFalse(omg.RUNNER_SUPPORTS_MAINTENANCE)
+        self.assertFalse(importlib_flag())
+
+    def test_an_eligible_pr_is_reported_but_keeps_its_wait_approve_command_and_exit_code(self):
+        v, why, facts = self.check(World())
+        self.assertEqual(v, "WAIT")
+        self.assertTrue(any(w.startswith("AWAITING_BOT_APPROVAL") for w in why))
+        self.assertNotIn("approval_basis", facts)
+        self.assertTrue(facts["needs_approval"])
+        self.assertIn("gh pr review 7", facts["approve_command"])
+        self.assertFalse(facts["maintenance_exception_eligible"]["effective"])
         rc, out = self.run_main(World(), self.home())
+        self.assertEqual((rc, out["verdict"]), (2, "WAIT"))
+        self.assertIn("approve_command", out)
+        self.assertNotIn("merge_command", out)
+        self.assertEqual(out["decision"]["outcome"], "ASK")
+        self.assertEqual(out["decision"]["dimensions"]["GITHUB_APPROVAL_REQUIREMENT"], "OWNER_APPROVAL_MISSING")
+
+    def test_the_verdict_with_the_flag_off_equals_the_verdict_without_any_record(self):
+        plain = World(comments=[{"author": {"login": ME}, "body": "\n".join(record_text().split("\n")[:2])}])  # review + provenance, no maintenance lines
+        v1, why1, f1 = self.check(plain)
+        v2, why2, f2 = self.check(World())
+        self.assertEqual((v1, why1), (v2, why2))
+        extra = set(f2) - set(f1)
+        self.assertEqual(extra, {"maintenance_exception_eligible"})
+
+    def test_queue_plan_keeps_the_owner_action_and_offers_no_merge(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
+            text = omg.queue_report(World(), REPO, [7], OWNERS)
+        self.assertIn("#7 WAIT [B]", text)
+        self.assertIn("owner action", text)
+        self.assertNotIn("run:", text)
+
+
+def importlib_flag():
+    """The shipped value, read from source so a test patch cannot mask a flipped default."""
+    import re
+    text = (ROOT / "scripts/owner-merge-gate.py").read_text()
+    return re.search(r"^RUNNER_SUPPORTS_MAINTENANCE = (\w+)$", text, re.M).group(1) == "True"
+
+
+class ExecutorGate(Case):
+    """With the flag on (PR 4) the exception may only run through the installed, enrolled runner."""
+
+    def home(self, runner=True, enrolled=True):
+        return FlagOff.home(self, runner, enrolled)
+
+    def run_main(self, fake, home, *argv):
+        return FlagOff.run_main(self, fake, home, *argv)
+
+    def facts(self):
+        return self.eligible(World())
+
+    def test_flag_on_requires_the_enrolled_runner(self):
+        facts = self.facts()
+        self.assertTrue(facts["maintenance_exception"]["effective"])
+        self.assertEqual(omg.maintenance_executor_reasons(self.home(), REPO, facts), [])
+        for runner, enrolled in ((False, True), (True, False)):
+            with self.subTest((runner, enrolled)):
+                reasons = omg.maintenance_executor_reasons(self.home(runner, enrolled), REPO, facts)
+                self.assertEqual([r.split(":")[0] for r in reasons], ["MAINTENANCE_EXCEPTION_REQUIRES_RUNNER"])
+        self.assertTrue(omg.maintenance_executor_reasons(self.home(), REPO, {**facts, "standing_admin_merge": True}))
+
+    def test_other_prs_are_never_affected(self):
+        self.assertEqual(omg.maintenance_executor_reasons(self.home(), REPO, {"class": "A"}), [])
+        self.assertEqual(omg.maintenance_executor_reasons(self.home(), REPO, {"class": "B", "approval_basis": "owner-approval"}), [])
+
+    def test_reason_code_is_ask_and_never_deny(self):
+        self.assertEqual(omg.REASON_TABLE["MAINTENANCE_EXCEPTION_REQUIRES_RUNNER"][0], omg.ASK)
+        self.assertNotIn("MAINTENANCE_EXCEPTION_NOT_EFFECTIVE", omg.REASON_TABLE)
+
+    def test_check_refuses_without_the_runner_and_prints_no_merge(self):
+        rc, out = self.run_main(World(), self.home(runner=False))
         self.assertEqual((rc, out["verdict"]), (1, "REFUSE"))
-        self.assertTrue(any(r.startswith("MAINTENANCE_EXCEPTION_NOT_EFFECTIVE") for r in out["reasons"]), out["reasons"])
+        self.assertTrue(any(r.startswith("MAINTENANCE_EXCEPTION_REQUIRES_RUNNER") for r in out["reasons"]), out["reasons"])
         self.assertEqual(out["decision"]["outcome"], "ASK")
         self.assertNotIn("merge_command", out)
-        self.assertEqual(out["approval_basis"], "maintenance-exception")
 
     def test_cli_builder_output_is_accepted_by_check(self):
         out = io.StringIO()
@@ -555,13 +616,108 @@ class ExecutorGate(Case):
         self.eligible(World(comments=[{"author": {"login": ME}, "body": out.getvalue()}]))
 
 
-class QueueReport(Case):
-    def test_queue_plan_does_not_offer_a_merge_while_not_effective(self):
-        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}):
-            text = omg.queue_report(World(), REPO, [7], OWNERS)
-        self.assertIn("#7 REFUSE [B]", text)
-        self.assertIn("MAINTENANCE_EXCEPTION_NOT_EFFECTIVE", text)
-        self.assertNotIn("run:", text)
+class Hardening(Case):
+    """Security review of 3351076: M1 committer binding, M2 citations, L1 CI shape, L3 size and range caps."""
+
+    def test_m1_committer_must_be_github_web_flow(self):
+        good = {"verified": True, "type": "Bot", "login": "dependabot[bot]", "committer": "web-flow", "message": MESSAGE}
+        bad = {"spoofed author, signed by another account": {**good, "committer": "mallory"},
+               "human committer": {**good, "committer": "chisanan232"},
+               "missing committer": {k: v for k, v in good.items() if k != "committer"},
+               "null committer": {**good, "committer": None},
+               "bot committer, not web-flow": {**good, "committer": "dependabot[bot]"},
+               "committer lookalike": {**good, "committer": "web-flow2"}}
+        for name, info in bad.items():
+            with self.subTest(name):
+                self.stays_on_owner_route(World(commit_info={COMMIT: info}), "committed through GitHub")
+        self.eligible(World(commit_info={COMMIT: {**good, "committer": "Web-Flow"}}))
+
+    def test_m1_one_bad_commit_among_good_ones_refuses(self):
+        other = "f" * 40
+        good = {"verified": True, "type": "Bot", "login": "dependabot[bot]", "committer": "web-flow", "message": MESSAGE}
+        f = World(commits=[{"oid": COMMIT, "authors": [{"login": "dependabot[bot]"}]}, {"oid": other, "authors": [{"login": "dependabot[bot]"}]}],
+                  commit_info={other: {**good, "committer": "mallory"}})
+        self.stays_on_owner_route(f, "committed through GitHub")
+
+    def test_m2_the_two_known_bypass_strings_are_refused(self):
+        for text in ("no issues found anywhere in this change so everything is fine", "everything checked out fine here and nothing looks wrong at all today"):
+            with self.subTest(text):
+                body = raw_record(security=text)
+                self.stays_on_owner_route(World(comments=[{"author": {"login": ME}, "body": body}]), "security evidence cites nothing")
+
+    def test_m2_every_dimension_must_cite_something_from_this_pr(self):
+        generic = "Reviewed the whole change carefully and found the result safe, specific and consistent with the earlier version"
+        for dim in omg.MAINT_DIMENSIONS:
+            with self.subTest(dim):
+                body = raw_record(**{dim: generic})
+                self.stays_on_owner_route(World(comments=[{"author": {"login": ME}, "body": body}]), f"{dim} evidence cites nothing")
+
+    def test_m2_accepted_citations(self):
+        for cite in ("lodash", "4.17.21", "package-lock.json", "aaaaaaa", "bbbbbbbbbb", "package.json"):
+            with self.subTest(cite):
+                text = f"Reviewed the update and found it safe and consistent with the earlier one; cited item: {cite} here."
+                body = raw_record(security=text)
+                self.eligible(World(comments=[{"author": {"login": ME}, "body": body}]))
+
+    def test_m2_lookalike_and_foreign_citations_do_not_count(self):
+        for cite in ("lodashx", "evil-lodash", "xlodash", "@lodash", "lodash-es", "4.17.211", "4.17.21.1", "deadbeef", "other.json", "ccccccc"):
+            with self.subTest(cite):
+                text = f"Reviewed the update and found it safe and consistent with the earlier one; cited item: {cite} here."
+                body = raw_record(security=text)
+                self.stays_on_owner_route(World(comments=[{"author": {"login": ME}, "body": body}]), "security evidence cites nothing")
+
+    def test_m2_a_basename_cites_a_file_in_a_subdirectory(self):
+        w = World(contents={"web/package-lock.json": (b"1\n", b"2\n")}, comments=[{"author": {"login": ME}, "body": raw_record(
+            compatibility="Reviewed the update and found it safe and consistent with the earlier one; cited: package-lock.json only.",
+            security="Reviewed the update and found it safe and consistent with the earlier one; cited: web/package-lock.json only.",
+            regressions="Reviewed the update and found it safe and consistent with the earlier one; cited: lodash only here.")}])
+        self.eligible(w)
+
+    def test_l1_hosted_ci_needs_a_real_success(self):
+        for name, rollup in {"only skipped": [{"name": "ci", "status": "COMPLETED", "conclusion": "SKIPPED"}],
+                             "only neutral": [{"name": "ci", "status": "COMPLETED", "conclusion": "NEUTRAL"}]}.items():
+            with self.subTest(name):
+                v, _, facts = self.check(World(statusCheckRollup=rollup))
+                self.assertNotIn("approval_basis", facts)
+                self.assertNotEqual(v, "PASS")
+        v, _, facts = self.check(World(statusCheckRollup=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                                                           {"name": "extra", "status": "COMPLETED", "conclusion": "SKIPPED"}]))
+        self.assertEqual((v, facts["approval_basis"]), ("PASS", "maintenance-exception"))
+
+    def test_l1_required_checks_come_from_githubs_merge_state(self):
+        # The gate holds no branch-protection data; a missing or failing required check makes GitHub report BLOCKED, which already refuses.
+        for mss in ("BLOCKED", "UNSTABLE"):
+            v, _, facts = self.check(World(mergeStateStatus=mss))
+            self.assertNotIn("approval_basis", facts, mss)
+            self.assertNotEqual(v, "PASS")
+
+    def test_l2_class_a_gains_only_the_advisory_fact(self):
+        touched = pm.Fake()
+        touched.pr["files"] = [{"path": ".github/workflows/ci.yml"}]
+        plain = pm.Fake()
+        plain.pr["files"] = [{"path": "src/a.py"}]
+        v1, why1, f1 = self.check(plain)
+        v2, why2, f2 = self.check(touched)
+        self.assertEqual((v1, why1), (v2, why2))
+        self.assertEqual(set(f2) - set(f1), {"non_exempt_paths_touched"})
+
+    def test_l3_evidence_json_and_commit_message_are_size_capped(self):
+        huge = raw_record(security="lodash " + "x" * 17000)
+        self.stays_on_owner_route(World(comments=[{"author": {"login": ME}, "body": huge}]), "larger than")
+        big = {COMMIT: {"verified": True, "type": "Bot", "login": "dependabot[bot]", "committer": "web-flow", "message": MESSAGE + "x" * 17000}}
+        self.stays_on_owner_route(World(commit_info=big), "commit message is larger")
+
+    def test_l3_version_ranges_must_be_plain_versions(self):
+        for spec in ("latest", "*", "x", "next", "", "^latest", "1.x || 2", ">=1 <2", "beta", "http://x/y.tgz", "git+ssh://x/y", "file:../y", "github:a/b", "a/b"):
+            with self.subTest(spec):
+                after = pkg_after(dependencies={"lodash": spec})
+                self.stays_on_owner_route(World(contents={"package.json": (PKG_BEFORE, after), "package-lock.json": (b"1\n", b"2\n")}), "package.json")
+        before = pkg_after(); before["dependencies"]["lodash"] = "latest"
+        self.stays_on_owner_route(World(contents={"package.json": (before, pkg_after(dependencies={"lodash": "^4.17.21"})), "package-lock.json": (b"1\n", b"2\n")}), "package.json")
+        for spec in ("^4.17.21", "~4.17", "4", "4.x", "4.17.x", ">=4.17.21", "v4.17.21", "4.17.21-beta.1", "^4.17.21+build.5"):
+            with self.subTest(spec):
+                after = pkg_after(dependencies={"lodash": spec})
+                self.eligible(World(contents={"package.json": (PKG_BEFORE, after), "package-lock.json": (b"1\n", b"2\n")}))
 
 
 if __name__ == "__main__":

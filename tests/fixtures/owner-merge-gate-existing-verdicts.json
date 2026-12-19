@@ -1154,6 +1154,50 @@
   ],
   "verdict": "REFUSE"
  },
+ "B non-exempt package.json": {
+  "decision": {
+   "asks": [
+    {
+     "reason": "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check",
+     "resolver": "owner_github_approval"
+    }
+   ],
+   "denies": [],
+   "dimensions": {
+    "ENGINEERING_GATE": "PASS",
+    "GITHUB_APPROVAL_REQUIREMENT": "OWNER_APPROVAL_MISSING",
+    "GITHUB_MERGE_ELIGIBILITY": "ELIGIBLE",
+    "HOST_TOOL_PERMISSION": "allow",
+    "PR_OWNER_CLASS": "B"
+   },
+   "outcome": "ASK"
+  },
+  "facts": {
+   "_squash": {
+    "default_branch": "main",
+    "head_ref": "dependabot/npm_and_yarn/x-1.2.3",
+    "title": "feat: x"
+   },
+   "approve_actor": "owner personally; the agent never submits or simulates this approval",
+   "approve_command": "gh pr review 7 --repo Chisanan232/r --approve --body \"Dependency review recorded for head aaaaaaaaaaaa in the OWNER-MERGE-REVIEW comment.\"",
+   "base": "main",
+   "checks": 1,
+   "class": "B",
+   "formal_github_approval": false,
+   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "needs_approval": true,
+   "owner_approved": false,
+   "pr": 7,
+   "repo": "Chisanan232/r",
+   "review_kind": "recorded technical review, self-attested by the authenticated identity (not a GitHub approval)",
+   "reviewer": "independent-agent-1",
+   "viewer": "chisanan232"
+  },
+  "reasons": [
+   "AWAITING_BOT_APPROVAL: all other gates passed or pending; the owner must submit the real GitHub APPROVE (approve_command), then re-run check"
+  ],
+  "verdict": "WAIT"
+ },
  "B out of scope": {
   "decision": {
    "asks": [

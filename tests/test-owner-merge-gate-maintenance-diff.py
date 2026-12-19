@@ -72,6 +72,7 @@ def corpus():
         "B lockfile only": b_files([{"path": "package-lock.json"}]),
         "B pyproject": b_files([{"path": "pyproject.toml"}, {"path": "uv.lock"}]),
         "B out of scope": b_files([{"path": "package.json"}, {"path": "src/x.py"}]),
+        "B non-exempt package.json": b_files([{"path": ".github/actions/x/package.json"}, {"path": "package-lock.json"}]),
         "B workflow": b_files([{"path": "package.json"}] + wf),
         "B human commit": b(commits=[{"authors": [{"login": "dependabot[bot]"}]}, {"authors": [{"login": "mallory"}]}]),
         "B cross repo": b(isCrossRepository=True), "B renovate": lambda: _renovate(),
@@ -127,6 +128,23 @@ class ExistingVerdictsUnchanged(unittest.TestCase):
         for name in golden:
             with self.subTest(name):
                 self.assertEqual(current[name], golden[name])
+
+    def test_the_advisory_fact_is_the_only_new_output_and_only_where_a_non_exempt_path_is_touched(self):
+        golden = json.loads(GOLDEN.read_text())
+        seen = 0
+        for name, make in corpus().items():
+            fake = make()
+            try:
+                _, _, facts = omg.evaluate(fake, pm.REPO, 7, pm.OWNERS)
+            except Exception:
+                continue
+            extra = set(facts) - set(golden[name]["facts"])
+            files = fake.pr.get("files") or []
+            expected = {"non_exempt_paths_touched"} if omg.non_exempt_paths(files) and facts.get("class") in ("A", "B") else set()
+            with self.subTest(name):
+                self.assertEqual(extra, expected)
+            seen += bool(expected)
+        self.assertGreaterEqual(seen, 2)  # the corpus does exercise class A and class B with a workflow file
 
     def test_golden_is_not_vacuous(self):
         golden = json.loads(GOLDEN.read_text())
