@@ -98,6 +98,8 @@ class World(pm.Fake):
             return json.dumps(info)
         if a[0] == "api" and "/branches/" in a[1]:
             self.calls.append(a)
+            if self.branch_tip == "error":
+                raise RuntimeError("gh api failed: HTTP 502")
             return self.branch_tip + "\n"
         return super().__call__(*a)
 
@@ -211,6 +213,16 @@ class RecordEvidence(Case):
         lines[3] = lines[3].split(" {", 1)[0] + " " + json.dumps({**EVID, **evidence})
         return "\n".join(lines)
 
+    def test_evidence_must_be_long_and_wordy_enough_and_distinct(self):
+        for name, text in {"under 40 characters but specific words": "lodash patch fix only safe now",
+                           "under 6 words": "changelog-reviewed compatibility-confirmed regression-free security-cleared integration-checked"}.items():
+            with self.subTest(name):
+                self.stays_on_owner_route(self.world_with(self.raw_record(security=text)), "security evidence is not affirmative")
+        same = {name: EVID["compatibility"] for name in omg.MAINT_DIMENSIONS}
+        lines = self.lines()
+        lines[3] = lines[3].split(" {", 1)[0] + " " + json.dumps(same)
+        self.stays_on_owner_route(self.world_with("\n".join(lines)), "copied between dimensions")
+
     def test_each_dimension_must_be_pass(self):
         for dim in omg.MAINT_DIMENSIONS:
             for value in ("FAIL", "UNKNOWN", "pass"):
@@ -256,6 +268,9 @@ class RecordEvidence(Case):
                 comments = [{"author": {"login": who}, "body": record_text()}, {"author": {"login": ME}, "body": base.REVIEW}]
                 facts = self.stays_on_owner_route(World(comments=comments))
                 self.assertNotIn("maintenance_exception_refused", facts)
+
+    def test_base_tip_read_failure_is_not_eligible(self):
+        self.stays_on_owner_route(World(branch_tip="error"), "base branch tip could not be read")
 
     def test_base_binding(self):
         self.stays_on_owner_route(self.world_with(record_text(base_sha="c" * 40)), "different base commit")
@@ -458,6 +473,15 @@ class GitHubProtections(Case):
         v, why, facts = self.check(World(statusCheckRollup=[]), ci_unavailable=True, ci_exception=True)
         self.assertNotEqual(v, "PASS")
         self.assertNotIn("approval_basis", facts)
+
+    def test_an_unavailable_ci_record_cannot_stand_in_for_green_hosted_ci(self):
+        outage = f"OWNER-MERGE-CI-UNAVAILABLE head={HEAD} cause=outage local_equivalent=PASS"
+        w = World(statusCheckRollup=[], comments=[{"author": {"login": ME}, "body": record_text() + "\n" + outage}])
+        v, why, facts = self.check(w, ci_unavailable=True)
+        self.assertEqual(facts.get("ci_exception"), "outage")
+        self.assertEqual(v, "WAIT", why)  # the pre-existing owner route still applies
+        self.assertNotIn("approval_basis", facts)
+        self.assertIn("hosted CI", " ".join(facts["maintenance_exception_refused"]))
 
     def test_a_billing_waived_ci_is_not_a_green_one(self):
         w = World(statusCheckRollup=[{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}, {"name": "lint", "status": "COMPLETED", "conclusion": "FAILURE"}])
