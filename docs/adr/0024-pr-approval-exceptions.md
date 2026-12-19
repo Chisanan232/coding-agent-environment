@@ -3,9 +3,9 @@
 ## Status
 
 Accepted for this repository, **effective in stages** (founder directive, SPE-262 policy item). Amends the approval rule of ADR-0014
-(PR classes) and `docs/OWNER-MERGE-WORKFLOW.md`; it replaces neither. **Stage 1 of 4 (this document) changes text only. The
-maintenance exception is NOT in effect** until the gate (PR 3) and the runner (PR 4) changes land and the runner is reinstalled by the
-owner. Until then a bot PR still needs the owner's genuine formal `APPROVED` review on the exact head, exactly as today, and the agent
+(PR classes) and `docs/OWNER-MERGE-WORKFLOW.md`; it replaces neither. **Stages 1-2 are text only and stage 3 (the gate side, `scripts/owner-merge-gate.py`) is implemented. The maintenance exception is
+still NOT in effect**: the gate reports a qualifying bot PR but refuses to print a merge (`MAINTENANCE_EXCEPTION_NOT_EFFECTIVE`) until the
+runner change (PR 4) lands, `RUNNER_SUPPORTS_MAINTENANCE` is flipped with it and the owner reinstalls the runner. Until then a bot PR still needs the owner's genuine formal `APPROVED` review on the exact head, exactly as today, and the agent
 never submits, simulates or substitutes it.
 
 ## Context
@@ -81,20 +81,31 @@ independent.
 |---|---|---|
 | PR 1 | Runner parity tightening | none for approval |
 | PR 2 (this ADR and the canonical text) | Documentation only | **none**; bot PRs still need the owner's formal `APPROVED` review |
-| PR 3 | Gate exception path (`approval_basis`, new record line, advisory fact) | gate can print the pinned merge for an eligible bot PR |
+| PR 3 | Gate exception path (`approval_basis`, new record lines, advisory fact) | **implemented, inert**: the gate reports eligibility but refuses to offer the merge |
 | PR 4 | Runner relaxation and skill flips (`bot-pr-maintainer`, `pr-health-check`) | exception live once the owner reinstalls the runner |
 
-### Open design points for PR 3 and PR 4 (found in review; must be closed before the exception can go live)
+### Design points closed in PR 3 (gate side)
 
-- `package.json` "scripts unchanged" needs a blob comparison; the gate has only file paths today.
-- `DEP_FILES` also matches `pyproject.toml`, `Cargo.toml`, `pom.xml` and `build.gradle(.kts)`, which can carry build or executable
-  configuration. The exception must use an explicit allowlist (lockfiles plus a version-only manifest check), not `DEP_FILES`.
-- The "no major bump" guard depends on Dependabot `update-type` metadata whose source is unspecified and on reviewer judgment for Renovate;
-  consider limiting Renovate to lockfile-only updates until a metadata source exists.
-- Decide whether `base_sha` is also required on the generic `OWNER-MERGE-REVIEW` line (as the controlled review line already does), so
-  the existing line's reviewer is bound to the base as well as the head.
-- Runner re-checking is design only until PR 4.
-- Documents that still state the absolute owner-approval rule and must be updated when PR 3 and PR 4 land:
+- **File scope.** An explicit allowlist (lockfiles plus `package.json`), not `DEP_FILES`. `package.json` is compared blob-to-blob against
+  the merge base and may change only version strings of existing `*dependencies` entries; this is stricter than "scripts unchanged"
+  because `bin`, `overrides` and URL specs also execute or redirect. `go.mod`, `requirements*.txt`, `pyproject.toml`, `Cargo.toml` and the
+  other manifests keep the owner route.
+- **Major bump.** Dependabot's `update-type` is read from the signed bot commit message (a human cannot edit it, unlike the PR body);
+  anything but patch or minor, or missing metadata, is not eligible. Renovate is limited to lockfile-only updates.
+- **`base_sha`.** It is bound on the maintenance line and compared with `baseRefOid` and the live base tip. The generic
+  `OWNER-MERGE-REVIEW` line stays head-only: extending it would break every existing record and the runner's parser (PR 4 scope).
+- **Affirmative evidence.** A second line, `OWNER-MERGE-MAINTENANCE-EVIDENCE`, carries one non-generic sentence per dimension. The gate
+  checks shape and rejects generic or copied text; truth remains the reviewer's judgment.
+- **`non_exempt_paths_touched`.** Advisory fact for class A (no verdict change); for the exception any such path forces the owner route.
+- **Not in effect.** `RUNNER_SUPPORTS_MAINTENANCE` is `False`, so `check` and `queue` refuse to offer the merge. It becomes `True` only
+  with the runner change that re-checks the same conditions.
+
+### Open design points for PR 4
+
+- Runner re-checking of every condition above; until then the exception is design only on the runner side.
+- Pin the bots' numeric account ids (not done: the gate checks `type` Bot, login and GitHub's signature verification only).
+- Supporting a human reviewer role, and an automated review service, as evidence sources.
+- Documents that still state the absolute owner-approval rule and must be updated when PR 4 lands:
   `docs/OWNER-MERGE-EVIDENCE-RECORDER.md`, `docs/OWNER-MERGE-AUTONOMY.md`, `docs/OWNER-MERGE-TRUSTED-ALLOW-HANDOFF.md`,
   `docs/OWNER-MERGE-ASK-FIRST-HANDOFF.md`, `docs/OWNER-MERGE-ACCEPTANCE-LEDGER.md`, the gate's `AWAITING_BOT_APPROVAL` message, ADR-0014.
 
@@ -115,7 +126,7 @@ independent.
 ## NOT_VERIFIED
 
 - Whether Dependabot and Renovate commits in these repositories are verified-signed.
-- The bot accounts' numeric ids (to be pinned from GitHub, not from this text).
-- The exact format of Dependabot `update-type` metadata as exposed to the gate.
-- Whether `baseRefOid` tracks the current base reliably between review and merge.
-- The live behavior of the relaxed runner (not built yet).
+- The bot accounts' numeric ids (to be pinned from GitHub, not from this text); PR 3 does not use them.
+- The Dependabot `update-type` commit-message format against live PRs (PR 3 is tested against the documented format only).
+- Whether `baseRefOid` tracks the current base reliably between review and merge (PR 3 additionally compares the live base tip).
+- The live behavior of the relaxed runner (not built yet) and of the gate path against a real Dependabot PR.
