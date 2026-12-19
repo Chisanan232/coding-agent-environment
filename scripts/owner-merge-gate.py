@@ -808,8 +808,9 @@ def bot_provenance(p, bots):
 # --- ADR-0024 maintenance exception (PR 3, gate side only) -------------------------------------------------------------------
 # An approval exception is not a CI, review or merge-governance exception. It can only remove AWAITING_BOT_APPROVAL for a class B
 # PR, and only when a complete, affirmative maintenance record for the exact head and base is present; every other gate stands.
-# Not in effect: the runner (PR 4) still demands the owner's formal approval, so the gate refuses to offer the merge until
-# RUNNER_SUPPORTS_MAINTENANCE is flipped together with the runner change and the owner reinstalls the runner.
+# Not in effect: the runner (PR 4) still demands the owner's formal approval, so with RUNNER_SUPPORTS_MAINTENANCE False the gate only
+# reports facts.maintenance_exception_eligible and leaves verdict, WAIT, approve_command and exit code unchanged. The flag is flipped
+# together with the runner change, after the owner reinstalls the runner.
 RUNNER_SUPPORTS_MAINTENANCE = False
 MAINT_LOCKFILES = re.compile(
     r"(^|.*/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|uv\.lock|Pipfile\.lock|Cargo\.lock|"
@@ -819,6 +820,12 @@ MAINT_PACKAGE_JSON = re.compile(r"(^|.*/)package\.json")
 # pom.xml, build.gradle*, Gemfile, composer.json, mise.toml, .pre-commit-config.yaml and Dockerfile. They keep the owner-approval route.
 MAINT_DEP_SECTIONS = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
 MAINT_MAX_COMMITS = 10
+MAINT_MAX_EVIDENCE_BYTES = 16 * 1024
+MAINT_MAX_MESSAGE_BYTES = 16 * 1024
+# The only committer that proves a bot-attributed commit was made through GitHub's own API on the bot's behalf. A commit signed by anyone
+# else (a human, or a custom author on a commit the signer made) is not bot authentication, whatever its author fields say.
+MAINT_COMMITTERS = {"dependabot": "web-flow", "renovate": "web-flow"}
+MAINT_VERSION_SPEC = re.compile(r"(?:[\^~]|>=|<=|>|<|=)?v?\d+(?:\.(?:\d+|[xX*])){0,2}(?:-[0-9A-Za-z.]+)?(?:\+[0-9A-Za-z.]+)?")
 # Approval and governance machinery, bot configuration and CI definitions: never inside a maintenance exception. For class A the
 # list is an advisory fact only; for the exception it forces the owner-approval route.
 NON_EXEMPT_PATHS = re.compile(
@@ -856,11 +863,14 @@ def maintenance_review(texts, head):
     if len(lines) != 1 or len(blobs) != 1:
         return None, ["MAINTENANCE_RECORD_MISSING_OR_AMBIGUOUS: exactly one maintenance review line and one evidence line must name this head"]
     _, base_sha, reviewer, *states = next(iter(lines))
+    raw_evidence = next(iter(blobs))
+    if len(raw_evidence.encode("utf-8", "replace")) > MAINT_MAX_EVIDENCE_BYTES:
+        return None, [f"the evidence line is larger than {MAINT_MAX_EVIDENCE_BYTES} bytes"]
     problems = [f"{name}={value} is not PASS" for name, value in zip(MAINT_DIMENSIONS, states[:5]) if value != "PASS"]
     if states[5] != "none":
         problems.append("a decision is required")
     try:
-        evidence = json.loads(next(iter(blobs)), object_pairs_hook=_no_dup)
+        evidence = json.loads(raw_evidence, object_pairs_hook=_no_dup)
     except ValueError:
         evidence = None
     if not isinstance(evidence, dict) or set(evidence) != set(MAINT_DIMENSIONS):
@@ -872,7 +882,7 @@ def maintenance_review(texts, head):
                 problems.append(f"{name} evidence is not affirmative ({why})")
         if len({str(v).strip().lower() for v in evidence.values()}) < len(MAINT_DIMENSIONS):
             problems.append("dimension evidence is copied between dimensions")
-    return {"base_sha": base_sha, "reviewer": reviewer}, problems
+    return {"base_sha": base_sha, "reviewer": reviewer, "evidence": evidence if isinstance(evidence, dict) else {}}, problems
 
 
 def maintenance_evidence_lines(head, base_sha, reviewer, harness, session, evidence):
@@ -910,7 +920,8 @@ def _maintenance_manifest_problem(before, after):
         if not isinstance(old, dict) or not isinstance(new, dict) or set(old) != set(new):
             return f"package.json adds, removes or retypes entries of {section}"
         for name, spec in new.items():
-            if not isinstance(spec, str) or not isinstance(old[name], str) or re.search(r"[:/]|\s", spec):
+            if (not isinstance(spec, str) or not isinstance(old[name], str)
+                    or not MAINT_VERSION_SPEC.fullmatch(spec) or not MAINT_VERSION_SPEC.fullmatch(old[name])):
                 return f"package.json {section}.{name} is not a plain registry version range"
     return None
 
@@ -957,32 +968,57 @@ def maintenance_inventory_problems(run, repo, pr, p, head, base_oid):
 
 
 def maintenance_commit_problems(run, repo, p, bots):
-    """Reasons the commits are not all GitHub-verified-signed by the one bot account, or the update type is not provably patch/minor."""
+    """(reasons, commit messages). Every commit must be authored by the one bot AND committed (and so signed) by GitHub's own API identity:
+    `verified` attests only the signer, and author fields are caller-controlled, so the committer is what binds the commit to the bot flow."""
     commits = p.get("commits")
     login = norm_bot((p.get("author") or {}).get("login"))
     if not isinstance(commits, list) or not 0 < len(commits) <= MAINT_MAX_COMMITS:
-        return [f"commit list is empty or longer than {MAINT_MAX_COMMITS}"]
+        return [f"commit list is empty or longer than {MAINT_MAX_COMMITS}"], []
     messages = []
     for c in commits:
         oid = c.get("oid") if isinstance(c, dict) else None
         if not isinstance(oid, str) or not re.fullmatch(r"[0-9a-f]{40}", oid):
-            return ["a commit has no readable id"]
+            return ["a commit has no readable id"], []
         try:
             info = _json(run, "api", f"repos/{repo}/commits/{oid}", "--jq",
-                         "{verified: .commit.verification.verified, type: .author.type, login: .author.login, message: .commit.message}")
+                         "{verified: .commit.verification.verified, type: .author.type, login: .author.login, "
+                         "committer: .committer.login, message: .commit.message}")
         except (ValueError, RuntimeError):
-            return ["a commit could not be read"]
+            return ["a commit could not be read"], []
         if (not isinstance(info, dict) or info.get("verified") is not True or info.get("type") != "Bot"
                 or norm_bot(info.get("login")) != login or login not in bots or not isinstance(info.get("message"), str)):
-            return ["a commit is not verified-signed by the bot account (type Bot)"]
+            return ["a commit is not verified-signed by the bot account (type Bot)"], []
+        if not isinstance(info.get("committer"), str) or info["committer"].lower() != MAINT_COMMITTERS.get(login):
+            return ["a commit was not committed through GitHub's own API identity (committer missing or not web-flow); a signer other than "
+                    "the bot flow does not authenticate the bot author"], []
+        if len(info["message"].encode("utf-8", "replace")) > MAINT_MAX_MESSAGE_BYTES:
+            return [f"a commit message is larger than {MAINT_MAX_MESSAGE_BYTES} bytes"], []
         messages.append(info["message"])
     if login == "dependabot":
         text = "\n".join(messages)
         kinds = re.findall(r"^\s*(?:- )?update-type:\s*(\S+)\s*$", text, re.M)
         names = re.findall(r"^\s*(?:- )?dependency-name:\s*\S+", text, re.M)
         if not kinds or len(kinds) != len(names) or any(k not in ("version-update:semver-patch", "version-update:semver-minor") for k in kinds):
-            return ["the update type is not provably patch or minor (major, prerelease or missing Dependabot metadata)"]
-    return []
+            return ["the update type is not provably patch or minor (major, prerelease or missing Dependabot metadata)"], []
+    return [], messages
+
+
+def maintenance_citation_problems(evidence, messages, files, head, base_oid):
+    """Each dimension's sentence must name something from this PR (a dependency name or version from the signed commit metadata, a changed
+    path or file name, or the head/base short sha), so one sentence cannot be reused across PRs. Presence is checked, not truth."""
+    tokens = set(re.findall(r"^\s*(?:- )?dependency-(?:name|version):\s*(\S+)", "\n".join(messages), re.M))
+    for f in files:
+        tokens.add(f["path"])
+        tokens.add(f["path"].rsplit("/", 1)[-1])
+    tokens = [t.lower() for t in tokens if len(t) >= 3]
+
+    def cites(text):
+        low = text.lower()
+        if any(re.search(r"(?<![\w.@/-])" + re.escape(t) + r"(?![\w-]|\.\d)", low) for t in tokens):
+            return True
+        return any((head.startswith(h) or base_oid.startswith(h)) for h in re.findall(r"\b[0-9a-f]{7,40}\b", low))
+    return [f"{name} evidence cites nothing from this PR (a dependency name or version, a changed path, or the head/base short sha)"
+            for name in MAINT_DIMENSIONS if not cites(str(evidence.get(name, "")))]
 
 
 def _json(run, *args):
@@ -1796,11 +1832,20 @@ def apply_maintenance_exception(run, repo, pr, p, head, base, facts, texts, bots
         if not unmet:
             unmet += maintenance_inventory_problems(run, repo, pr, p, head, base_oid)
         if not unmet:
-            unmet += maintenance_commit_problems(run, repo, p, bots)
+            why, messages = maintenance_commit_problems(run, repo, p, bots)
+            unmet += why
+            if not unmet:
+                unmet += maintenance_citation_problems(record["evidence"], messages, p["files"], head, base_oid)
     elif not unmet:
         unmet.append("base commit identity is unavailable")
     if unmet:
         facts["maintenance_exception_refused"] = unmet[:8]
+        return
+    summary = {"bot": login, "base_sha": base_oid, "files": [f["path"] for f in p["files"]], "commits": len(p["commits"])}
+    if not RUNNER_SUPPORTS_MAINTENANCE:
+        # Not in effect (ADR-0024 PR 4 pending): report eligibility only. The verdict, the WAIT, approve_command and the exit code are
+        # exactly what they were before the exception existed.
+        facts["maintenance_exception_eligible"] = {**summary, "effective": False}
         return
     wait[:] = [w for w in wait if not w.startswith("AWAITING_BOT_APPROVAL")]
     for key in ("approve_command", "needs_approval", "approve_actor"):
@@ -1808,18 +1853,15 @@ def apply_maintenance_exception(run, repo, pr, p, head, base, facts, texts, bots
     facts["approval_basis"] = "maintenance-exception"
     facts["review_kind"] = ("independent maintenance review with affirmative per-dimension evidence, self-attested by the authenticated "
                             "identity (not a GitHub approval; the gate checks structure and bindings, the judgment is the reviewer's)")
-    facts["maintenance_exception"] = {"bot": login, "base_sha": base_oid, "files": [f["path"] for f in p["files"]],
-                                      "commits": len(p["commits"]), "effective": RUNNER_SUPPORTS_MAINTENANCE}
+    facts["maintenance_exception"] = {**summary, "effective": True}
 
 
 def maintenance_executor_reasons(home, repo, facts):
-    """The exception is gate-side only until PR 4: refuse to offer the merge unless the runner supports it AND is the executor."""
+    """Once the flag is on (PR 4) the exception may only run through the installed, enrolled runner that re-checks it. With the flag off no
+    PR ever carries the basis, so this returns nothing."""
     if facts.get("approval_basis") != "maintenance-exception":
         return []
     installed, repos = runner_available(home)
-    if not RUNNER_SUPPORTS_MAINTENANCE:
-        return ["MAINTENANCE_EXCEPTION_NOT_EFFECTIVE: the runner does not yet re-check the maintenance exception (ADR-0024 PR 4); "
-                "the owner's formal approval is still required"]
     if facts.get("standing_admin_merge") or not installed or repo.lower() not in repos:
         return ["MAINTENANCE_EXCEPTION_REQUIRES_RUNNER: the exception may only run through the installed, enrolled owner-merge-runner"]
     return []
@@ -2149,7 +2191,6 @@ REASON_TABLE = {
     "OWNER_APPROVAL_STALE": (ASK, "owner_github_approval", "GITHUB_APPROVAL_REQUIREMENT"),
     "AWAITING_BOT_APPROVAL": (ASK, "owner_github_approval", "GITHUB_APPROVAL_REQUIREMENT"),
     "FORMAL_APPROVAL_REQUIRED": (ASK, "owner_github_approval", "GITHUB_APPROVAL_REQUIREMENT"),
-    "MAINTENANCE_EXCEPTION_NOT_EFFECTIVE": (ASK, "owner_github_approval", "GITHUB_APPROVAL_REQUIREMENT"),
     "MAINTENANCE_EXCEPTION_REQUIRES_RUNNER": (ASK, "owner_github_approval", "GITHUB_APPROVAL_REQUIREMENT"),
     "UNVERIFIED_AUTHOR": (ASK, "owner_review", "GITHUB_APPROVAL_REQUIREMENT"),
     "CHANGES_REQUESTED": (ASK, "author_addresses_review", "GITHUB_APPROVAL_REQUIREMENT"),
