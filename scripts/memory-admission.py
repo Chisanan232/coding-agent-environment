@@ -1006,10 +1006,14 @@ def save_astate(path, a):
 
 
 # ---- disk gate composition -------------------------------------------------------------------------------------------
-def disk_gate(weight, run=subprocess.run):
-    """Ask the EXISTING SPE-109 gate. Anything other than rc 0 refuses. Returns (admit, message)."""
+def disk_gate(weight, run=subprocess.run, job=None):
+    """Ask the EXISTING SPE-109 gate. Anything other than rc 0 refuses. Returns (admit, message).
+
+    `job` (ADR 0017 revision 20) is ["--class", NAME, "--", COMMAND...]: the disk gate itself proves the class from the command and
+    applies the host profile's disk floor; this gate only forwards it. The swap-growth floor below is deliberately NOT lowered."""
     try:
-        r = run([sys.executable, str(HERE / "disk-admission.py"), "check", "--weight", weight], capture_output=True, text=True, timeout=60)
+        r = run([sys.executable, str(HERE / "disk-admission.py"), "check", "--weight", weight, *(job or [])],
+                capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"disk gate unavailable: {type(exc).__name__}"
     msg = (r.stdout or r.stderr or "").strip().splitlines()
@@ -1055,7 +1059,7 @@ def read_lane_cap():
 
 
 # ---- CLI -------------------------------------------------------------------------------------------------------------
-def assess(weight, window, state_path, memory_only, deps, critical=False):
+def assess(weight, window, state_path, memory_only, deps, critical=False, job=None):
     s1 = deps["sample"]()
     deps["sleep"](window)
     s2 = deps["sample"]()
@@ -1106,7 +1110,7 @@ def assess(weight, window, state_path, memory_only, deps, critical=False):
     verdict["memory"]["sched_lag_ms"] = m.get("sched_lag_ms")
     verdict["memory"]["swap_used_fraction"] = (m["swap"]["used"] / m["swap"]["total"]) if m.get("swap") and m["swap"]["total"] else None
     if not memory_only and weight:
-        ok, msg = deps["disk"](weight)
+        ok, msg = deps["disk"](weight, job=job) if job else deps["disk"](weight)
         verdict["disk_gate"] = {"admit": ok, "message": msg}
         if not ok:
             verdict["admit"] = False
@@ -1128,6 +1132,8 @@ def main(argv=None, deps=None):
     c.add_argument("--weight", required=True, choices=("heavy", "light"))
     c.add_argument("--memory-only", action="store_true")
     c.add_argument("--critical", action="store_true", help="declare this task critical (the only heavy task admitted in mode high-pressure)")
+    c.add_argument("--class", dest="workload_class", help="heavy only: forwarded to the disk gate with the command after -- (its reduced disk floor needs that proof)")
+    c.add_argument("job", nargs=argparse.REMAINDER, help="-- COMMAND [ARG...] for --class")
     s = sub.add_parser("status")
     for p in (c, s):
         p.add_argument("--json", action="store_true")
@@ -1140,7 +1146,13 @@ def main(argv=None, deps=None):
         v.pop("admit")
         v["weight"] = None
     else:
-        v = assess(a.weight, window, a.state, a.memory_only, d, critical=a.critical)
+        job = None
+        if a.workload_class or a.job:
+            if not a.workload_class or a.weight != "heavy" or a.job[:1] != ["--"] or len(a.job) < 2:
+                print("REFUSE invalid-request: --class is for --weight heavy and needs -- COMMAND after the options")
+                return REFUSE_RC
+            job = ["--class", a.workload_class, *a.job]
+        v = assess(a.weight, window, a.state, a.memory_only, d, critical=a.critical, job=job)
     if a.json:
         print(json.dumps(v, indent=1))
     else:
