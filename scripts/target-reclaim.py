@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""Bounded reclaim of whole per-ticket-worktree Cargo `target/` directories (HORO-2959).
+
+  target-reclaim.py plan   [--root DIR] [--min-idle-hours H] [--exclude NAME ...] [--exclude-file F] [--allow-squash --pr-proof F]
+  target-reclaim.py apply  --authorization-id ID --cap-gib G [--target-free-gib G] [plan options]
+  target-reclaim.py status --authorization-id ID
+
+Scope is regenerable build output only: the directory named `target` that sits directly in a git worktree root under --root.
+Never the shared target, never `.cargo/private-target-*`, never a `.ca-keep` target, never a symlink, never anything whose
+path (below and including the root's own name) looks like evidence/qa/release/credential, never outside --root. Repositories that
+squash-merge (path matches --squash-pattern) are refused unless --allow-squash is given with --pr-proof naming a MERGED state at the
+exact current HEAD, because ancestry proves nothing there.
+
+Every entry is revalidated immediately before its deletion and every check fails closed (timeout, unreadable queue, scan error).
+Deletion is `cargo clean --manifest-path <wt>/Cargo.toml --target-dir <wt>/target`, never rm -rf.
+
+`apply` needs an owner-written authorization marker `target-reclaim-consumed-<id>.json` ({"authorization_id", "cap_gib", "started"})
+next to the ledger; without it nothing is deleted. The marker's cap is authoritative and --cap-gib must equal it. The append-only
+ledger `target-reclaim-<id>.jsonl` (0600, dir 0700, flock + fsync) records a `reserved` charge BEFORE deleting and finalizes it to
+max(estimate, measured free-space delta) afterwards; a crashed run leaves its reservation counted in full. A whole directory is never
+partially deleted, so an entry larger than the remaining cap is skipped. Nothing here runs automatically.
+
+All process, clock, uid and free-space access goes through `Runner`; tests inject a subclass through main(argv, runner=...). There is
+no environment-variable test hook, so the command line never honors one. Output is JSON lines and carries no secrets or command lines."""
+import argparse
+import contextlib
+import datetime
+import fcntl
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+
+GIB = 2 ** 30
+MIN_REMAINING = GIB
+FREE_DROP_LIMIT = 2 * GIB
+TERMINAL_QUEUE = ('RELEASED', 'CANCELLED', 'EXPIRED')
+BASE_REFS = ('origin/main', 'origin/master')
+PROTECTED_RE = re.compile(r'evidence|release|credential|(^|[-_.])qa([-_.]|$)', re.I)
+SHARED_NAMES = ('.cargo', 'shared-target')
+DEFAULT_SQUASH_PATTERN = r'agent-assembly|aasm'
+BUILD_TOOLS = ('cargo', 'rustc', 'rustdoc', 'rustup', 'clippy-driver', 'cargo-clippy')
+SKIP_DIRS = ('target', '.git', 'node_modules', '.venv')
+DATA_VOLUME = '/System/Volumes/Data'
+ADMISSION = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'disk-admission.py')
+DEFAULT_ROOT = '~/Bryant-Developments'
+DEFAULT_LEDGER_DIR = '~/.cache/coding-agent-environment/reclaim'
+ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
+
+
+class RunError(Exception):
+    """A command timed out or could not start; callers treat it as 'unknown' and fail closed."""
+
+
+class Refused(Exception):
+    pass
+
+
+class Runner:
+    def run(self, argv, timeout):
+        env = dict(os.environ, GIT_OPTIONAL_LOCKS='0')  # `git status` must not refresh the index mtime we use as the idle clock
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, env=env)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            raise RunError(type(exc).__name__)
+        return r.returncode, r.stdout, r.stderr
+
+    def free_bytes(self):
+        rc, out, _ = self.run(['/bin/df', '-k', DATA_VOLUME], 30)
+        if rc != 0:
+            raise RunError('df')
+        return int(out.strip().split('\n')[1].split()[3]) * 1024
+
+    def now(self):
+        return time.time()
+
+    def uid(self):
+        return os.getuid()
+
+    def sleep(self, seconds):
+        time.sleep(seconds)
+
+
+def emit(rec):
+    print(json.dumps(rec, sort_keys=True), flush=True)
+
+
+def iso(ts):
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def within(path, parent):
+    return path == parent or path.startswith(parent.rstrip(os.sep) + os.sep)
+
+
+# ---------------------------------------------------------------- ledger
+class Ledger:
+    def __init__(self, directory, auth_id, cap_bytes, runner):
+        self.dir = directory
+        self.id = auth_id
+        self.cap = cap_bytes
+        self.runner = runner
+        self.path = os.path.join(directory, 'target-reclaim-%s.jsonl' % auth_id)
+        self.fd = None
+
+    @staticmethod
+    def check_dir(directory, create):
+        if create:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+        st = os.lstat(directory)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise Refused('ledger-dir-unsafe')
+
+    def open(self):
+        self.check_dir(self.dir, True)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        with self._lock():
+            records = self._read()
+            if not records:
+                self._append({'kind': 'opened', 'authorization_id': self.id, 'cap_bytes': self.cap})
+            elif records[0].get('kind') != 'opened' or records[0].get('cap_bytes') != self.cap:
+                raise Refused('cap-mismatch')
+
+    @contextlib.contextmanager
+    def _lock(self):
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+
+    def _read(self):
+        data = b''
+        off = 0
+        while True:
+            chunk = os.pread(self.fd, 1 << 20, off)
+            if not chunk:
+                break
+            data += chunk
+            off += len(chunk)
+        try:
+            return [json.loads(line) for line in data.decode().splitlines() if line.strip()]
+        except ValueError:
+            raise Refused('ledger-corrupt')
+
+    def _append(self, rec):
+        rec = dict(rec, at=iso(self.runner.now()))
+        os.write(self.fd, (json.dumps(rec, sort_keys=True) + '\n').encode())
+        os.fsync(self.fd)
+
+    @staticmethod
+    def totals(records):
+        reserved, final = {}, {}
+        for r in records:
+            if r.get('kind') == 'reserved':
+                reserved[r['rid']] = r['bytes']
+            elif r.get('kind') == 'final':
+                final[r['rid']] = r['bytes']
+        used = sum(final.get(rid, b) for rid, b in reserved.items())
+        open_bytes = sum(b for rid, b in reserved.items() if rid not in final)
+        return {'used_bytes': used, 'open_reserved_bytes': open_bytes, 'finalized_bytes': sum(final.get(rid, 0) for rid in reserved if rid in final),
+                'reservations': len(reserved)}
+
+    def remaining(self):
+        with self._lock():
+            return self.cap - self.totals(self._read())['used_bytes']
+
+    def reserve(self, path, est):
+        """Durably charge min(est, remaining) before any deletion; None when the whole directory does not fit."""
+        with self._lock():
+            records = self._read()
+            remaining = self.cap - self.totals(records)['used_bytes']
+            if remaining < MIN_REMAINING or est > remaining:
+                return None
+            rid = 'r%d' % (sum(1 for r in records if r.get('kind') == 'reserved') + 1)
+            self._append({'kind': 'reserved', 'rid': rid, 'path': path, 'bytes': min(est, remaining)})
+            return rid
+
+    def finalize(self, rid, charged, detail):
+        with self._lock():
+            self._append(dict(detail, kind='final', rid=rid, bytes=charged))
+
+    def note(self, rec):
+        with self._lock():
+            self._append(rec)
+
+    def summary(self):
+        with self._lock():
+            t = self.totals(self._read())
+        t['cap_bytes'] = self.cap
+        t['remaining_bytes'] = self.cap - t['used_bytes']
+        return t
+
+
+def read_marker(directory, auth_id, cap_gib):
+    path = os.path.join(directory, 'target-reclaim-consumed-%s.json' % auth_id)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        raise Refused('authorization-marker-missing')
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise Refused('authorization-marker-unsafe')
+    try:
+        with open(path) as f:
+            m = json.load(f)
+        cap = float(m['cap_gib'])
+    except (OSError, ValueError, KeyError, TypeError):
+        raise Refused('authorization-marker-invalid')
+    if m.get('authorization_id') != auth_id or not m.get('started') or cap <= 0:
+        raise Refused('authorization-marker-invalid')
+    if abs(cap - cap_gib) > 1e-9:
+        raise Refused('cap-differs-from-marker')
+    return int(cap * GIB)
+
+
+# ---------------------------------------------------------------- discovery and eligibility
+def discover(root, max_depth):
+    """Yield (worktree, target) for every `target` directly inside a directory that has a `.git`."""
+    stack = [(root, 0)]
+    while stack:
+        d, depth = stack.pop()
+        try:
+            entries = {e.name: e for e in os.scandir(d)}
+        except OSError:
+            continue
+        if '.git' in entries and 'target' in entries:
+            yield d, os.path.join(d, 'target')
+        if depth >= max_depth:
+            continue
+        for name, e in sorted(entries.items()):
+            if name not in SKIP_DIRS and e.is_dir(follow_symlinks=False):
+                stack.append((e.path, depth + 1))
+
+
+class Checker:
+    def __init__(self, runner, a):
+        self.r = runner
+        self.root = os.path.realpath(os.path.expanduser(a.root))
+        self.min_idle = a.min_idle_hours
+        self.exclude = set(a.exclude or [])
+        if a.exclude_file:
+            with open(a.exclude_file) as f:
+                self.exclude |= {x.strip() for x in f if x.strip() and not x.startswith('#')}
+        self.squash = re.compile(a.squash_pattern, re.I)
+        self.allow_squash = a.allow_squash
+        self.proof = {}
+        if a.pr_proof:
+            with open(a.pr_proof) as f:
+                self.proof = json.load(f)
+        self.timeouts = {'git': 60, 'find': a.find_timeout, 'lsof': a.lsof_timeout, 'ps': 30, 'queue': 60}
+
+    def git(self, wt, *args):
+        return self.r.run(['git', '-C', wt] + list(args), self.timeouts['git'])
+
+    def queued(self):
+        rc, out, _ = self.r.run([sys.executable, ADMISSION, 'queue', 'status', '--json'], self.timeouts['queue'])
+        if rc != 0:
+            raise RunError('queue')
+        try:
+            entries = json.loads(out)['entries']
+            return [os.path.realpath(e['worktree']) for e in entries if e.get('state') not in TERMINAL_QUEUE and e.get('worktree')]
+        except (ValueError, KeyError, TypeError):
+            raise RunError('queue-parse')
+
+    def build_running(self, wt):
+        """True when a cargo/rustc process has its cwd in, or an argument naming a path in, the worktree (path-boundary match)."""
+        rc, out, _ = self.r.run(['/usr/sbin/lsof', '-w', '-a', '-d', 'cwd', '-c', 'cargo', '-c', 'rustc', '-Fpn'], self.timeouts['lsof'])
+        if rc not in (0, 1):
+            raise RunError('lsof-cwd')
+        for line in out.splitlines():
+            if line.startswith('n') and within(os.path.realpath(line[1:]), wt):
+                return True
+        rc, out, _ = self.r.run(['ps', '-axo', 'command='], self.timeouts['ps'])
+        if rc != 0:
+            raise RunError('ps')
+        for line in out.splitlines():
+            tokens = line.split()
+            if not tokens or os.path.basename(tokens[0]) not in BUILD_TOOLS:
+                continue
+            for tok in tokens[1:]:
+                for cand in (tok, tok.split('=', 1)[-1]):
+                    if cand.startswith('/') and within(os.path.normpath(cand), wt):
+                        return True
+        return False
+
+    def check(self, wt, target):
+        """Return (reason, detail). reason None means eligible; detail carries idle_hours."""
+        r = self.r
+        try:
+            if os.path.islink(wt) or os.path.islink(target) or not os.path.isdir(target):
+                return 'symlink-or-missing', {}
+            real_wt, real_t = os.path.realpath(wt), os.path.realpath(target)
+            if real_t != os.path.join(real_wt, 'target') or real_wt != os.path.abspath(wt):
+                return 'symlink-or-missing', {}
+            if not within(real_t, self.root) or real_t == self.root:
+                return 'outside-root', {}
+            parts = os.path.relpath(real_t, os.path.dirname(self.root)).split(os.sep)
+            if any(p in SHARED_NAMES or p.startswith('private-target') for p in parts):
+                return 'shared-target', {}
+            if any(PROTECTED_RE.search(p) for p in parts):
+                return 'protected-name', {}
+            if os.path.basename(real_wt) in self.exclude:
+                return 'excluded-by-owner', {}
+            if os.path.exists(os.path.join(real_t, '.ca-keep')):
+                return 'keep-marker', {}
+            if os.lstat(real_t).st_uid != r.uid():
+                return 'foreign-owner', {}
+            if not os.path.isfile(os.path.join(real_wt, 'Cargo.toml')):
+                return 'no-manifest', {}
+            rc, top, _ = self.git(real_wt, 'rev-parse', '--show-toplevel')
+            if rc != 0 or os.path.realpath(top.strip()) != real_wt:
+                return 'not-worktree-root', {}
+            rc, gd, _ = self.git(real_wt, 'rev-parse', '--absolute-git-dir')
+            if rc != 0:
+                return 'git-error', {}
+            ages = [r.now() - os.stat(os.path.join(gd.strip(), f)).st_mtime for f in ('HEAD', 'index') if os.path.exists(os.path.join(gd.strip(), f))]
+            if not ages:
+                return 'git-error', {}
+            idle = min(ages) / 3600  # before any command that could touch the index
+            detail = {'idle_hours': round(idle, 1)}
+            if idle < self.min_idle:
+                return 'git-active', detail
+            rc, head, _ = self.git(real_wt, 'rev-parse', 'HEAD')
+            if rc != 0:
+                return 'git-error', detail
+            if any(self.squash.search(p) for p in parts):
+                p = self.proof.get(os.path.basename(real_wt)) if self.allow_squash else None
+                if not (isinstance(p, dict) and p.get('state') == 'MERGED' and p.get('head_sha') == head.strip()):
+                    return 'squash-repo-no-proof', detail
+            else:
+                base = next((b for b in BASE_REFS if self.git(real_wt, 'rev-parse', '--verify', '-q', b)[0] == 0), None)
+                if base is None:
+                    return 'no-base-ref', detail
+                if self.git(real_wt, 'merge-base', '--is-ancestor', 'HEAD', base)[0] != 0:
+                    return 'not-merged', detail
+            rc, status, _ = self.git(real_wt, 'status', '--porcelain', '--untracked-files=no')
+            if rc != 0:
+                return 'git-error', detail
+            if status.strip():
+                return 'dirty', detail
+            if any(within(q, real_wt) for q in self.queued()):
+                return 'queued-dependency', detail
+            rc, out, _ = r.run(['find', real_t, '-type', 'f', '-mmin', '-%d' % max(1, int(self.min_idle * 60)), '-print', '-quit'], self.timeouts['find'])
+            if rc != 0:
+                return 'scan-error', detail
+            if out.strip():
+                return 'recent-write', detail
+            rc, out, _ = r.run(['/usr/sbin/lsof', '-w', '+D', real_t], self.timeouts['lsof'])
+            if rc not in (0, 1):
+                return 'scan-error', detail
+            if out.strip():
+                return 'open-handle', detail
+            if self.build_running(real_wt):
+                return 'build-running', detail
+            return None, detail
+        except RunError as exc:
+            return 'scan-error' if str(exc) != 'queue' and str(exc) != 'queue-parse' else 'queue-unreadable', {}
+        except OSError:
+            return 'scan-error', {}
+
+    def size(self, target, timeout):
+        try:
+            rc, out, _ = self.r.run(['du', '-sk', target], timeout)
+            return int(out.split()[0]) * 1024 if rc == 0 else None
+        except (RunError, ValueError, IndexError):
+            return None
+
+
+# ---------------------------------------------------------------- commands
+def candidates(chk, a):
+    found = list(discover(chk.root, a.max_depth))
+    found.sort(key=lambda c: os.lstat(c[1]).st_mtime if os.path.lexists(c[1]) else 0)  # oldest build output first
+    return found
+
+
+def cmd_plan(a, runner):
+    chk = Checker(runner, a)
+    total = n = 0
+    for wt, target in candidates(chk, a):
+        reason, detail = chk.check(wt, target)
+        if reason:
+            emit(dict(detail, kind='skip', path=target, reason=reason))
+            continue
+        est = chk.size(target, a.du_timeout)
+        if est is None:
+            emit(dict(detail, kind='skip', path=target, reason='size-unknown'))
+            continue
+        total += est
+        n += 1
+        emit(dict(detail, kind='entry', path=target, wt=wt, est_bytes=est, action='would-delete'))
+    emit({'kind': 'summary', 'command': 'plan', 'entries': n, 'est_bytes': total, 'deleted': 0})
+    return 0
+
+
+def cmd_apply(a, runner):
+    if not ID_RE.match(a.authorization_id):
+        raise Refused('bad-authorization-id')
+    directory = os.path.expanduser(a.ledger_dir)
+    Ledger.check_dir(directory, True)
+    cap = read_marker(directory, a.authorization_id, a.cap_gib)
+    ledger = Ledger(directory, a.authorization_id, cap, runner)
+    run_lock = os.open(os.path.join(directory, 'target-reclaim-%s.lock' % a.authorization_id), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise Refused('another-apply-running')
+    ledger.open()
+    if ledger.remaining() < MIN_REMAINING:
+        raise Refused('remaining-below-1gib')
+    chk = Checker(runner, a)
+    stopped, deleted, freed = None, 0, 0
+    for wt, target in candidates(chk, a):
+        free_before = runner.free_bytes()
+        if a.target_free_gib is not None and free_before >= a.target_free_gib * GIB:
+            stopped = 'target-free-reached'
+            break
+        if ledger.remaining() < MIN_REMAINING:
+            stopped = 'cap-reached'
+            break
+        reason, detail = chk.check(wt, target)  # revalidated now, immediately before deletion
+        if reason:
+            ledger.note({'kind': 'skipped', 'path': target, 'reason': reason})
+            emit(dict(detail, kind='skip', path=target, reason=reason))
+            continue
+        est = chk.size(target, a.du_timeout)
+        if est is None:
+            ledger.note({'kind': 'skipped', 'path': target, 'reason': 'size-unknown'})
+            emit({'kind': 'skip', 'path': target, 'reason': 'size-unknown'})
+            continue
+        rid = ledger.reserve(target, est)
+        if rid is None:
+            ledger.note({'kind': 'skipped', 'path': target, 'reason': 'exceeds-remaining-cap'})
+            emit({'kind': 'skip', 'path': target, 'reason': 'exceeds-remaining-cap', 'est_bytes': est})
+            continue
+        free_before = runner.free_bytes()  # the delta window opens only after the last check and the reservation
+        try:
+            rc, _, err = runner.run(['cargo', 'clean', '--manifest-path', os.path.join(wt, 'Cargo.toml'), '--target-dir', target], a.clean_timeout)
+        except RunError as exc:
+            rc, err = -1, str(exc)
+        runner.sleep(a.settle_seconds)
+        try:
+            free_after = runner.free_bytes()
+        except RunError:
+            free_after = free_before
+        present = os.path.lexists(target)
+        measured = max(0, free_after - free_before)
+        charged = max(est, measured)
+        rec = {'path': target, 'rc': rc, 'est_bytes': est, 'measured_bytes': measured, 'free_before_bytes': free_before,
+               'free_after_bytes': free_after, 'still_present': present}
+        ledger.finalize(rid, charged, rec)
+        emit(dict(rec, kind='deleted' if rc == 0 and not present else 'failed', charged_bytes=charged))
+        if rc != 0 or present:
+            stopped = 'deletion-failed'
+            break
+        deleted += 1
+        freed += measured
+        if free_after < free_before - FREE_DROP_LIMIT:
+            stopped = 'free-space-inconsistent'
+            break
+    summary = dict(ledger.summary(), kind='summary', command='apply', deleted=deleted, measured_freed_bytes=freed, stopped=stopped or 'candidates-exhausted')
+    emit(summary)
+    return 1 if stopped in ('deletion-failed', 'free-space-inconsistent') else 0
+
+
+def cmd_status(a, runner):
+    if not ID_RE.match(a.authorization_id):
+        raise Refused('bad-authorization-id')
+    directory = os.path.expanduser(a.ledger_dir)
+    marker = os.path.exists(os.path.join(directory, 'target-reclaim-consumed-%s.json' % a.authorization_id))
+    path = os.path.join(directory, 'target-reclaim-%s.jsonl' % a.authorization_id)
+    if not os.path.exists(path):
+        emit({'kind': 'status', 'authorization_id': a.authorization_id, 'ledger_exists': False, 'marker_present': marker})
+        return 0
+    Ledger.check_dir(directory, False)
+    ledger = Ledger(directory, a.authorization_id, 0, runner)
+    ledger.fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW)
+    with ledger._lock():
+        records = ledger._read()
+    t = Ledger.totals(records)
+    cap = records[0].get('cap_bytes', 0) if records else 0
+    emit(dict(t, kind='status', authorization_id=a.authorization_id, ledger_exists=True, marker_present=marker, cap_bytes=cap,
+              remaining_bytes=cap - t['used_bytes'], skipped=sum(1 for r in records if r.get('kind') == 'skipped')))
+    return 0
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    sub = p.add_subparsers(dest='cmd', required=True)
+    for name in ('plan', 'apply'):
+        s = sub.add_parser(name)
+        s.add_argument('--root', default=DEFAULT_ROOT)
+        s.add_argument('--max-depth', type=int, default=4)
+        s.add_argument('--min-idle-hours', type=float, default=72.0)
+        s.add_argument('--exclude', action='append', help='worktree basename to skip (repeatable)')
+        s.add_argument('--exclude-file')
+        s.add_argument('--allow-squash', action='store_true')
+        s.add_argument('--pr-proof', help='JSON {worktree basename: {"state": "MERGED", "head_sha": SHA}} for squash-merge repos')
+        s.add_argument('--squash-pattern', default=DEFAULT_SQUASH_PATTERN)
+        s.add_argument('--du-timeout', type=int, default=120)
+        s.add_argument('--find-timeout', type=int, default=120)
+        s.add_argument('--lsof-timeout', type=int, default=300)
+    s = sub.choices['apply']
+    s.add_argument('--authorization-id', required=True)
+    s.add_argument('--cap-gib', type=float, required=True)
+    s.add_argument('--target-free-gib', type=float)
+    s.add_argument('--ledger-dir', default=DEFAULT_LEDGER_DIR)
+    s.add_argument('--clean-timeout', type=int, default=1800)
+    s.add_argument('--settle-seconds', type=float, default=3.0)
+    s = sub.add_parser('status')
+    s.add_argument('--authorization-id', required=True)
+    s.add_argument('--ledger-dir', default=DEFAULT_LEDGER_DIR)
+    return p
+
+
+def main(argv=None, runner=None):
+    a = parser().parse_args(argv)
+    runner = runner or Runner()
+    try:
+        return {'plan': cmd_plan, 'apply': cmd_apply, 'status': cmd_status}[a.cmd](a, runner)
+    except Refused as exc:
+        emit({'kind': 'refused', 'reason': str(exc), 'deleted': 0})
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())
