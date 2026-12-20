@@ -2,6 +2,8 @@
 """target-reclaim (HORO-2959): synthetic worktrees only; every process, uid and free-space probe is injected through Runner."""
 from importlib.util import module_from_spec, spec_from_file_location
 import contextlib
+import shutil as _shutil
+import unittest.mock as mock
 import io
 import json
 import os
@@ -41,9 +43,17 @@ class FakeRunner(tr.Runner):
         self.plus_d_calls = 0
         self.open_after = 0
         self.free_error = False
+        self.on_plus_d = None
+        self.on_queue = None
+        self.queue_calls = 0
+        self.clean_leaves_empty = False
+        self.git_calls = []
+        self.dev = {}
 
     def run(self, argv, timeout, cwd=None, scrub_env=False, env_extra=None):
         exe = os.path.basename(argv[0])
+        if exe == 'git':
+            self.git_calls.append(list(argv))
         if exe == 'du' and self.after_du:
             self.after_du()
         if exe == 'lsof':
@@ -53,6 +63,8 @@ class FakeRunner(tr.Runner):
                 return 1, '', 'lsof: WARNING something'
             if '+D' in argv:
                 self.plus_d_calls += 1
+                if self.on_plus_d:
+                    self.on_plus_d(self.plus_d_calls)
                 if self.open_after and self.plus_d_calls > self.open_after:
                     return 0, 'cargo 1 u\n', ''
                 return (0, 'cargo 1 u\n', '') if self.open_paths else (1, '', '')
@@ -60,6 +72,9 @@ class FakeRunner(tr.Runner):
         if exe == 'ps':
             return 0, self.ps, ''
         if os.path.basename(argv[1]) == 'disk-admission.py':
+            self.queue_calls += 1
+            if self.on_queue:
+                self.on_queue(self.queue_calls)
             if self.queue_error:
                 return 3, '', 'boom'
             return 0, json.dumps({'entries': self.queue}), ''
@@ -69,6 +84,8 @@ class FakeRunner(tr.Runner):
             self.cleaned.append(target)
             if self.clean_removes and self.clean_rc == 0:
                 shutil.rmtree(target)
+                if self.clean_leaves_empty:
+                    os.mkdir(target)
             self.free += self.release
             return self.clean_rc, '', ''
         return super().run(argv, timeout, cwd, scrub_env, env_extra)
@@ -80,6 +97,9 @@ class FakeRunner(tr.Runner):
 
     def uid(self):
         return self.fake_uid
+
+    def device(self, path):
+        return self.dev.get(path, 1)
 
     def sleep(self, seconds):
         pass
@@ -293,10 +313,11 @@ class Apply(Base):
         self.runner.release = 3 * GIB
         rc, recs = self.run_tool(self.argv('apply'))
         self.assertEqual(rc, 0)
+        est = [r for r in recs if r['kind'] == 'deleted'][0]['est_bytes']
         self.assertFalse((wt / 'target').exists())
         self.assertEqual([r['kind'] for r in recs if r['kind'] == 'deleted'], ['deleted'])
         status = self.run_tool(['status', '--authorization-id', 'A1', '--ledger-dir', str(self.ledger_dir)])[1][0]
-        self.assertEqual(status['used_bytes'], 3 * GIB)
+        self.assertEqual(status['used_bytes'], 2 * est)      # measured 3 GiB is capped at twice the estimate
         self.assertEqual(status['open_reserved_bytes'], 0)
         ledger = self.ledger_dir / 'target-reclaim-A1.jsonl'
         self.assertEqual(oct(ledger.stat().st_mode & 0o777), '0o600')
@@ -519,7 +540,9 @@ class Hardening(Base):
         self.worktree('wt')
         self.runner.ps = '/Users/x/.cargo/bin/cargo build --manifest-path %s\n' % (self.root / 'wt' / 'Cargo.toml')
         self.assertEqual(self.reasons()['wt'], 'build-running')
-        self.runner.ps = '/bin/vim %s\n' % (self.root / 'wt' / 'Cargo.toml')
+        self.runner.ps = '/bin/vim %s\n' % (self.root / 'wt' / 'Cargo.toml')          # any process naming the worktree counts, not only cargo
+        self.assertEqual(self.reasons()['wt'], 'build-running')
+        self.runner.ps = '/bin/vim %s-x/Cargo.toml\n' % (self.root / 'wt')
         self.assertEqual(self.reasons()['wt'], 'ELIGIBLE')
 
     def test_queue_entry_without_worktree_fails_closed_and_overlap_is_two_way(self):
@@ -664,6 +687,150 @@ class Hardening(Base):
         path.write_text('garbage\n' + path.read_text())
         rc, recs = self.run_tool(self.argv('apply'))
         self.assertEqual((rc, recs[-1]['reason']), (2, 'ledger-corrupt'))
+
+
+REAL_TOP_LEVEL = ['.rustc_info.json', '.rustdoc_fingerprint.json', 'CACHEDIR.TAG', 'debug', 'doc']   # recorded from cargo build + cargo doc
+
+
+def top_level_names_of_real_build(tmp):
+    """Only names: a tiny crate built and documented offline into an explicit target dir; falls back to the recorded list."""
+    cargo = _shutil.which('cargo')
+    if not cargo:
+        return REAL_TOP_LEVEL
+    crate, target = Path(tmp) / 'crate', Path(tmp) / 'tgt'
+    (crate / 'src').mkdir(parents=True)
+    (crate / 'Cargo.toml').write_text('[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n')
+    (crate / 'src' / 'lib.rs').write_text('//! probe\npub fn f() {}\n')
+    env = {k: v for k, v in os.environ.items() if not k.startswith('CARGO_') and not k.startswith('RUSTC')}
+    try:
+        for args in (['build'], ['doc', '--no-deps']):
+            r = subprocess.run([cargo] + args + ['--offline', '--target-dir', str(target)], cwd=crate, env=env, capture_output=True, timeout=180)
+            if r.returncode != 0:
+                return REAL_TOP_LEVEL
+        return sorted(os.listdir(target))
+    except (OSError, subprocess.TimeoutExpired):
+        return REAL_TOP_LEVEL
+
+
+class Review2(Base):
+    def flip_on_second_probe(self, action):
+        self.runner.on_queue = lambda n: action() if n == 2 else None   # first queue read is the pre-reserve check, second opens the recheck
+
+    def run_flip(self, wt, action, reason):
+        self.marker()
+        self.flip_on_second_probe(action)
+        rc, recs = self.run_tool(self.argv('apply'))
+        self.assertEqual(self.runner.clean_calls, [], reason)
+        self.assertTrue((wt / 'target').is_dir())
+        self.assertIn(reason, [r.get('reason') for r in recs])
+        st = self.run_tool(['status', '--authorization-id', 'A1', '--ledger-dir', str(self.ledger_dir)])[1][0]
+        self.assertEqual(st['used_bytes'], 0)
+
+    def test_recheck_repeats_every_cheap_check(self):
+        for name, action, reason in (
+                ('keep', lambda w: (w / 'target' / '.ca-keep').write_text(''), 'keep-marker'),
+                ('rel', lambda w: (w / 'target' / 'release').mkdir(), 'contains-release-or-evidence'),
+                ('dirt', lambda w: (w / 'Cargo.toml').write_text('changed'), 'dirty'),
+                ('recent', lambda w: (w / 'target' / 'debug' / 'new').write_text('x'), 'recent-write')):
+            with self.subTest(name):
+                self.setUp()
+                wt = self.worktree('wt')
+                self.run_flip(wt, lambda: action(wt), reason)
+        with self.subTest('ps'):
+            self.setUp()
+            wt = self.worktree('wt')
+            self.run_flip(wt, lambda: setattr(self.runner, 'ps', 'anything %s/target/x\n' % wt), 'build-running')
+        with self.subTest('symlink'):
+            self.setUp()
+            wt = self.worktree('wt')
+
+            def swap():
+                shutil.rmtree(wt / 'target')
+                (wt / 'target').symlink_to(self.base)
+            self.marker()
+            self.flip_on_second_probe(swap)
+            self.run_tool(self.argv('apply'))
+            self.assertEqual(self.runner.clean_calls, [])
+
+    def test_whitespace_paths_skipped(self):
+        self.worktree('has space')
+        self.assertEqual(self.reasons()['has space'], 'unsafe-path')
+
+    def test_allowed_top_level_matches_real_cargo_output(self):
+        with tempfile.TemporaryDirectory(prefix='trt-') as tmp:
+            names = top_level_names_of_real_build(tmp)
+        wt = self.worktree('wt')
+        for n in names:
+            (wt / 'target' / n).mkdir(exist_ok=True) if n in ('debug', 'doc') else (wt / 'target' / n).write_text('x')
+            os.utime(wt / 'target' / n, (OLD, OLD))
+        self.assertEqual(self.reasons()['wt'], 'ELIGIBLE', names)
+
+    def test_child_env_drops_cargo_and_rustup_variables(self):
+        env = tr.Runner.child_env({'CARGO_HOME': 'a', 'CARGO_X': 'b', 'RUSTC_WRAPPER': 'c', 'RUSTUP_TOOLCHAIN': 'd', 'RUSTFLAGS': 'e',
+                                   'RUSTDOCFLAGS': 'f', 'HOME': '/h'}, True)
+        self.assertEqual(env, {'HOME': '/h', 'GIT_OPTIONAL_LOCKS': '0'})
+
+    def test_git_calls_disable_fsmonitor_and_hooks(self):
+        self.worktree('wt')
+        self.reasons()
+        calls = [c for c in self.runner.git_calls if c[c.index('-C') + 2:c.index('-C') + 3] != ['init']]
+        self.assertTrue(calls)
+        for c in calls:
+            self.assertIn('core.fsmonitor=false', c)
+            self.assertIn('core.hooksPath=/dev/null', c)
+
+    def test_non_dict_ledger_records_refused(self):
+        self.worktree('wt')
+        self.marker()
+        path = self.ledger_dir / 'target-reclaim-A1.jsonl'
+        head = json.dumps({'kind': 'opened', 'authorization_id': 'A1', 'cap_bytes': 10 * GIB})
+        for body in (head + '\n[1]\n', head + '\n5'):
+            path.write_text(body)
+            rc, recs = self.run_tool(self.argv('apply'))
+            self.assertEqual((rc, recs[-1]['reason']), (2, 'ledger-corrupt'))
+
+    def test_root_must_be_deep_not_home_and_on_data_device(self):
+        for root in ('/', '/tmp'):
+            rc, recs = self.run_tool(['plan', '--root', root])
+            self.assertEqual((rc, recs[-1]['reason']), (2, 'root-too-broad'), root)
+        with mock.patch.dict(os.environ, {'HOME': str(self.root)}):
+            rc, recs = self.run_tool(self.argv('plan'))
+            self.assertEqual(recs[-1]['reason'], 'root-too-broad')
+        self.worktree('wt')
+        self.marker()
+        self.runner.dev = {str(self.root): 2}
+        rc, recs = self.run_tool(self.argv('apply'))
+        self.assertEqual((rc, recs[-1]['reason']), (2, 'root-on-other-device'))
+        self.assertEqual(self.runner.clean_calls, [])
+
+    def test_empty_leftover_target_dir_counts_as_removed(self):
+        wt = self.worktree('wt')
+        self.marker()
+        self.runner.clean_leaves_empty = True
+        rc, recs = self.run_tool(self.argv('apply'))
+        self.assertEqual(rc, 0)
+        self.assertFalse([r for r in recs if r['kind'] == 'deleted'][0]['still_present'])
+
+
+@unittest.skipUnless(os.environ.get('TARGET_RECLAIM_REAL_CARGO'), 'opt-in: set TARGET_RECLAIM_REAL_CARGO=1 (read by this test file only, never by the tool)')
+class RealCargo(unittest.TestCase):
+    def test_real_cargo_clean_keeps_sources(self):
+        with tempfile.TemporaryDirectory(prefix='trt-') as tmp:
+            wt = Path(tmp).resolve() / 'wt'
+            (wt / 'src').mkdir(parents=True)
+            (wt / 'Cargo.toml').write_text('[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n')
+            (wt / 'Cargo.lock').write_text('version = 3\n')
+            (wt / 'src' / 'lib.rs').write_text('pub fn f() {}\n')
+            (wt / 'target' / 'debug').mkdir(parents=True)
+            (wt / 'target' / 'debug' / 'blob').write_bytes(b'x' * 1024)
+            cargo = tr.trusted_cargo(tr.DEFAULT_CARGO)
+            target = str(wt / 'target')
+            rc, out, err = tr.Runner().run(tr.clean_argv(cargo, str(wt), target, tr.toml_string(target)), 120, cwd=tmp, scrub_env=True,
+                                           env_extra={'RUSTUP_TOOLCHAIN': 'stable'})
+            self.assertEqual(rc, 0, err)
+            self.assertFalse((wt / 'target' / 'debug').exists())
+            for keep in ('Cargo.toml', 'Cargo.lock', 'src/lib.rs'):
+                self.assertTrue((wt / keep).exists(), keep)
 
 
 class CommandLine(unittest.TestCase):
