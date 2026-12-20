@@ -1338,7 +1338,7 @@ def _reserve(label, nbytes, pid, state_path, free_fn, now, token_fn, ttl, owner_
     now = now or datetime.now(timezone.utc)
     try:
         with state_lock(state_path):
-            own = declared or _own_declaration(state_path, label)   # a refresh without a declaration keeps its recorded floor proof
+            own = declared or _own_declaration(state_path, label, pid, token_fn)   # only this very process's own record: pid and start token must match
             cand_floor = record_floor(own)
             result = _evaluate_locked('heavy', state_path, free_fn, now, cand_floor if cand_floor < HEAVY_FLOOR else None)
             if not result['admit']:
@@ -1382,6 +1382,8 @@ def _reserve(label, nbytes, pid, state_path, free_fn, now, token_fn, ttl, owner_
                 declared = _declared_fields(same[0])   # a refresh without a declaration keeps what the job declared before
             if same and same[0].get('workload') is not None:
                 workload = merge_workload(same[0]['workload'], workload)   # a refresh must not forget reparented members
+            if not declared and not same:
+                own = {}   # no live holder with this identity: a leftover file under the label proves nothing
             lanes = lanes_for(result['tier'], result['latch'], declared or own)
             reserved = sum(r['bytes'] for r in others) + sum(e['bytes'] for e in orphans)
             in_use = len(others) + len(orphans)
@@ -1424,13 +1426,16 @@ def _reserve(label, nbytes, pid, state_path, free_fn, now, token_fn, ttl, owner_
         return _refusal('state-unwritable: %s' % exc)
 
 
-def _own_declaration(state_path, label):
-    """The declared fields of this label's existing reservation, or {} (read-only; any problem means no recorded declaration)."""
+def _own_declaration(state_path, label, pid, token_fn):
+    """The declared fields of this label's existing reservation when it belongs to THIS process (same pid and start token), else {}.
+    A leftover file of an exited holder, or of another process, never lends its floor proof (read-only; any problem means {})."""
     try:
         record = _read_reservation(reservations_dir(state_path) / (label + '.json'))
-    except (OSError, ValueError, AttributeError, TypeError):
+        if record.get('pid') != pid or record.get('start_token') != token_fn(pid):
+            return {}
+    except (OSError, ValueError, AttributeError, TypeError, ReservationError):
         return {}
-    return _declared_fields(record) if isinstance(record, dict) else {}
+    return _declared_fields(record)
 
 
 def release(label, state_path, free_fn=read_free_bytes):
