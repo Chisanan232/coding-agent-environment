@@ -923,8 +923,10 @@ class RealRunnerHermetic(Base):
         child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)', '%s/marker' % sibling])
         self.addCleanup(child.wait)
         self.addCleanup(child.terminate)
-        time.sleep(0.5)
         chk = self.checker()
+        deadline = time.monotonic() + 10      # a loaded host can take longer than a fixed sleep to start the interpreter
+        while not chk.build_running(str(sibling)) and time.monotonic() < deadline:
+            time.sleep(0.1)
         self.assertFalse(chk.build_running(str(wt)))              # `wt` must not match `wt-sibling`
         self.assertTrue(chk.build_running(str(sibling)))
 
