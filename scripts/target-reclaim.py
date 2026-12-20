@@ -406,7 +406,17 @@ def cmd_apply(a, runner):
     try:
         fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        os.close(run_lock)
         raise Refused('another-apply-running')
+    try:
+        return _apply_locked(a, runner, ledger)
+    finally:
+        os.close(run_lock)
+        if ledger.fd is not None:
+            os.close(ledger.fd)
+
+
+def _apply_locked(a, runner, ledger):
     ledger.open()
     if ledger.remaining() < MIN_REMAINING:
         raise Refused('remaining-below-1gib')
