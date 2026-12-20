@@ -40,7 +40,7 @@ GIB = 2 ** 30
 MIN_REMAINING = GIB
 FREE_DROP_LIMIT = 2 * GIB
 TERMINAL_QUEUE = ('RELEASED', 'CANCELLED', 'EXPIRED')
-BASE_REFS = ('origin/main', 'origin/master')
+BASE_REFS = ('origin/main', 'origin/master', 'remote/main', 'remote/master')
 PROTECTED_RE = re.compile(r'evidence|release|credential|(^|[-_.])qa([-_.]|$)', re.I)
 SHARED_NAMES = ('.cargo', 'shared-target')
 ALLOWED_TOP = ('debug', 'doc', 'tmp', '.rustc_info.json', 'CACHEDIR.TAG', '.fingerprint', '.future-incompat-report.json', '.metadata_never_index')
@@ -133,7 +133,7 @@ class Ledger:
         self.check_dir(self.dir, True)
         self.fd = os.open(self.path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         with self._lock():
-            records = self._read()
+            records = self._read(repair=True)
             if not records:
                 self._append({'kind': 'opened', 'authorization_id': self.id, 'cap_bytes': self.cap})
             elif records[0].get('kind') != 'opened' or records[0].get('cap_bytes') != self.cap:
@@ -147,7 +147,9 @@ class Ledger:
         finally:
             fcntl.flock(self.fd, fcntl.LOCK_UN)
 
-    def _read(self):
+    def _read(self, repair=False):
+        """A torn trailing line (a crash mid-append) is ignored, and cut off when `repair`; it never preceded a deletion because a
+        reservation is fsynced before cargo clean. Unparsable content anywhere else refuses the run."""
         data = b''
         off = 0
         while True:
@@ -156,8 +158,20 @@ class Ledger:
                 break
             data += chunk
             off += len(chunk)
+        lines = data.split(b'\n')
+        tail = lines.pop()  # empty when the file ends with a newline
         try:
-            return [json.loads(line) for line in data.decode().splitlines() if line.strip()]
+            records = [json.loads(line) for line in lines if line.strip()]
+            if tail.strip():
+                try:
+                    records.append(json.loads(tail))
+                    if repair:
+                        os.write(self.fd, b'\n')
+                except ValueError:
+                    if repair:
+                        os.ftruncate(self.fd, len(data) - len(tail))
+                    return records
+            return records
         except ValueError:
             raise Refused('ledger-corrupt')
 
@@ -282,10 +296,11 @@ class Checker:
         if not a.squash_pattern.strip() or self.squash.search(''):
             raise Refused('invalid-squash-pattern')
         self.allow_squash = a.allow_squash
+        self.allow_main = a.allow_main_checkout
         self.proof = {}
         if a.pr_proof:
             with open(a.pr_proof) as f:
-                self.proof = json.load(f)
+                self.proof = {os.path.realpath(k): v for k, v in json.load(f).items()}
         self.timeouts = {'git': 60, 'find': a.find_timeout, 'lsof': a.lsof_timeout, 'ps': 30, 'queue': 60}
 
     def git(self, wt, *args):
@@ -296,15 +311,17 @@ class Checker:
         if rc != 0:
             raise RunError('queue')
         try:
-            entries = json.loads(out)['entries']
-            return [os.path.realpath(e['worktree']) for e in entries if e.get('state') not in TERMINAL_QUEUE and e.get('worktree')]
-        except (ValueError, KeyError, TypeError):
+            live = [e for e in json.loads(out)['entries'] if e.get('state') not in TERMINAL_QUEUE]
+            if not all(isinstance(e.get('worktree'), str) and e['worktree'].startswith('/') for e in live):
+                raise ValueError('worktree')
+            return [os.path.realpath(e['worktree']) for e in live]
+        except (ValueError, KeyError, TypeError, AttributeError):
             raise RunError('queue-parse')
 
     def build_running(self, wt):
         """True when a cargo/rustc process has its cwd in, or an argument naming a path in, the worktree (path-boundary match)."""
-        rc, out, _ = self.r.run(['/usr/sbin/lsof', '-w', '-a', '-d', 'cwd', '-c', 'cargo', '-c', 'rustc', '-Fpn'], self.timeouts['lsof'])
-        if rc not in (0, 1):
+        rc, out, err = self.r.run(['/usr/sbin/lsof', '-w', '-a', '-d', 'cwd', '-c', 'cargo', '-c', 'rustc', '-Fpn'], self.timeouts['lsof'])
+        if rc not in (0, 1) or (rc == 1 and err.strip()):
             raise RunError('lsof-cwd')
         for line in out.splitlines():
             if line.startswith('n') and within(os.path.realpath(line[1:]), wt):
@@ -350,6 +367,8 @@ class Checker:
                     return 'contains-release-or-evidence', {}
             if not os.path.isfile(os.path.join(real_wt, 'Cargo.toml')):
                 return 'no-manifest', {}
+            if not self.allow_main and not os.path.isfile(os.path.join(real_wt, '.git')):
+                return 'main-checkout', {}
             rc, top, _ = self.git(real_wt, 'rev-parse', '--show-toplevel')
             if rc != 0 or os.path.realpath(top.strip()) != real_wt:
                 return 'not-worktree-root', {}
@@ -367,14 +386,14 @@ class Checker:
             if rc != 0:
                 return 'git-error', detail
             if any(self.squash.search(p) for p in parts):
-                p = self.proof.get(os.path.basename(real_wt)) if self.allow_squash else None
+                p = self.proof.get(real_wt) if self.allow_squash else None
                 if not (isinstance(p, dict) and p.get('state') == 'MERGED' and p.get('head_sha') == head.strip()):
                     return 'squash-repo-no-proof', detail
             else:
-                base = next((b for b in BASE_REFS if self.git(real_wt, 'rev-parse', '--verify', '-q', b)[0] == 0), None)
-                if base is None:
+                bases = [b for b in BASE_REFS if self.git(real_wt, 'rev-parse', '--verify', '-q', b)[0] == 0]
+                if not bases:
                     return 'no-base-ref', detail
-                if self.git(real_wt, 'merge-base', '--is-ancestor', 'HEAD', base)[0] != 0:
+                if not any(self.git(real_wt, 'merge-base', '--is-ancestor', 'HEAD', b)[0] == 0 for b in bases):
                     return 'not-merged', detail
             rc, status, _ = self.git(real_wt, 'status', '--porcelain', '--untracked-files=no')
             if rc != 0:
@@ -388,8 +407,8 @@ class Checker:
                 return 'scan-error', detail
             if out.strip():
                 return 'recent-write', detail
-            rc, out, _ = r.run(['/usr/sbin/lsof', '-w', '+D', real_t], self.timeouts['lsof'])
-            if rc not in (0, 1):
+            rc, out, err = r.run(['/usr/sbin/lsof', '-w', '+D', real_t], self.timeouts['lsof'])
+            if rc not in (0, 1) or (rc == 1 and err.strip()):
                 return 'scan-error', detail
             if out.strip():
                 return 'open-handle', detail
@@ -590,7 +609,8 @@ def parser():
         s.add_argument('--exclude-file')
         s.add_argument('--include-release', action='store_true', help='allow non-debug target contents; apply also needs allow_release in the marker')
         s.add_argument('--allow-squash', action='store_true')
-        s.add_argument('--pr-proof', help='JSON {worktree basename: {"state": "MERGED", "head_sha": SHA}} for squash-merge repos')
+        s.add_argument('--allow-main-checkout', action='store_true', help='also accept a repository root whose .git is a directory')
+        s.add_argument('--pr-proof', help='JSON {worktree path: {"state": "MERGED", "head_sha": SHA}} for squash-merge repos')
         s.add_argument('--squash-pattern', default=DEFAULT_SQUASH_PATTERN)
         s.add_argument('--du-timeout', type=int, default=120)
         s.add_argument('--find-timeout', type=int, default=120)
