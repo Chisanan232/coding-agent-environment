@@ -64,19 +64,30 @@ class Refused(Exception):
 
 
 class Runner:
-    def run(self, argv, timeout):
-        env = dict(os.environ, GIT_OPTIONAL_LOCKS='0')  # `git status` must not refresh the index mtime we use as the idle clock
+    @staticmethod
+    def child_env(environ, scrub):
+        """git must not refresh the index mtime we use as the idle clock; a build clean must not inherit cargo/rustc configuration."""
+        env = {k: v for k, v in environ.items()
+               if not (scrub and (k.startswith('CARGO_') or k.startswith('RUSTC') or k in ('RUSTFLAGS', 'RUSTDOCFLAGS', 'RUSTUP_TOOLCHAIN')))}
+        env['GIT_OPTIONAL_LOCKS'] = '0'
+        return env
+
+    def run(self, argv, timeout, cwd=None, scrub_env=False):
         try:
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, env=env)
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, cwd=cwd,
+                               env=self.child_env(os.environ, scrub_env))
         except (subprocess.TimeoutExpired, OSError) as exc:
             raise RunError(type(exc).__name__)
         return r.returncode, r.stdout, r.stderr
 
     def free_bytes(self):
-        rc, out, _ = self.run(['/bin/df', '-k', DATA_VOLUME], 30)
-        if rc != 0:
+        rc, out, _ = self.run(['/bin/df', '-kP', DATA_VOLUME], 30)
+        try:
+            if rc != 0:
+                raise ValueError
+            return int(out.strip().split('\n')[1].split()[3]) * 1024
+        except (ValueError, IndexError):
             raise RunError('df')
-        return int(out.strip().split('\n')[1].split()[3]) * 1024
 
     def now(self):
         return time.time()
@@ -370,7 +381,7 @@ class Checker:
                 return 'git-error', detail
             if status.strip():
                 return 'dirty', detail
-            if any(within(q, real_wt) for q in self.queued()):
+            if any(self.match_queue(q, real_wt) for q in self.queued()):
                 return 'queued-dependency', detail
             rc, out, _ = r.run(['find', real_t, '-type', 'f', '-mmin', '-%d' % max(1, int(self.min_idle * 60)), '-print', '-quit'], self.timeouts['find'])
             if rc != 0:
@@ -389,6 +400,30 @@ class Checker:
             return 'scan-error' if str(exc) != 'queue' and str(exc) != 'queue-parse' else 'queue-unreadable', {}
         except OSError:
             return 'scan-error', {}
+
+    def recheck(self, wt, target):
+        """Liveness and identity probes repeated immediately before deletion; returns a reason or None."""
+        try:
+            if os.path.islink(wt) or os.path.islink(target) or os.path.realpath(target) != os.path.join(os.path.realpath(wt), 'target') \
+                    or not os.path.isdir(target):
+                return 'symlink-or-missing'
+            real_wt, real_t = os.path.realpath(wt), os.path.realpath(target)
+            if any(self.match_queue(q, real_wt) for q in self.queued()):
+                return 'queued-dependency'
+            rc, out, err = self.r.run(['/usr/sbin/lsof', '-w', '+D', real_t], self.timeouts['lsof'])
+            if rc not in (0, 1) or (rc == 1 and err.strip()):
+                return 'scan-error'
+            if out.strip():
+                return 'open-handle'
+            return 'build-running' if self.build_running(real_wt) else None
+        except RunError as exc:
+            return 'queue-unreadable' if str(exc).startswith('queue') else 'scan-error'
+        except OSError:
+            return 'scan-error'
+
+    @staticmethod
+    def match_queue(q, real_wt):
+        return within(real_wt, q) or within(q, real_wt)
 
     def size(self, target, timeout):
         try:
@@ -424,6 +459,11 @@ def cmd_plan(a, runner):
     return 0
 
 
+def skip(ledger, target, reason, detail=None):
+    ledger.note({'kind': 'skipped', 'path': target, 'reason': reason})
+    emit(dict(detail or {}, kind='skip', path=target, reason=reason))
+
+
 def cmd_apply(a, runner):
     if not ID_RE.match(a.authorization_id):
         raise Refused('bad-authorization-id')
@@ -454,31 +494,42 @@ def _apply_locked(a, runner, ledger, marker):
     chk = Checker(runner, a, release_ok=a.include_release and marker['allow_release'], min_idle_floor=marker['min_idle_hours'])
     stopped, deleted, freed = None, 0, 0
     for wt, target in candidates(chk, a):
-        free_before = runner.free_bytes()
+        try:
+            free_before = runner.free_bytes()
+        except RunError:
+            stopped = 'free-space-unreadable'
+            break
         if a.target_free_gib is not None and free_before >= a.target_free_gib * GIB:
             stopped = 'target-free-reached'
             break
         if ledger.remaining() < MIN_REMAINING:
             stopped = 'cap-reached'
             break
-        reason, detail = chk.check(wt, target)  # revalidated now, immediately before deletion
-        if reason:
-            ledger.note({'kind': 'skipped', 'path': target, 'reason': reason})
-            emit(dict(detail, kind='skip', path=target, reason=reason))
-            continue
-        est = chk.size(target, a.du_timeout)
+        est = chk.size(target, a.du_timeout)  # slow step first, so the liveness window below is as short as possible
         if est is None:
-            ledger.note({'kind': 'skipped', 'path': target, 'reason': 'size-unknown'})
-            emit({'kind': 'skip', 'path': target, 'reason': 'size-unknown'})
+            skip(ledger, target, 'size-unknown')
+            continue
+        reason, detail = chk.check(wt, target)
+        if reason:
+            skip(ledger, target, reason, detail)
             continue
         rid = ledger.reserve(target, est)
         if rid is None:
-            ledger.note({'kind': 'skipped', 'path': target, 'reason': 'exceeds-remaining-cap'})
-            emit({'kind': 'skip', 'path': target, 'reason': 'exceeds-remaining-cap', 'est_bytes': est})
+            skip(ledger, target, 'exceeds-remaining-cap', {'est_bytes': est})
             continue
-        free_before = runner.free_bytes()  # the delta window opens only after the last check and the reservation
+        reason = chk.recheck(wt, target)  # immediately before cargo clean, after the reservation
+        if reason is None:
+            try:
+                free_before = runner.free_bytes()
+            except RunError:
+                reason = 'free-space-unreadable'
+        if reason:
+            ledger.finalize(rid, 0, {'path': target, 'released': True, 'reason': reason})
+            skip(ledger, target, reason)
+            continue
         try:
-            rc, _, err = runner.run(['cargo', 'clean', '--manifest-path', os.path.join(wt, 'Cargo.toml'), '--target-dir', target], a.clean_timeout)
+            rc, _, err = runner.run(['cargo', 'clean', '--manifest-path', os.path.join(wt, 'Cargo.toml'), '--target-dir', target,
+                                     '--config', 'build.build-dir="%s"' % target], a.clean_timeout, cwd=wt, scrub_env=True)
         except RunError as exc:
             rc, err = -1, str(exc)
         runner.sleep(a.settle_seconds)
