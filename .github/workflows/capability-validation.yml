@@ -28,6 +28,8 @@ on:
       - 'scripts/claude-auth-watch.py'
       - 'tests/test-claude-auth-watch.py'
       - 'scripts/cargo-deps-reclaim.py'
+      - 'scripts/target-reclaim.py'
+      - 'tests/test-target-reclaim.py'
       - 'scripts/disk-admission.py'
       - 'scripts/la-cargo'
       - 'tests/test-la-cargo.py'
@@ -204,6 +206,7 @@ jobs:
           python3 tests/test-resource-lifecycle.py
           python3 tests/test-docker-inventory.py
           python3 tests/test-cargo-deps-reclaim.py
+          python3 tests/test-target-reclaim.py
           python3 tests/test-target-receipt.py
           python3 tests/test-class-env.py
           python3 tests/test-qa-handoff.py
