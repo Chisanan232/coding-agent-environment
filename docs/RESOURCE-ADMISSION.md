@@ -241,6 +241,7 @@ to be lowered only by a reviewed constants change backed by `disk-admission.py m
 | `build-cold-isolated` | 4 GiB + 1.5 GiB per job | 8 / 4 | 60 GiB | Cargo target dir (its own) |
 | `container-suite` | 4 GiB | 4 / 2 | 20 GiB | `docker` |
 | `python-gate` | 1 GiB + 0.5 GiB per job (2 GiB) | 2 / 1 | 4 GiB | none (never a Cargo-target or docker key) |
+| `chrome-bench-isolated` | 2 GiB + 0.5 GiB per job (3 GiB) | 2 / 1 | 2 GiB | none; reduced disk floor only on a profiled host, only for a pinned launcher |
 | none (legacy) | whole budget | all cores | as given | none |
 
 ### Step classification (which step is heavy)
@@ -318,6 +319,39 @@ claimability are unchanged.
 Display. `status --json` and `snapshot` add a `workloads` list (label, pid and the fields) only when a live reservation declared
 something, so legacy output is byte-identical. `queue status --json` already lists whole entries. Measurement lines carry the
 reservation `class`, which `measurements` already groups by.
+
+## Workload-specific disk floors (SPE-109, ADR 0017 revision 20)
+
+The universal heavy floor is 100 GiB. On a host with a reviewed profile (`FLOOR_PROFILES` in `scripts/disk-admission.py`; today only the Intel development
+host, `IOPlatformUUID ECD84ABF-45B6-54BE-8248-3232D49343CB` on `x86_64`) a job whose command PROVES its class takes that class's floor instead:
+
+| Class | Floor | Proof the command must give |
+|---|---|---|
+| `chrome-bench-isolated` | 40 GiB | `node` or `python3`, then the absolute path of a launcher script whose sha256 is pinned in the profile's `launchers` |
+| `python-gate` | 25 GiB | `classify-step.py` independently names the command `python-gate` (whole-suite pytest) |
+| every other class, every unproven job, every other host | 100 GiB | none |
+
+Documentation and read-only analysis stay `light` (admitted from 20 GiB, never queued); Node tests, frontend builds and Docker/Lima classes have no reachable reduced floor
+yet (DEFERRED, ADR 0017 revision 20). The check is `free - reserved - requested >= floor` where the floor is the largest among the job and every live, granted or claimed
+holder; the emergency tier (20 GiB), the latch (released at 50 GiB), lane caps (one lane in the low tier for a proven reduced job), the memory gate, swap growth (`swap
+nearly full and cannot grow` still needs 100 GiB free) and strict FIFO are unchanged.
+
+CIB launcher CLI (the class name is `chrome-bench-isolated`):
+
+```bash
+# pre-flight, memory and disk gates together; exit 0 admits, 77 refuses
+python3 scripts/memory-admission.py check --weight heavy --class chrome-bench-isolated -- node /abs/path/ab-launcher.mjs ARGS...
+# run it through a lane (preferred): queues when no lane is free, never starts outside a lane
+scripts/heavy-run --label cib-30-ab --class chrome-bench-isolated --bytes 2147483648 -- node /abs/path/ab-launcher.mjs ARGS...
+```
+
+`--bytes` must be at least 2 GiB (the class peak; raise it for a profile that grows). The launcher path must be absolute, a regular file, and its `shasum -a 256` must be
+in `FLOOR_PROFILES[...]['launchers']['chrome-bench-isolated']`; adding that hash is its own reviewed one-line PR. Any other command (an `-e` script, a relative path, an
+unpinned or edited script, `bash`) is refused with `invalid-request: class chrome-bench-isolated: ...`; a `reserve` without a command cannot prove a class and takes 100 GiB.
+The floor applies to the process the wrapper runs: a launcher must keep its writes to its one isolated profile directory (under 1 GiB) and must not use the
+shared Chrome profile or ports of another session.
+
+On another host, or when `ioreg` or the profile cannot be read, the same commands behave as `--class` always did: 100 GiB and the old reasons.
 
 ## Resource budget (SPE-150; enforced for lanes 2 and up by SPE-160)
 
