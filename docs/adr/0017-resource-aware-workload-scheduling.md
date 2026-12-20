@@ -887,6 +887,72 @@ waits in order behind the head instead of being granted and revoked, so it stops
 
 Rollback: set `BACKFILL_MEM_HYSTERESIS = 0` (or revert the pull request).
 
+## Revision 20: workload-specific disk floors on a reviewed host profile (SPE-109, founder Decision N)
+
+Context. Every heavy lane needs the single universal 100 GiB floor, whatever it writes. The CIB-30 isolated Chrome touch A/B holds one Chrome profile
+(under 1 GiB) and was refused for more than 21 h at about 89 GiB free on the Intel development host (MacBookPro15,1, 16 GiB, x86_64, IOPlatformUUID
+`ECD84ABF-45B6-54BE-8248-3232D49343CB`): `check --weight heavy` answers `heavy refused in tier low`, `HEAVY_LANES['low']` is 0 and every reserve, advance and
+claim compares `free - reserved - requested` with `HEAVY_FLOOR`. The founder approved class-specific floors, subject to evidence, with an unknown heavy workload
+still at 100 GiB.
+
+Decision. A host may carry a reviewed floor profile (`FLOOR_PROFILES` in `scripts/disk-admission.py`, a source table changed only by reviewed PR), keyed by
+the host's verified `(IOPlatformUUID from /usr/sbin/ioreg, platform machine)`. A reduced floor applies to ONE job only when all of these hold:
+
+1. the live host identity equals a profile key exactly, and the profile validates (every floor an integer GiB with `20 <= floor < 100` and
+   `floor >= 20 + 1 + class default disk GiB`; an unknown or `maintenance` class, a bool or float, or a malformed table voids the whole profile);
+2. the job declared a class the profile lists and its argv PROVED that class (`floor_proof`): `python-gate` only when `classify-step.py` independently names the
+   command `python-gate`; `chrome-bench-isolated` only for `node|python3 /abs/launcher ...` whose script sha256 is pinned in the profile's `launchers`. The proof is
+   computed at `run`/`queue enqueue`/`queue claim`/`check` from argv, recorded on the entry and reservation as `floor_proof`, and re-computed at claim (a different
+   proof refuses the claim and keeps the grant). `reserve` carries no job argv, so it never proves anything. A caller cannot assert a lighter class: a
+   `chrome-bench-isolated` declaration whose argv does not prove it is refused (`invalid-request`); a `python-gate` declaration that does not prove it is charged 100 GiB;
+3. the effective floor of a candidate is the largest floor among itself and every live, granted or claimed holder (orphans included), so a reduced job never eats the
+   margin a full-floor lane was admitted on, and `free - reserved - requested >= effective floor` is the unchanged inequality at reserve, advance and claim;
+4. the emergency tier (below 20 GiB), the latch (set below 20 GiB, released only at 50 GiB, a missing state file below 50 GiB counts as latched) and the lane
+   ceilings are judged first and untouched. A reduced job in the low tier gets exactly one lane (`LOW_TIER_LANES = 1`); a second lane there is not offered because the
+   resource budget's caps and floor stay at the universal figures. Backfill candidates, the lane-3 and lane-4 margins and the budget's disk reason keep 100 GiB.
+
+Any other host (the M3 Max, an unknown host, the same UUID on another architecture, an unreadable `ioreg`) gets `None` from the profile lookup and behaves as before:
+no new JSON key, the same refusal text (`floor 100 GiB`), and no `ioreg` call unless the declared class is one a profile lists. The profile is in the repository, not
+an opt-in file, so a session cannot write a lower floor for itself.
+
+Memory and swap stay as they were. `check` in `memory-admission.py` forwards `--class NAME -- COMMAND` to the disk gate and decides nothing else differently: pressure,
+swap I/O, compressor, load, the heavy-process lane count and `swap_cannot_grow` (swap at least 90 % used, under 4 GiB free, and free disk under `SWAP_GROWTH_DISK_FLOOR`) are
+unchanged, and `SWAP_GROWTH_DISK_FLOOR` stays 100 GiB. Reason: swap grows into the same volume whatever the job writes, the Intel host's swap cap is 7 GiB, and the
+refusal fires only with swap nearly full; keeping it is the stricter reading of "must still hold unless the class floor is satisfied and swap evidence is safe", and
+a class floor never relaxes it. The adaptive shadow still reports the 100 GiB figure (shadow only; `decides: old`).
+
+Table (Intel profile; every other class, listed or not, stays 100 GiB):
+
+| Class | Floor | Default disk (bytes request must be at least this) | Evidence | State |
+|---|---|---|---|---|
+| `chrome-bench-isolated` (new) | 40 GiB | 2 GiB | fresh headless profile 2.8 MiB, free-space delta in the noise (this host, 2026-12-20, n = 1); an extension-loaded profile is under 1 GiB (founder); 2 GiB is 2x that | live, needs a pinned launcher |
+| `python-gate` | 25 GiB | 4 GiB | measured 1.0 GB, class 4 GiB since revision 18 (SPE-216) | live |
+| documentation, link and read-only analysis | 15 GiB target | none | already `light`, never queued, admitted in the low tier; a floor under 20 GiB is below the emergency tier and is impossible | NOT a class: stays `light` (DEFERRED) |
+| ordinary Node unit tests (25 GiB target) | none | none | `classify-step` names `npm|pnpm test` `build-crate` (it may be a Rust build); no measured Node peak | DEFERRED: unreachable, needs a Node shape and a measurement |
+| ordinary frontend builds (50 GiB target) | none | none | no measured peak, no argv shape that separates a frontend build from a native build | DEFERRED |
+| large Docker/Lima workloads (80 to 100 GiB target) | 100 GiB | 20 GiB | `container-suite` has no measured peak in `measurements` | DEFERRED, stays 100 |
+| unknown or unproven heavy work | 100 GiB | as declared | fail safe | live |
+
+Evidence limits, stated plainly. `disk-admission.py measurements` records resident memory, not disk: the only disk figures on this host are the `build-crate` end-line free
+space deltas and the SPE-216 born-bytes footprint. 25 and 40 GiB are therefore judgments, bounded below by the 20 GiB emergency tier plus the class bytes plus 1 GiB (the
+profile validator enforces that) and above by the 100 GiB universal floor; they are not fitted to a series of measured runs. The first reviewed re-measurement should
+be five solo runs of each class with `end` lines, after which a floor is raised or lowered by a reviewed edit of the table.
+
+Recovery and hysteresis. After any latch event (free below 20 GiB) admission resumes only at 50 GiB, so a 25 or 40 GiB floor matters only on an uninterrupted descent
+or after the latch has released. Below the floor the refusal is `heavy refused in tier low` (no latch) or the latch text; at the floor `heavy admitted in tier low under its N GiB class floor`.
+
+Effect, same inputs as the refused decision. At 89 GiB free, no state of its own: `chrome-bench-isolated` with a pinned launcher is admitted (lane 1 of 1); `cargo`, `build-crate`,
+`build-workspace`, `container-suite`, an unpinned launcher, an unproven `python-gate` and every classless job are refused exactly as before.
+
+Residual risks. (1) A launcher is trusted by pinned hash, not by behaviour: a reviewed launcher that grows its own writes breaks the evidence; `disk-lifecycle` and the
+`end`-line deltas are the detector. (2) Strict FIFO is unchanged: a 100 GiB-class head blocks a reduced entry behind it in the low tier; bounded backfill does not help
+because candidates keep the universal floor (deliberately conservative). (3) A stale checkout that has not received this revision charges every record 100 GiB and
+ignores `floor_proof`; it is safe but refuses what the new one admits, and a mixed fleet can disagree about one entry. (4) The memory gate's shadow adaptive rules still
+cite 100 GiB; enforcing them (`policy adaptive`) would refuse a reduced job until that figure is made class-aware.
+
+Rollback: set `FLOOR_PROFILES = {}` (every host returns to 100 GiB) or revert the pull request. Nothing else reads the new field; a reader that does not know `floor_proof`
+ignores it and charges 100 GiB.
+
 ## Version history
 
 | Rev | Change |
@@ -915,3 +981,4 @@ Rollback: set `BACKFILL_MEM_HYSTERESIS = 0` (or revert the pull request).
 | 17a | Standing, bounded (to 2027-03-10) allowlist entry for the incremental reclaim class and the `scripts/disk-lifecycle.py` tick (thresholds 200/160/140 GiB, cooldowns, backoff); floor, lanes, other classes unchanged (SPE-217) |
 | 18 | `python-gate` class (2 GiB, 2 jobs, 4 GiB, no exclusion key); whole-suite pytest to it, focused pytest and plain mypy light, every other shape unchanged; optional trust-file `class` for the local-CI recorder; no existing class value, floor or lane cap changed (SPE-216) |
 | 19 | Backfill grant memory margin: a new backfill grant needs `BACKFILL_MEM_HYSTERESIS` (1 GiB) between the head's projected memory and its limit; claim-time recheck unchanged; reuses `head-unprotected-hysteresis`; only tightens (HORO-2959) |
+| 20 | Workload-specific disk floors on a reviewed host profile (SPE-109, Decision N): per-class floors for `python-gate` (25 GiB) and the new `chrome-bench-isolated` (40 GiB) on the Intel development host only, taken only when argv proves the class; effective floor is the maximum over holders; one low-tier lane; emergency tier, latch, 50 GiB release, swap growth floor, memory gate, backfill, lane 3/4 margins unchanged; any other host and any unproven job stays 100 GiB |
