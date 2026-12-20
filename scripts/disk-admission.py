@@ -330,8 +330,8 @@ FLOOR_PROFILES = {
     ('ECD84ABF-45B6-54BE-8248-3232D49343CB', 'x86_64'): {
         'host': 'MacBookPro15,1 (Intel i7-8850H, 16 GiB), founder development host',
         'floors_gib': {'python-gate': 25, 'chrome-bench-isolated': 40},
-        # class -> {launcher script sha256: identifier}; empty until the owner reviews and pins the CIB launcher (docs/RESOURCE-ADMISSION.md)
-        'launchers': {'chrome-bench-isolated': {}},
+        # class -> {launcher script sha256: identifier}; the pin is of the file's bytes, not of its path (docs/RESOURCE-ADMISSION.md)
+        'launchers': {'chrome-bench-isolated': {'8eedef5faaf8d14fd14587a58c69162197c4d3dbc9e74e49df9a90feee14eb85': 'cib-30-storeQuotaRun.mjs@1b804cc7'}},
     },
 }
 # Classes whose only purpose is a reduced floor: a declaration whose argv does not prove it is REFUSED instead of silently charged 100 GiB.
