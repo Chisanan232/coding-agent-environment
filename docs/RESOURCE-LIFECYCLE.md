@@ -155,36 +155,41 @@ one; `apply` deletes; `status` prints ledger totals. Output is JSON lines.
 
 *Eligibility.* Every check fails closed (timeout, error, unreadable queue, stderr from `lsof`) and the entry is checked again for each deletion.
 The target is not a symlink, lies inside `--root` (default `~/Bryant-Developments`), is not the shared target, `.cargo` or `private-target-*`, has
-no evidence/qa/release/credential in the path, no `.ca-keep`, and no `"`, `\`, `{`, `}` or control character in the path. Its top level holds only
-Cargo's debug set (`debug`, `doc`, `tmp`, `.fingerprint`, `.rustc_info.json`, `CACHEDIR.TAG`, `.future-incompat-report.json`,
+no evidence/qa/release/credential in the path, no `.ca-keep`, and no whitespace, `"`, `\`, `{`, `}` or control character in the path. Its top level holds only
+Cargo's debug set (`debug`, `doc`, `tmp`, `.fingerprint`, `.rustc_info.json`, `.rustdoc_fingerprint.json`, `CACHEDIR.TAG` (required, with Cargo's signature, because `cargo clean` refuses without it), `.future-incompat-report.json`,
 `.metadata_never_index`, `flycheck*`); anything else (`release`, target-triple dirs, `distrib`, `package`, `nextest`, `llvm-cov*`, `criterion`,
 unknown) skips it as `contains-release-or-evidence`, unless `--include-release` is given and the marker has `allow_release: true`. The worktree
 is a linked worktree (`.git` is a file) unless `--allow-main-checkout`; the current uid owns the target; `Cargo.toml` is present; HEAD is contained
 in `origin/main`, `origin/master`, `remote/main` or `remote/master` and the tracked tree is clean; `.git` HEAD and index idle for
 `--min-idle-hours` (default 72, never under 24 or the marker's value); no file in the target written inside that window; no open handle
 (`lsof +D`, bounded); no non-terminal `disk-admission.py queue status` entry overlapping the worktree in either direction (a live row without a
-worktree is unreadable and fails closed); no cargo/rustc whose cwd or absolute-path argument lies in the worktree (path-boundary match, so `fornax-x`
+worktree is unreadable and fails closed); no cargo/rustc whose cwd lies in the worktree and no process whose whole command line names the worktree (path-boundary match, so `fornax-x`
 never blocks `fornax`); not in `--exclude`/`--exclude-file`; and no `rust-toolchain(.toml)` that is not a small regular file or that sets `path`.
 Squash-merge repositories (path matching `--squash-pattern`, default `agent-assembly|aasm`; empty or invalid patterns are refused) need
 `--allow-squash` and a `--pr-proof` file keyed by worktree realpath naming `MERGED` at the exact current HEAD.
 
-*Deletion.* Order per entry: `du`, then all liveness checks, then the ledger reservation, then queue/process/cwd/handle/symlink probes again, then
+*Deletion.* Order per entry: `du`, then all checks, then the ledger reservation, then the same cheap deterministic checks again (queue, `.ca-keep`,
+contents allow-list, tracked-tree status, recent-write scan, handles, cwd/ps, symlink and realpath), then
 `<cargo> clean --manifest-path <wt>/Cargo.toml --target-dir <target> --config build.build-dir=<TOML-quoted target>`. Cargo is the absolute
 `--cargo` path (default `~/.cargo/bin/cargo`, never PATH; must be a regular executable owned by root or the user and not group/world writable),
 the working directory is the ledger directory, `RUSTUP_TOOLCHAIN` is set from `--toolchain` (default `stable`), and `CARGO_*`, `RUSTC*`,
 `RUSTFLAGS` and `RUSTDOCFLAGS` are dropped from the environment, so nothing in the worktree chooses what runs. A failed recheck releases the
-reservation uncharged; a directory still present after the clean is reported and stops the run. Never `rm -rf`.
+reservation uncharged. A window between the last recheck and the clean remains and cannot be removed without a kernel-level lock; the
+checks narrow it, they do not close it. Git calls run with fsmonitor and hooks disabled; a directory still present after the clean is reported and stops the run. Never `rm -rf`.
 
 *Authorization.* Each run needs a marker `target-reclaim-consumed-<id>.json` (`authorization_id`, `cap_gib`, `started`, `root`, `expires`,
 `allow_release`, optional `min_idle_hours`) in the ledger directory (`~/.cache/coding-agent-environment/reclaim`). `--root` and `--cap-gib` must
 match it and it must not be expired. **The marker is an honor-system, same-uid gate, not an owner-only control**: any process running as this user
 can write one. It stops accidental and unreviewed runs, not a hostile local process. The append-only ledger `target-reclaim-<id>.jsonl` (file 0600,
-directory 0700, flock + fsync) takes a `reserved` charge before deletion and finalizes it to max(estimate, measured `df -kP` delta); a crashed run
+directory 0700, flock + fsync) takes a `reserved` charge before deletion and finalizes it to max(estimate, min(measured `df -kP` delta, 2 × estimate)) (a deliberate conservative over-charge: the delta can include
+other processes' frees, so it is capped; the cap itself is an honor-system same-uid limit, not a hard one); a crashed run
 leaves its reservation counted in full. A torn trailing line (a crash mid-append, never before a deletion) is ignored and trimmed at the next open;
-unparsable content anywhere else refuses the run. A whole directory is never partly deleted, so an entry larger than the remaining cap is skipped,
+unparsable content anywhere else refuses the run. `--root` must be at least three path components deep, not `$HOME`, and on the same device as `/System/Volumes/Data`. An empty leftover
+`target/` counts as removed. A whole directory is never partly deleted, so an entry larger than the remaining cap is skipped,
 and `apply` refuses when under 1 GiB remains. It also stops at `--target-free-gib`, at the cap, on a failed deletion, on an unreadable `df`, and
 when free space drops by more than 2 GiB across a deletion. There are no environment-variable hooks; tests inject a `Runner` through
-`main(argv, runner=...)`.
+`main(argv, runner=...)`. One opt-in test runs a real `cargo clean` (set `TARGET_RECLAIM_REAL_CARGO=1`; only the test file reads it) and checks
+that `Cargo.toml`, `Cargo.lock` and `src` survive.
 
 *Status.* The tool and its tests exist in the repository. It is not installed, scheduled or enabled anywhere: nothing runs it automatically, and
 every reclaim needs a fresh marker.
