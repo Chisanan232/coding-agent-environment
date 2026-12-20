@@ -917,6 +917,7 @@ class RealRunnerHermetic(Base):
     def checker(self):
         return tr.Checker(tr.Runner(), tr.parser().parse_args(['plan', '--root', str(self.root), '--allow-main-checkout']))
 
+    @unittest.skipUnless(os.path.exists('/usr/sbin/lsof'), 'the tool is macOS-only: build_running also reads /usr/sbin/lsof, absent on Linux CI')
     def test_ps_parsing_finds_a_real_process_naming_the_worktree(self):
         wt = self.worktree('wt')
         sibling = self.worktree('wt-sibling')
