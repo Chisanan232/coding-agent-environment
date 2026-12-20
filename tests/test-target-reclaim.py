@@ -141,6 +141,8 @@ class Base(unittest.TestCase):
             (wt / 'Cargo.toml').write_text('changed')
         target = wt / 'target'
         (target / 'debug').mkdir(parents=True)
+        (target / 'CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55\n')
+        os.utime(target / 'CACHEDIR.TAG', (OLD, OLD))
         f = target / 'debug' / 'blob'
         f.write_bytes(b'x' * size)
         if old_target:
@@ -498,7 +500,7 @@ class Hardening(Base):
             os.utime(wt / 'target' / name, (OLD, OLD))
         ok = self.worktree('okwt')
         (ok / 'target' / 'flycheck0').mkdir()
-        (ok / 'target' / 'CACHEDIR.TAG').write_text('x')
+        (ok / 'target' / 'CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55\n')
         os.utime(ok / 'target' / 'CACHEDIR.TAG', (OLD, OLD))
         got = self.reasons()
         self.assertEqual({v for k, v in got.items() if k.startswith('wt-')}, {'contains-release-or-evidence'})
@@ -588,6 +590,8 @@ class Hardening(Base):
         (inner / '.git').mkdir(parents=True)
         (inner / 'Cargo.toml').write_text('')
         (inner / 'target').mkdir()
+        (inner / 'target' / 'CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55\n')
+        os.utime(inner / 'target' / 'CACHEDIR.TAG', (OLD, OLD))
         os.utime(inner / '.git', (OLD, OLD))
         got = self.reasons(self.argv('plan'))
         self.assertEqual(got['inner'], 'not-worktree-root')
@@ -598,6 +602,8 @@ class Hardening(Base):
         linked = self.root / 'linked'
         (linked / 'target' / 'debug').mkdir(parents=True)
         (linked / 'target' / 'debug' / 'b').write_text('x')
+        (linked / 'target' / 'CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55\n')
+        os.utime(linked / 'target' / 'CACHEDIR.TAG', (OLD, OLD))
         os.utime(linked / 'target' / 'debug' / 'b', (OLD, OLD))
         gd = main / '.git' / 'worktrees' / 'linked'
         for n in ('HEAD', 'index'):
@@ -752,6 +758,13 @@ class Review2(Base):
             self.run_tool(self.argv('apply'))
             self.assertEqual(self.runner.clean_calls, [])
 
+    def test_target_without_cachedir_tag_skipped(self):
+        wt = self.worktree('wt')
+        (wt / 'target' / 'CACHEDIR.TAG').unlink()
+        self.assertEqual(self.reasons()['wt'], 'no-cachedir-tag')
+        (wt / 'target' / 'CACHEDIR.TAG').write_text('nope')
+        self.assertEqual(self.reasons()['wt'], 'no-cachedir-tag')
+
     def test_whitespace_paths_skipped(self):
         self.worktree('has space')
         self.assertEqual(self.reasons()['has space'], 'unsafe-path')
@@ -761,7 +774,7 @@ class Review2(Base):
             names = top_level_names_of_real_build(tmp)
         wt = self.worktree('wt')
         for n in names:
-            (wt / 'target' / n).mkdir(exist_ok=True) if n in ('debug', 'doc') else (wt / 'target' / n).write_text('x')
+            (wt / 'target' / n).mkdir(exist_ok=True) if n in ('debug', 'doc') else (wt / 'target' / n).write_text('Signature: 8a477f597d28d172789f06886806bc55\n' if n == 'CACHEDIR.TAG' else 'x')
             os.utime(wt / 'target' / n, (OLD, OLD))
         self.assertEqual(self.reasons()['wt'], 'ELIGIBLE', names)
 
@@ -823,6 +836,7 @@ class RealCargo(unittest.TestCase):
             (wt / 'src' / 'lib.rs').write_text('pub fn f() {}\n')
             (wt / 'target' / 'debug').mkdir(parents=True)
             (wt / 'target' / 'debug' / 'blob').write_bytes(b'x' * 1024)
+            (wt / 'target' / 'CACHEDIR.TAG').write_text('Signature: 8a477f597d28d172789f06886806bc55\n')
             cargo = tr.trusted_cargo(tr.DEFAULT_CARGO)
             target = str(wt / 'target')
             rc, out, err = tr.Runner().run(tr.clean_argv(cargo, str(wt), target, tr.toml_string(target)), 120, cwd=tmp, scrub_env=True,
