@@ -50,6 +50,8 @@ BUILD_TOOLS = ('cargo', 'rustc', 'rustdoc', 'rustup', 'clippy-driver', 'cargo-cl
 SKIP_DIRS = ('target', '.git', 'node_modules', '.venv')
 DATA_VOLUME = '/System/Volumes/Data'
 ADMISSION = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'disk-admission.py')
+DEFAULT_CARGO = '~/.cargo/bin/cargo'
+DEFAULT_TOOLCHAIN = 'stable'
 DEFAULT_ROOT = '~/Bryant-Developments'
 DEFAULT_LEDGER_DIR = '~/.cache/coding-agent-environment/reclaim'
 ID_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
@@ -72,10 +74,10 @@ class Runner:
         env['GIT_OPTIONAL_LOCKS'] = '0'
         return env
 
-    def run(self, argv, timeout, cwd=None, scrub_env=False):
+    def run(self, argv, timeout, cwd=None, scrub_env=False, env_extra=None):
         try:
             r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, cwd=cwd,
-                               env=self.child_env(os.environ, scrub_env))
+                               env=dict(self.child_env(os.environ, scrub_env), **(env_extra or {})))
         except (subprocess.TimeoutExpired, OSError) as exc:
             raise RunError(type(exc).__name__)
         return r.returncode, r.stdout, r.stderr
@@ -369,6 +371,12 @@ class Checker:
                 return 'no-manifest', {}
             if not self.allow_main and not os.path.isfile(os.path.join(real_wt, '.git')):
                 return 'main-checkout', {}
+            for name in ('rust-toolchain.toml', 'rust-toolchain'):
+                tf = os.path.join(real_wt, name)
+                if os.path.lexists(tf):
+                    with open(tf, errors='replace') as f:
+                        if re.search(r'^\s*path\s*=', f.read(65536), re.M):
+                            return 'toolchain-path-override', {}
             rc, top, _ = self.git(real_wt, 'rev-parse', '--show-toplevel')
             if rc != 0 or os.path.realpath(top.strip()) != real_wt:
                 return 'not-worktree-root', {}
@@ -478,6 +486,21 @@ def cmd_plan(a, runner):
     return 0
 
 
+def trusted_cargo(path):
+    """An absolute cargo executable owned by root or this user and not writable by others; never looked up on PATH."""
+    path = os.path.expanduser(path)
+    if not os.path.isabs(path):
+        raise Refused('cargo-untrusted')
+    try:
+        real = os.path.realpath(path)
+        st = os.stat(real)
+    except OSError:
+        raise Refused('cargo-untrusted')
+    if not stat.S_ISREG(st.st_mode) or not os.access(real, os.X_OK) or st.st_uid not in (0, os.getuid()) or st.st_mode & 0o022:
+        raise Refused('cargo-untrusted')
+    return path
+
+
 def skip(ledger, target, reason, detail=None):
     ledger.note({'kind': 'skipped', 'path': target, 'reason': reason})
     emit(dict(detail or {}, kind='skip', path=target, reason=reason))
@@ -491,6 +514,9 @@ def cmd_apply(a, runner):
     if not finite_positive(a.cap_gib) or (a.target_free_gib is not None and not finite_positive(a.target_free_gib)):
         raise Refused('invalid-number')
     marker = read_marker(directory, a.authorization_id, a.cap_gib, os.path.realpath(os.path.expanduser(a.root)), runner)
+    cargo = trusted_cargo(a.cargo)
+    if not re.match(r'^[A-Za-z0-9._-]{1,64}$', a.toolchain):
+        raise Refused('invalid-toolchain')
     ledger = Ledger(directory, a.authorization_id, marker['cap_bytes'], runner)
     run_lock = os.open(os.path.join(directory, 'target-reclaim-%s.lock' % a.authorization_id), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
@@ -499,14 +525,14 @@ def cmd_apply(a, runner):
         os.close(run_lock)
         raise Refused('another-apply-running')
     try:
-        return _apply_locked(a, runner, ledger, marker)
+        return _apply_locked(a, runner, ledger, marker, cargo)
     finally:
         os.close(run_lock)
         if ledger.fd is not None:
             os.close(ledger.fd)
 
 
-def _apply_locked(a, runner, ledger, marker):
+def _apply_locked(a, runner, ledger, marker, cargo):
     ledger.open()
     if ledger.remaining() < MIN_REMAINING:
         raise Refused('remaining-below-1gib')
@@ -547,8 +573,11 @@ def _apply_locked(a, runner, ledger, marker):
             skip(ledger, target, reason)
             continue
         try:
-            rc, _, err = runner.run(['cargo', 'clean', '--manifest-path', os.path.join(wt, 'Cargo.toml'), '--target-dir', target,
-                                     '--config', 'build.build-dir="%s"' % target], a.clean_timeout, cwd=wt, scrub_env=True)
+            # cwd is the ledger dir and the toolchain is pinned here, so a worktree's rust-toolchain, .cargo/config.toml or rustup
+            # override cannot choose what runs. No --offline/--frozen: they add nothing to `cargo clean` and --frozen needs a lockfile.
+            rc, _, err = runner.run([cargo, 'clean', '--manifest-path', os.path.join(wt, 'Cargo.toml'), '--target-dir', target,
+                                     '--config', 'build.build-dir="%s"' % target, '--config', 'build.target-dir="%s"' % target],
+                                    a.clean_timeout, cwd=ledger.dir, scrub_env=True, env_extra={'RUSTUP_TOOLCHAIN': a.toolchain})
         except RunError as exc:
             rc, err = -1, str(exc)
         runner.sleep(a.settle_seconds)
@@ -620,6 +649,8 @@ def parser():
     s.add_argument('--cap-gib', type=float, required=True)
     s.add_argument('--target-free-gib', type=float)
     s.add_argument('--ledger-dir', default=DEFAULT_LEDGER_DIR)
+    s.add_argument('--cargo', default=DEFAULT_CARGO, help='absolute path of the cargo to run (never PATH)')
+    s.add_argument('--toolchain', default=DEFAULT_TOOLCHAIN, help='RUSTUP_TOOLCHAIN to pin; never inherited from the worktree')
     s.add_argument('--clean-timeout', type=int, default=1800)
     s.add_argument('--settle-seconds', type=float, default=3.0)
     s = sub.add_parser('status')
