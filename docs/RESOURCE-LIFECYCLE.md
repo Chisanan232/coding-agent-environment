@@ -163,13 +163,14 @@ is a linked worktree (`.git` is a file) unless `--allow-main-checkout`; the curr
 in `origin/main`, `origin/master`, `remote/main` or `remote/master` and the tracked tree is clean; `.git` HEAD and index idle for
 `--min-idle-hours` (default 72, never under 24 or the marker's value); no file in the target written inside that window; no open handle
 (`lsof +D`, bounded); no non-terminal `disk-admission.py queue status` entry overlapping the worktree in either direction (a live row without a
-worktree is unreadable and fails closed); no cargo/rustc whose cwd lies in the worktree and no process whose whole command line names the worktree (path-boundary match, so `fornax-x`
-never blocks `fornax`); not in `--exclude`/`--exclude-file`; and no `rust-toolchain(.toml)` that is not a small regular file or that sets `path`.
+worktree is unreadable and fails closed); no cargo/rustc whose cwd lies in the worktree and no other process whose whole command line names the worktree, under its resolved or its unresolved spelling (path-boundary match, so
+`fornax-x` never blocks `fornax`; this process and its ancestors are ignored). Any other process naming a worktree, such as an editor or
+`claude --add-dir`, makes that entry skip conservatively; not in `--exclude`/`--exclude-file`; and no `rust-toolchain(.toml)` that is not a small regular file or that sets `path`.
 Squash-merge repositories (path matching `--squash-pattern`, default `agent-assembly|aasm`; empty or invalid patterns are refused) need
 `--allow-squash` and a `--pr-proof` file keyed by worktree realpath naming `MERGED` at the exact current HEAD.
 
-*Deletion.* Order per entry: `du`, then all checks, then the ledger reservation, then the same cheap deterministic checks again (queue, `.ca-keep`,
-contents allow-list, tracked-tree status, recent-write scan, handles, cwd/ps, symlink and realpath), then
+*Deletion.* Order per entry: `du`, then all checks, then the ledger reservation, then path identity (symlink, abspath, root containment, same device as the data volume) and the same cheap deterministic checks again (queue, `.ca-keep`,
+contents allow-list, `CACHEDIR.TAG`, tracked-tree status, recent-write scan, handles, cwd/ps), then path identity once more after the slow scans, then
 `<cargo> clean --manifest-path <wt>/Cargo.toml --target-dir <target> --config build.build-dir=<TOML-quoted target>`. Cargo is the absolute
 `--cargo` path (default `~/.cargo/bin/cargo`, never PATH; must be a regular executable owned by root or the user and not group/world writable),
 the working directory is the ledger directory, `RUSTUP_TOOLCHAIN` is set from `--toolchain` (default `stable`), and `CARGO_*`, `RUSTC*`,
