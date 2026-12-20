@@ -27,12 +27,14 @@ import contextlib
 import datetime
 import fcntl
 import json
+import math
 import os
 import re
 import stat
 import subprocess
 import sys
 import time
+import calendar
 
 GIB = 2 ** 30
 MIN_REMAINING = GIB
@@ -41,6 +43,8 @@ TERMINAL_QUEUE = ('RELEASED', 'CANCELLED', 'EXPIRED')
 BASE_REFS = ('origin/main', 'origin/master')
 PROTECTED_RE = re.compile(r'evidence|release|credential|(^|[-_.])qa([-_.]|$)', re.I)
 SHARED_NAMES = ('.cargo', 'shared-target')
+ALLOWED_TOP = ('debug', 'doc', 'tmp', '.rustc_info.json', 'CACHEDIR.TAG', '.fingerprint', '.future-incompat-report.json', '.metadata_never_index')
+MIN_IDLE_FLOOR = 24.0
 DEFAULT_SQUASH_PATTERN = r'agent-assembly|aasm'
 BUILD_TOOLS = ('cargo', 'rustc', 'rustdoc', 'rustup', 'clippy-driver', 'cargo-clippy')
 SKIP_DIRS = ('target', '.git', 'node_modules', '.venv')
@@ -195,7 +199,12 @@ class Ledger:
         return t
 
 
-def read_marker(directory, auth_id, cap_gib):
+def finite_positive(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x > 0
+
+
+def read_marker(directory, auth_id, cap_gib, root, runner):
+    """Validate the owner-written marker. It is an honor-system gate: any process with this uid can write one."""
     path = os.path.join(directory, 'target-reclaim-consumed-%s.json' % auth_id)
     try:
         st = os.lstat(path)
@@ -206,14 +215,22 @@ def read_marker(directory, auth_id, cap_gib):
     try:
         with open(path) as f:
             m = json.load(f)
-        cap = float(m['cap_gib'])
+        cap = m['cap_gib']
+        expires = calendar.timegm(time.strptime(m['expires'], '%Y-%m-%dT%H:%M:%SZ'))
+        marker_root = os.path.realpath(os.path.expanduser(m['root']))
     except (OSError, ValueError, KeyError, TypeError):
         raise Refused('authorization-marker-invalid')
-    if m.get('authorization_id') != auth_id or not m.get('started') or cap <= 0:
+    if (m.get('authorization_id') != auth_id or not m.get('started') or not finite_positive(cap)
+            or not isinstance(m.get('allow_release'), bool)
+            or ('min_idle_hours' in m and not finite_positive(m['min_idle_hours']))):
         raise Refused('authorization-marker-invalid')
+    if marker_root != root:
+        raise Refused('root-differs-from-marker')
+    if expires <= runner.now():
+        raise Refused('authorization-expired')
     if abs(cap - cap_gib) > 1e-9:
         raise Refused('cap-differs-from-marker')
-    return int(cap * GIB)
+    return {'cap_bytes': int(cap * GIB), 'allow_release': m['allow_release'], 'min_idle_hours': max(MIN_IDLE_FLOOR, float(m.get('min_idle_hours', 0)))}
 
 
 # ---------------------------------------------------------------- discovery and eligibility
@@ -236,15 +253,23 @@ def discover(root, max_depth):
 
 
 class Checker:
-    def __init__(self, runner, a):
+    def __init__(self, runner, a, release_ok=False, min_idle_floor=MIN_IDLE_FLOOR):
         self.r = runner
         self.root = os.path.realpath(os.path.expanduser(a.root))
+        if not finite_positive(a.min_idle_hours) or a.min_idle_hours < min_idle_floor:
+            raise Refused('min-idle-below-floor')
         self.min_idle = a.min_idle_hours
+        self.release_ok = release_ok
         self.exclude = set(a.exclude or [])
         if a.exclude_file:
             with open(a.exclude_file) as f:
                 self.exclude |= {x.strip() for x in f if x.strip() and not x.startswith('#')}
-        self.squash = re.compile(a.squash_pattern, re.I)
+        try:
+            self.squash = re.compile(a.squash_pattern, re.I)
+        except re.error:
+            raise Refused('invalid-squash-pattern')
+        if not a.squash_pattern.strip() or self.squash.search(''):
+            raise Refused('invalid-squash-pattern')
         self.allow_squash = a.allow_squash
         self.proof = {}
         if a.pr_proof:
@@ -308,6 +333,10 @@ class Checker:
                 return 'keep-marker', {}
             if os.lstat(real_t).st_uid != r.uid():
                 return 'foreign-owner', {}
+            if not self.release_ok:
+                extra = [n for n in os.listdir(real_t) if n not in ALLOWED_TOP and not n.startswith('flycheck')]
+                if extra:
+                    return 'contains-release-or-evidence', {}
             if not os.path.isfile(os.path.join(real_wt, 'Cargo.toml')):
                 return 'no-manifest', {}
             rc, top, _ = self.git(real_wt, 'rev-parse', '--show-toplevel')
@@ -377,7 +406,7 @@ def candidates(chk, a):
 
 
 def cmd_plan(a, runner):
-    chk = Checker(runner, a)
+    chk = Checker(runner, a, release_ok=a.include_release)
     total = n = 0
     for wt, target in candidates(chk, a):
         reason, detail = chk.check(wt, target)
@@ -390,7 +419,7 @@ def cmd_plan(a, runner):
             continue
         total += est
         n += 1
-        emit(dict(detail, kind='entry', path=target, wt=wt, est_bytes=est, action='would-delete'))
+        emit(dict(detail, kind='entry', path=target, wt=wt, est_bytes=est, action='would-delete', release_needs_marker=a.include_release))
     emit({'kind': 'summary', 'command': 'plan', 'entries': n, 'est_bytes': total, 'deleted': 0})
     return 0
 
@@ -400,8 +429,10 @@ def cmd_apply(a, runner):
         raise Refused('bad-authorization-id')
     directory = os.path.expanduser(a.ledger_dir)
     Ledger.check_dir(directory, True)
-    cap = read_marker(directory, a.authorization_id, a.cap_gib)
-    ledger = Ledger(directory, a.authorization_id, cap, runner)
+    if not finite_positive(a.cap_gib) or (a.target_free_gib is not None and not finite_positive(a.target_free_gib)):
+        raise Refused('invalid-number')
+    marker = read_marker(directory, a.authorization_id, a.cap_gib, os.path.realpath(os.path.expanduser(a.root)), runner)
+    ledger = Ledger(directory, a.authorization_id, marker['cap_bytes'], runner)
     run_lock = os.open(os.path.join(directory, 'target-reclaim-%s.lock' % a.authorization_id), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -409,18 +440,18 @@ def cmd_apply(a, runner):
         os.close(run_lock)
         raise Refused('another-apply-running')
     try:
-        return _apply_locked(a, runner, ledger)
+        return _apply_locked(a, runner, ledger, marker)
     finally:
         os.close(run_lock)
         if ledger.fd is not None:
             os.close(ledger.fd)
 
 
-def _apply_locked(a, runner, ledger):
+def _apply_locked(a, runner, ledger, marker):
     ledger.open()
     if ledger.remaining() < MIN_REMAINING:
         raise Refused('remaining-below-1gib')
-    chk = Checker(runner, a)
+    chk = Checker(runner, a, release_ok=a.include_release and marker['allow_release'], min_idle_floor=marker['min_idle_hours'])
     stopped, deleted, freed = None, 0, 0
     for wt, target in candidates(chk, a):
         free_before = runner.free_bytes()
@@ -506,6 +537,7 @@ def parser():
         s.add_argument('--min-idle-hours', type=float, default=72.0)
         s.add_argument('--exclude', action='append', help='worktree basename to skip (repeatable)')
         s.add_argument('--exclude-file')
+        s.add_argument('--include-release', action='store_true', help='allow non-debug target contents; apply also needs allow_release in the marker')
         s.add_argument('--allow-squash', action='store_true')
         s.add_argument('--pr-proof', help='JSON {worktree basename: {"state": "MERGED", "head_sha": SHA}} for squash-merge repos')
         s.add_argument('--squash-pattern', default=DEFAULT_SQUASH_PATTERN)
@@ -531,7 +563,10 @@ def main(argv=None, runner=None):
     try:
         return {'plan': cmd_plan, 'apply': cmd_apply, 'status': cmd_status}[a.cmd](a, runner)
     except Refused as exc:
-        emit({'kind': 'refused', 'reason': str(exc), 'deleted': 0})
+        emit({'kind': 'refused', 'reason': str(exc)})
+        return 2
+    except (RunError, ValueError, IndexError, KeyError, OSError) as exc:
+        emit({'kind': 'error', 'reason': type(exc).__name__})
         return 2
 
 
