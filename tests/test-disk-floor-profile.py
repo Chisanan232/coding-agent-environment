@@ -26,6 +26,7 @@ ma = module_from_spec(mspec)
 mspec.loader.exec_module(ma)
 GIB = 1024 ** 3
 INTEL = ('ECD84ABF-45B6-54BE-8248-3232D49343CB', 'x86_64')
+SHIPPED_LAUNCHERS = copy.deepcopy(da.FLOOR_PROFILES[INTEL]['launchers'])
 M3 = ('00000000-1111-2222-3333-444444444444', 'arm64')
 SAME_UUID_OTHER_ARCH = ('ECD84ABF-45B6-54BE-8248-3232D49343CB', 'arm64')
 NOW = datetime(2026, 12, 20, 9, 0, tzinfo=timezone.utc)
@@ -517,6 +518,75 @@ class MemoryGateStillHolds(Base):
         with contextlib.redirect_stdout(out):
             rc = ma.main(['check', '--weight', 'heavy', '--class', 'chrome-bench-isolated'], {"sample": lambda: None})
         self.assertEqual(rc, ma.REFUSE_RC)
+
+CIB_PIN = '8eedef5faaf8d14fd14587a58c69162197c4d3dbc9e74e49df9a90feee14eb85'
+CIB_LAUNCHER = '/Users/bryantliu/lightning-dust-mite/cbx-CIB-30-ab/tools/chrome-e2e/storeQuotaRun.mjs'
+CIB_ARGV = ['node', CIB_LAUNCHER, '--arm', 'all', '--out', '/tmp/cib-30-out.json']
+
+
+class ShippedCibLauncherPin(Base):
+    """The launcher pin shipped in FLOOR_PROFILES, exercised with the real table; the launcher's bytes are simulated, never read."""
+
+    def setUp(self):
+        super().setUp()
+        self.profiles[INTEL]['launchers'] = copy.deepcopy(SHIPPED_LAUNCHERS)
+        da.reset_floor_profile()
+        real = da._file_sha256
+        self.served = {CIB_LAUNCHER: CIB_PIN}
+        patch = unittest.mock.patch.object(da, '_file_sha256', lambda path: self.served[path] if path in self.served else real(path))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_the_shipped_pin_is_exactly_the_cib_30_launcher_hash(self):
+        self.assertEqual(list(SHIPPED_LAUNCHERS['chrome-bench-isolated']), [CIB_PIN])
+
+    def test_pinned_launcher_with_matching_hash_is_proven_and_admitted_at_89_gib(self):
+        fields, error = self.declare('chrome-bench-isolated', CIB_ARGV, 2 * GIB)
+        self.assertIsNone(error)
+        self.assertEqual(fields['floor_proof'], 'chrome-bench-isolated')
+        self.assertEqual(da.record_floor(fields), 40 * GIB)
+        self.assertTrue(self.reserve('cib-30', fields, 2 * GIB, 89 * GIB)['admit'])
+
+    def test_env_assignments_do_not_matter_only_the_argv_is_proven(self):
+        # CHROME_BIN is set by the caller's environment, not by argv; the proof never sees it.
+        with unittest.mock.patch.dict(os.environ, {'CHROME_BIN': '/nonexistent/chrome'}):
+            fields, error = self.declare('chrome-bench-isolated', CIB_ARGV, 2 * GIB)
+        self.assertIsNone(error)
+        self.assertEqual(fields['floor_proof'], 'chrome-bench-isolated')
+
+    def test_a_modified_launcher_is_refused(self):
+        self.served[CIB_LAUNCHER] = '0' * 64
+        fields, error = self.declare('chrome-bench-isolated', CIB_ARGV, 2 * GIB)
+        self.assertIsNone(fields)
+        self.assertIn('not pinned', error)
+
+    def test_another_path_or_interpreter_is_refused(self):
+        other = CIB_LAUNCHER.replace('storeQuotaRun', 'other')
+        self.served[other] = '1' * 64
+        for argv in (['node', other, '--arm', 'all'], ['bash', CIB_LAUNCHER], ['sh', CIB_LAUNCHER], ['ruby', CIB_LAUNCHER],
+                     ['/usr/bin/env', 'node', CIB_LAUNCHER], ['node', 'tools/chrome-e2e/storeQuotaRun.mjs']):
+            with self.subTest(argv=argv):
+                fields, error = self.declare('chrome-bench-isolated', argv, 2 * GIB)
+                self.assertIsNone(fields)
+                self.assertIn('invalid-request: class chrome-bench-isolated', error)
+
+    def test_a_symlink_to_a_pinned_file_is_refused(self):
+        self.profiles[INTEL]['launchers']['chrome-bench-isolated'][self.digest] = 'test-launcher'
+        link = self.launcher.parent / 'link.mjs'
+        link.symlink_to(self.launcher)
+        fields, error = self.declare('chrome-bench-isolated', ['node', str(link)], 2 * GIB)
+        self.assertIsNone(fields)
+        self.assertIn('cannot be read', error)
+        self.assertIsNone(self.declare('chrome-bench-isolated', ['node', str(self.launcher)], 2 * GIB)[1])
+
+    def test_the_m3_and_an_unknown_host_stay_at_100_gib(self):
+        for identity in (M3, SAME_UUID_OTHER_ARCH, None):
+            with self.subTest(identity=identity):
+                self.use(identity)
+                fields, error = self.declare('chrome-bench-isolated', CIB_ARGV, 2 * GIB)
+                self.assertNotIn('floor_proof', fields or {})
+                self.assertEqual(da.record_floor(fields or {}), da.HEAVY_FLOOR)
+                self.assertFalse(self.reserve('cib-30-%s' % (identity or ('none',))[0][:4], fields, 2 * GIB, 89 * GIB)['admit'])
 
 
 if __name__ == '__main__':
