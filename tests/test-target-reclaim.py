@@ -35,13 +35,26 @@ class FakeRunner(tr.Runner):
         self.clean_rc = 0
         self.clean_removes = True
         self.cleaned = []
+        self.clean_calls = []
+        self.after_du = None
+        self.lsof_stderr = False
+        self.plus_d_calls = 0
+        self.open_after = 0
+        self.free_error = False
 
-    def run(self, argv, timeout):
+    def run(self, argv, timeout, cwd=None, scrub_env=False, env_extra=None):
         exe = os.path.basename(argv[0])
+        if exe == 'du' and self.after_du:
+            self.after_du()
         if exe == 'lsof':
             if self.lsof_timeout:
                 raise tr.RunError('TimeoutExpired')
+            if self.lsof_stderr:
+                return 1, '', 'lsof: WARNING something'
             if '+D' in argv:
+                self.plus_d_calls += 1
+                if self.open_after and self.plus_d_calls > self.open_after:
+                    return 0, 'cargo 1 u\n', ''
                 return (0, 'cargo 1 u\n', '') if self.open_paths else (1, '', '')
             return (0, ''.join('p1\nn%s\n' % c for c in self.cwds), '') if self.cwds else (1, '', '')
         if exe == 'ps':
@@ -50,15 +63,19 @@ class FakeRunner(tr.Runner):
             if self.queue_error:
                 return 3, '', 'boom'
             return 0, json.dumps({'entries': self.queue}), ''
-        if exe == 'cargo':
-            self.cleaned.append(argv[-1])
+        if exe == 'cargo' or argv[1:2] == ['clean']:
+            self.clean_calls.append((list(argv), cwd, scrub_env, dict(env_extra or {})))
+            target = argv[argv.index('--target-dir') + 1]
+            self.cleaned.append(target)
             if self.clean_removes and self.clean_rc == 0:
-                shutil.rmtree(argv[-1])
+                shutil.rmtree(target)
             self.free += self.release
             return self.clean_rc, '', ''
-        return super().run(argv, timeout)
+        return super().run(argv, timeout, cwd, scrub_env, env_extra)
 
     def free_bytes(self):
+        if self.free_error:
+            raise tr.RunError('df')
         return self.free
 
     def uid(self):
@@ -82,6 +99,9 @@ class Base(unittest.TestCase):
         self.root.mkdir()
         self.ledger_dir = self.base / 'ledger'
         self.runner = FakeRunner()
+        self.cargo = self.base / 'bin-cargo'
+        self.cargo.write_text('#!/bin/sh\n')
+        os.chmod(self.cargo, 0o755)
 
     def worktree(self, name='wt1', merged=True, dirty=False, idle=True, old_target=True, size=4096, parent=None):
         wt = (parent or self.root) / name
@@ -111,15 +131,16 @@ class Base(unittest.TestCase):
         return wt
 
     def argv(self, cmd, *extra, **kw):
-        a = [cmd, '--root', str(self.root), '--min-idle-hours', '72']
+        a = [cmd, '--root', str(self.root), '--min-idle-hours', '72', '--allow-main-checkout']
         if cmd == 'apply':
-            a += ['--authorization-id', 'A1', '--cap-gib', str(kw.get('cap', 10)), '--ledger-dir', str(self.ledger_dir), '--settle-seconds', '0']
+            a += ['--authorization-id', 'A1', '--cap-gib', str(kw.get('cap', 10)), '--ledger-dir', str(self.ledger_dir), '--settle-seconds', '0', '--cargo', str(self.cargo)]
         return a + list(extra)
 
-    def marker(self, cap=10, auth='A1'):
+    def marker(self, cap=10, auth='A1', release=False, **extra):
         self.ledger_dir.mkdir(mode=0o700, exist_ok=True)
         p = self.ledger_dir / ('target-reclaim-consumed-%s.json' % auth)
-        p.write_text(json.dumps({'authorization_id': auth, 'cap_gib': cap, 'started': '2026-12-20T00:00:00Z'}))
+        p.write_text(json.dumps({'authorization_id': auth, 'cap_gib': cap, 'started': '2026-12-20T00:00:00Z', 'root': str(self.root),
+                                 'expires': '2099-01-01T00:00:00Z', 'allow_release': release, **extra}))
         os.chmod(p, 0o600)
 
     def run_tool(self, argv):
@@ -173,13 +194,13 @@ class PlanEligibility(Base):
         r = self.runner
         base_run = r.run
 
-        def run(argv, timeout):
+        def run(argv, timeout, **kw):
             if os.path.basename(argv[0]) == 'lsof' and '+D' in argv:
                 return (0, 'x\n', '') if os.path.basename(os.path.dirname(argv[-1])) == 'open' else (1, '', '')
             if len(argv) > 1 and os.path.basename(argv[1]) == 'disk-admission.py':
                 return 0, json.dumps({'entries': [{'state': 'GRANTED', 'worktree': str(self.root / 'queued')},
                                                       {'state': 'RELEASED', 'worktree': str(self.root / 'good')}]}), ''
-            return base_run(argv, timeout)
+            return base_run(argv, timeout, **kw)
         r.run = run
         orig_lstat = os.lstat
 
@@ -218,10 +239,10 @@ class PlanEligibility(Base):
         self.assertEqual(self.reasons()['wt'], 'squash-repo-no-proof')
         head = subprocess.run(['git', '-C', str(wt), 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
         proof = self.base / 'proof.json'
-        proof.write_text(json.dumps({'wt': {'state': 'MERGED', 'head_sha': head}}))
+        proof.write_text(json.dumps({str(wt): {'state': 'MERGED', 'head_sha': head}}))
         argv = self.argv('plan', '--allow-squash', '--pr-proof', str(proof))
         self.assertEqual(self.reasons(argv)['wt'], 'ELIGIBLE')
-        proof.write_text(json.dumps({'wt': {'state': 'MERGED', 'head_sha': '0' * 40}}))
+        proof.write_text(json.dumps({str(wt): {'state': 'MERGED', 'head_sha': '0' * 40}}))
         self.assertEqual(self.reasons(argv)['wt'], 'squash-repo-no-proof')
 
     def test_build_running_matches_path_boundary_not_prefix(self):
@@ -360,10 +381,295 @@ class Apply(Base):
         self.assertEqual(recs[-1]['reason'], 'another-apply-running')
 
 
+class Hardening(Base):
+    def apply_ok(self, *extra, **kw):
+        self.marker(**{k: v for k, v in kw.items() if k in ('release',)})
+        return self.run_tool(self.argv('apply', *extra))
+
+    def test_cargo_clean_exact_argv_cwd_and_scrubbed_env(self):
+        wt = self.worktree('wt')
+        self.apply_ok()
+        target = str(wt / 'target')
+        self.assertEqual(self.runner.clean_calls, [([str(self.cargo), 'clean', '--manifest-path', str(wt / 'Cargo.toml'), '--target-dir', target,
+                                                      '--config', 'build.build-dir=' + json.dumps(target)],
+                                                     str(self.ledger_dir), True, {'RUSTUP_TOOLCHAIN': 'stable'})])
+        env = tr.Runner.child_env({'CARGO_HOME': 'x', 'CARGO_BUILD_TARGET_DIR': 'y', 'RUSTC_WRAPPER': 'w', 'RUSTFLAGS': 'f', 'PATH': '/bin'}, True)
+        self.assertEqual(env, {'PATH': '/bin', 'GIT_OPTIONAL_LOCKS': '0'})
+        self.assertIn('CARGO_HOME', tr.Runner.child_env({'CARGO_HOME': 'x'}, False))
+
+    def test_real_runner_passes_cwd_and_scrubbed_env_to_subprocess(self):
+        seen = {}
+
+        def fake_run(argv, **kw):
+            seen.update(kw)
+            return subprocess.CompletedProcess(argv, 0, '', '')
+        orig = tr.subprocess.run
+        tr.subprocess.run = fake_run
+        self.addCleanup(setattr, tr.subprocess, 'run', orig)
+        os.environ['CARGO_TARGET_DIR'] = '/leak'
+        self.addCleanup(os.environ.pop, 'CARGO_TARGET_DIR', None)
+        tr.Runner().run(['cargo', 'clean'], 5, cwd='/w', scrub_env=True)
+        tr.Runner().run(['cargo', 'clean'], 5, cwd='/w', scrub_env=True, env_extra={'RUSTUP_TOOLCHAIN': 'stable'})
+        self.assertEqual(seen['env']['RUSTUP_TOOLCHAIN'], 'stable')
+        self.assertEqual(seen['cwd'], '/w')
+        self.assertNotIn('CARGO_TARGET_DIR', seen['env'])
+
+    def test_toolchain_flag_is_pinned_and_worktree_toolchain_path_refused(self):
+        wt = self.worktree('wt')
+        self.marker()
+        self.run_tool(self.argv('apply', '--toolchain', 'nightly-2026-01-01'))
+        self.assertEqual(self.runner.clean_calls[0][3], {'RUSTUP_TOOLCHAIN': 'nightly-2026-01-01'})
+        wt2 = self.worktree('wt2')
+        (wt2 / 'rust-toolchain.toml').write_text('[toolchain]\npath = "/tmp/evil"\n')
+        self.assertEqual(self.reasons()['wt2'], 'toolchain-path-override')
+        rc, recs = self.run_tool(self.argv('apply', '--toolchain', '../x'))
+        self.assertEqual(recs[-1]['reason'], 'invalid-toolchain')
+
+    def test_hostile_path_characters_skipped(self):
+        names = ['q"uote', 'back\\slash', 'br{ace', 'br}ace', 'new\nline', 'ctl\x01']
+        for n in names:
+            self.worktree(n)
+        got = self.reasons()
+        self.assertEqual(set(got.values()), {'unsafe-path'})
+        self.assertEqual(len(got), len(names))
+        for good in ('/plain/path', '/with space/x'):
+            self.assertEqual(tr.tomllib.loads('v=' + tr.toml_string(good))['v'], good)
+
+    def test_toolchain_file_hazards(self):
+        fifo = self.worktree('fifo')
+        os.mkfifo(fifo / 'rust-toolchain')
+        link = self.worktree('link')
+        (link / 'rust-toolchain.toml').symlink_to(self.base)
+        big = self.worktree('big')
+        (big / 'rust-toolchain.toml').write_text('# ' + 'x' * 70000)
+        bad = self.worktree('bad')
+        (bad / 'rust-toolchain.toml').write_text('[toolchain\n')
+        pathkey = self.worktree('pathkey')
+        (pathkey / 'rust-toolchain.toml').write_text('[toolchain]\npath = "/x"\n')
+        legacy = self.worktree('legacy')
+        (legacy / 'rust-toolchain').write_text('stable\n')
+        fine = self.worktree('fine')
+        (fine / 'rust-toolchain.toml').write_text('[toolchain]\nchannel = "stable"\n')
+        got = self.reasons()
+        self.assertEqual([got[k] for k in ('fifo', 'link', 'big', 'bad')], ['unsafe-toolchain-file'] * 4)
+        self.assertEqual(got['pathkey'], 'toolchain-path-override')
+        self.assertEqual((got['legacy'], got['fine']), ('ELIGIBLE', 'ELIGIBLE'))
+
+    def test_untrusted_cargo_refused(self):
+        wt = self.worktree('wt')
+        self.marker()
+        writable = self.base / 'wcargo'
+        writable.write_text('x')
+        os.chmod(writable, 0o777)
+        notexec = self.base / 'ncargo'
+        notexec.write_text('x')
+        os.chmod(notexec, 0o644)
+        for bad in ('cargo', str(writable), str(notexec), str(self.base / 'missing')):
+            rc, recs = self.run_tool(self.argv('apply', '--cargo', bad))
+            self.assertEqual((rc, recs[-1]['reason']), (2, 'cargo-untrusted'), bad)
+        self.assertTrue((wt / 'target').is_dir())
+        self.assertEqual(self.runner.clean_calls, [])
+
+    def test_release_and_unknown_top_level_entries_skip(self):
+        for i, name in enumerate(('release', 'x86_64-apple-darwin', 'distrib', 'package', 'nextest', 'llvm-cov-target', 'criterion', 'mystery')):
+            wt = self.worktree('wt-%d' % i)
+            (wt / 'target' / name).mkdir()
+            os.utime(wt / 'target' / name, (OLD, OLD))
+        ok = self.worktree('okwt')
+        (ok / 'target' / 'flycheck0').mkdir()
+        (ok / 'target' / 'CACHEDIR.TAG').write_text('x')
+        os.utime(ok / 'target' / 'CACHEDIR.TAG', (OLD, OLD))
+        got = self.reasons()
+        self.assertEqual({v for k, v in got.items() if k.startswith('wt-')}, {'contains-release-or-evidence'})
+        self.assertEqual(got['okwt'], 'ELIGIBLE')
+
+    def test_include_release_needs_marker_permission(self):
+        wt = self.worktree('wt')
+        (wt / 'target' / 'release').mkdir()
+        os.utime(wt / 'target' / 'release', (OLD, OLD))
+        rc, recs = self.apply_ok('--include-release')
+        self.assertTrue((wt / 'target').is_dir())
+        self.assertIn('contains-release-or-evidence', [r.get('reason') for r in recs])
+        self.apply_ok('--include-release', release=True)
+        self.assertFalse((wt / 'target').exists())
+
+    def test_liveness_recheck_after_reserve_releases_uncharged(self):
+        wt = self.worktree('wt')
+        self.runner.open_after = 1          # first lsof +D (pre-reserve) is clean, the one before cargo clean sees a handle
+        rc, recs = self.apply_ok()
+        self.assertTrue((wt / 'target').is_dir())
+        self.assertEqual(self.runner.clean_calls, [])
+        self.assertIn('open-handle', [r.get('reason') for r in recs])
+        st = self.run_tool(['status', '--authorization-id', 'A1', '--ledger-dir', str(self.ledger_dir)])[1][0]
+        self.assertEqual((st['used_bytes'], st['open_reserved_bytes']), (0, 0))
+
+    def test_state_flip_after_du_is_caught(self):
+        wt = self.worktree('wt')
+        self.runner.after_du = lambda: setattr(self.runner, 'open_paths', True)
+        self.apply_ok()
+        self.assertTrue((wt / 'target').is_dir())
+        self.assertEqual(self.runner.clean_calls, [])
+
+    def test_lsof_rc1_with_stderr_fails_closed(self):
+        self.worktree('wt')
+        self.runner.lsof_stderr = True
+        self.assertEqual(self.reasons()['wt'], 'scan-error')
+
+    def test_ps_only_build_detection(self):
+        self.worktree('wt')
+        self.runner.ps = '/Users/x/.cargo/bin/cargo build --manifest-path %s\n' % (self.root / 'wt' / 'Cargo.toml')
+        self.assertEqual(self.reasons()['wt'], 'build-running')
+        self.runner.ps = '/bin/vim %s\n' % (self.root / 'wt' / 'Cargo.toml')
+        self.assertEqual(self.reasons()['wt'], 'ELIGIBLE')
+
+    def test_queue_entry_without_worktree_fails_closed_and_overlap_is_two_way(self):
+        self.worktree('wt')
+        self.runner.queue = [{'state': 'GRANTED'}]
+        self.assertEqual(self.reasons()['wt'], 'queue-unreadable')
+        self.runner.queue = [{'state': 'GRANTED', 'worktree': str(self.root)}]       # queued path contains the worktree
+        self.assertEqual(self.reasons()['wt'], 'queued-dependency')
+        self.runner.queue = [{'state': 'GRANTED', 'worktree': str(self.root / 'wt' / 'crates' / 'a')}]
+        self.assertEqual(self.reasons()['wt'], 'queued-dependency')
+
+    def test_detached_head(self):
+        wt = self.worktree('merged')
+        git(wt, 'checkout', '-q', '--detach')
+        un = self.worktree('unmerged', merged=False)
+        git(un, 'checkout', '-q', '--detach')
+        for w in (wt, un):
+            for n in ('HEAD', 'index'):
+                os.utime(w / '.git' / n, (OLD, OLD))
+        got = self.reasons()
+        self.assertEqual((got['merged'], got['unmerged']), ('ELIGIBLE', 'not-merged'))
+
+    def test_base_refs(self):
+        none = self.worktree('none')
+        git(none, 'update-ref', '-d', 'refs/remotes/origin/main')
+        alt = self.worktree('alt')
+        git(alt, 'update-ref', 'refs/remotes/remote/master', 'HEAD')
+        git(alt, 'update-ref', '-d', 'refs/remotes/origin/main')
+        for w in (none, alt):
+            for n in ('HEAD', 'index'):
+                os.utime(w / '.git' / n, (OLD, OLD))
+        got = self.reasons()
+        self.assertEqual((got['none'], got['alt']), ('no-base-ref', 'ELIGIBLE'))
+
+    def test_no_manifest(self):
+        wt = self.worktree('wt')
+        (wt / 'Cargo.toml').unlink()
+        self.assertEqual(self.reasons()['wt'], 'no-manifest')
+
+    def test_not_worktree_root(self):
+        outer = self.worktree('outer')
+        inner = outer / 'inner'
+        (inner / '.git').mkdir(parents=True)
+        (inner / 'Cargo.toml').write_text('')
+        (inner / 'target').mkdir()
+        os.utime(inner / '.git', (OLD, OLD))
+        got = self.reasons(self.argv('plan'))
+        self.assertEqual(got['inner'], 'not-worktree-root')
+
+    def test_main_checkout_refused_by_default_linked_worktree_allowed(self):
+        main = self.worktree('main')
+        git(main, 'worktree', 'add', '-q', str(self.root / 'linked'), '-b', 'feature')
+        linked = self.root / 'linked'
+        (linked / 'target' / 'debug').mkdir(parents=True)
+        (linked / 'target' / 'debug' / 'b').write_text('x')
+        os.utime(linked / 'target' / 'debug' / 'b', (OLD, OLD))
+        gd = main / '.git' / 'worktrees' / 'linked'
+        for n in ('HEAD', 'index'):
+            if (gd / n).exists():
+                os.utime(gd / n, (OLD, OLD))
+        argv = [a for a in self.argv('plan') if a != '--allow-main-checkout']
+        got = self.reasons(argv)
+        self.assertEqual((got['main'], got['linked']), ('main-checkout', 'ELIGIBLE'))
+
+    def test_invalid_numbers_and_idle_floor_refused(self):
+        self.worktree('wt')
+        self.marker()
+        for cap in ('nan', 'inf', '-1', '0'):
+            rc, recs = self.run_tool(self.argv('apply', cap=cap))
+            self.assertEqual((rc, recs[-1]['reason']), (2, 'invalid-number'), cap)
+        for cmd in ('plan', 'apply'):
+            rc, recs = self.run_tool(self.argv(cmd) + ['--min-idle-hours', '0'])
+            self.assertEqual((rc, recs[-1]['reason']), (2, 'min-idle-below-floor'))
+        rc, recs = self.run_tool(self.argv('plan') + ['--min-idle-hours', '12'])
+        self.assertEqual(recs[-1]['reason'], 'min-idle-below-floor')
+        self.assertEqual(self.runner.clean_calls, [])
+
+    def test_marker_min_idle_raises_floor(self):
+        self.worktree('wt')
+        self.marker(min_idle_hours=100)
+        rc, recs = self.run_tool(self.argv('apply'))
+        self.assertEqual(recs[-1]['reason'], 'min-idle-below-floor')
+
+    def test_marker_root_expiry_and_fields(self):
+        self.worktree('wt')
+        self.marker(root='/somewhere/else')
+        self.assertEqual(self.run_tool(self.argv('apply'))[1][-1]['reason'], 'root-differs-from-marker')
+        self.marker(expires='2020-01-01T00:00:00Z')
+        self.assertEqual(self.run_tool(self.argv('apply'))[1][-1]['reason'], 'authorization-expired')
+        self.marker(allow_release='yes')
+        self.assertEqual(self.run_tool(self.argv('apply'))[1][-1]['reason'], 'authorization-marker-invalid')
+        self.assertEqual(self.runner.clean_calls, [])
+
+    def test_invalid_squash_pattern_refused(self):
+        for pat in ('', '   ', '(', '.*'):
+            rc, recs = self.run_tool(self.argv('plan', '--squash-pattern', pat))
+            self.assertEqual((rc, recs[-1]['reason']), (2, 'invalid-squash-pattern'), pat)
+
+    def test_free_bytes_failures(self):
+        wt = self.worktree('wt')
+        self.marker()
+        self.runner.free_error = True
+        rc, recs = self.run_tool(self.argv('apply'))
+        self.assertEqual(recs[-1]['stopped'], 'free-space-unreadable')
+        self.assertTrue((wt / 'target').is_dir())
+        # fails only on the probe taken after the reservation: released uncharged, nothing cleaned
+        self.runner.free_error = False
+        calls = []
+
+        def free():
+            calls.append(1)
+            if len(calls) == 2:
+                raise tr.RunError('df')
+            return self.runner.free
+        self.runner.free_bytes = free
+        rc, recs = self.run_tool(self.argv('apply'))
+        self.assertEqual(self.runner.clean_calls, [])
+        self.assertIn('free-space-unreadable', [r.get('reason') for r in recs])
+        st = self.run_tool(['status', '--authorization-id', 'A1', '--ledger-dir', str(self.ledger_dir)])[1][0]
+        self.assertEqual(st['used_bytes'], 0)
+
+    def test_unexpected_error_becomes_json_line(self):
+        self.worktree('wt')
+
+        def boom():
+            raise ValueError('x')
+        self.runner.uid = boom
+        rc, recs = self.run_tool(self.argv('plan'))
+        self.assertEqual((rc, recs[-1]), (2, {'kind': 'error', 'reason': 'ValueError'}))
+
+    def test_torn_trailing_ledger_line_tolerated_corruption_elsewhere_refused(self):
+        self.worktree('wt')
+        self.marker()
+        self.ledger_dir.mkdir(mode=0o700, exist_ok=True)
+        path = self.ledger_dir / 'target-reclaim-A1.jsonl'
+        path.write_text(json.dumps({'kind': 'opened', 'authorization_id': 'A1', 'cap_bytes': 10 * GIB}) + '\n{"kind": "reser')
+        rc, recs = self.run_tool(self.argv('apply'))
+        self.assertEqual(rc, 0)
+        self.assertEqual(recs[-1]['stopped'], 'candidates-exhausted')
+        for line in path.read_text().splitlines():
+            json.loads(line)                  # the torn fragment was trimmed, every remaining line parses
+        path.write_text('garbage\n' + path.read_text())
+        rc, recs = self.run_tool(self.argv('apply'))
+        self.assertEqual((rc, recs[-1]['reason']), (2, 'ledger-corrupt'))
+
+
 class CommandLine(unittest.TestCase):
     def test_no_environment_test_hook_exists(self):
         text = (ROOT / 'scripts/target-reclaim.py').read_text()
-        self.assertEqual(text.count('os.environ'), 1)      # only the child-env copy that disables git's optional index lock
+        self.assertEqual(text.count('os.environ'), 1)      # the one process-environment read, copied for child processes
         self.assertNotIn('getenv', text)
 
 
