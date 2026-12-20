@@ -44,10 +44,9 @@ TERMINAL_QUEUE = ('RELEASED', 'CANCELLED', 'EXPIRED')
 BASE_REFS = ('origin/main', 'origin/master', 'remote/main', 'remote/master')
 PROTECTED_RE = re.compile(r'evidence|release|credential|(^|[-_.])qa([-_.]|$)', re.I)
 SHARED_NAMES = ('.cargo', 'shared-target')
-ALLOWED_TOP = ('debug', 'doc', 'tmp', '.rustc_info.json', 'CACHEDIR.TAG', '.fingerprint', '.future-incompat-report.json', '.metadata_never_index')
+ALLOWED_TOP = ('debug', 'doc', 'tmp', '.rustc_info.json', '.rustdoc_fingerprint.json', 'CACHEDIR.TAG', '.fingerprint', '.future-incompat-report.json', '.metadata_never_index')
 MIN_IDLE_FLOOR = 24.0
 DEFAULT_SQUASH_PATTERN = r'agent-assembly|aasm'
-BUILD_TOOLS = ('cargo', 'rustc', 'rustdoc', 'rustup', 'clippy-driver', 'cargo-clippy')
 SKIP_DIRS = ('target', '.git', 'node_modules', '.venv')
 DATA_VOLUME = '/System/Volumes/Data'
 ADMISSION = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'disk-admission.py')
@@ -91,6 +90,9 @@ class Runner:
             return int(out.strip().split('\n')[1].split()[3]) * 1024
         except (ValueError, IndexError):
             raise RunError('df')
+
+    def device(self, path):
+        return os.stat(path).st_dev
 
     def now(self):
         return time.time()
@@ -165,9 +167,14 @@ class Ledger:
         tail = lines.pop()  # empty when the file ends with a newline
         try:
             records = [json.loads(line) for line in lines if line.strip()]
+            if not all(isinstance(r, dict) for r in records):
+                raise ValueError('record')
             if tail.strip():
                 try:
-                    records.append(json.loads(tail))
+                    parsed = json.loads(tail)
+                    if not isinstance(parsed, dict):
+                        raise Refused('ledger-corrupt')
+                    records.append(parsed)
                     if repair:
                         os.write(self.fd, b'\n')
                 except ValueError:
@@ -227,7 +234,7 @@ class Ledger:
         return t
 
 
-UNSAFE_PATH_RE = re.compile(r'["\\{}\x00-\x1f\x7f]')
+UNSAFE_PATH_RE = re.compile(r'["\\{}\s\x00-\x1f\x7f]')
 TOOLCHAIN_MAX = 65536
 
 
@@ -325,6 +332,8 @@ class Checker:
     def __init__(self, runner, a, release_ok=False, min_idle_floor=MIN_IDLE_FLOOR):
         self.r = runner
         self.root = os.path.realpath(os.path.expanduser(a.root))
+        if len([c for c in self.root.split(os.sep) if c]) < 3 or self.root == os.path.realpath(os.path.expanduser('~')):
+            raise Refused('root-too-broad')
         if not finite_positive(a.min_idle_hours) or a.min_idle_hours < min_idle_floor:
             raise Refused('min-idle-below-floor')
         self.min_idle = a.min_idle_hours
@@ -348,7 +357,7 @@ class Checker:
         self.timeouts = {'git': 60, 'find': a.find_timeout, 'lsof': a.lsof_timeout, 'ps': 30, 'queue': 60}
 
     def git(self, wt, *args):
-        return self.r.run(['git', '-C', wt] + list(args), self.timeouts['git'])
+        return self.r.run(['git', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', wt] + list(args), self.timeouts['git'])
 
     def queued(self):
         rc, out, _ = self.r.run([sys.executable, ADMISSION, 'queue', 'status', '--json'], self.timeouts['queue'])
@@ -363,7 +372,7 @@ class Checker:
             raise RunError('queue-parse')
 
     def build_running(self, wt):
-        """True when a cargo/rustc process has its cwd in, or an argument naming a path in, the worktree (path-boundary match)."""
+        """True when a cargo/rustc process has its cwd in the worktree, or any process command line names the worktree (path-boundary match)."""
         rc, out, err = self.r.run(['/usr/sbin/lsof', '-w', '-a', '-d', 'cwd', '-c', 'cargo', '-c', 'rustc', '-Fpn'], self.timeouts['lsof'])
         if rc not in (0, 1) or (rc == 1 and err.strip()):
             raise RunError('lsof-cwd')
@@ -373,15 +382,8 @@ class Checker:
         rc, out, _ = self.r.run(['ps', '-axo', 'command='], self.timeouts['ps'])
         if rc != 0:
             raise RunError('ps')
-        for line in out.splitlines():
-            tokens = line.split()
-            if not tokens or os.path.basename(tokens[0]) not in BUILD_TOOLS:
-                continue
-            for tok in tokens[1:]:
-                for cand in (tok, tok.split('=', 1)[-1]):
-                    if cand.startswith('/') and within(os.path.normpath(cand), wt):
-                        return True
-        return False
+        named = re.compile(re.escape(wt) + r'(?=/|\s|$|[:,;=\'"])')  # whole command line, path-boundary: `fornax-x` never matches `fornax`
+        return any(named.search(line) for line in out.splitlines())
 
     def check(self, wt, target):
         """Return (reason, detail). reason None means eligible; detail carries idle_hours."""
@@ -408,8 +410,7 @@ class Checker:
             if os.lstat(real_t).st_uid != r.uid():
                 return 'foreign-owner', {}
             if not self.release_ok:
-                extra = [n for n in os.listdir(real_t) if n not in ALLOWED_TOP and not n.startswith('flycheck')]
-                if extra:
+                if self.contents_problem(real_t):
                     return 'contains-release-or-evidence', {}
             if not os.path.isfile(os.path.join(real_wt, 'Cargo.toml')):
                 return 'no-manifest', {}
@@ -469,6 +470,25 @@ class Checker:
         except OSError:
             return 'scan-error', {}
 
+    def contents_problem(self, real_t):
+        if self.release_ok:
+            return None
+        if any(n not in ALLOWED_TOP and not n.startswith('flycheck') for n in os.listdir(real_t)):
+            return 'contains-release-or-evidence'
+        return None
+
+    def tracked_dirty(self, real_wt):
+        rc, status, _ = self.git(real_wt, 'status', '--porcelain', '--untracked-files=no')
+        if rc != 0:
+            raise RunError('git-status')
+        return bool(status.strip())
+
+    def recent_write(self, real_t):
+        rc, out, _ = self.r.run(['find', real_t, '-type', 'f', '-mmin', '-%d' % max(1, int(self.min_idle * 60)), '-print', '-quit'], self.timeouts['find'])
+        if rc != 0:
+            raise RunError('find')
+        return bool(out.strip())
+
     def recheck(self, wt, target):
         """Liveness and identity probes repeated immediately before deletion; returns a reason or None."""
         try:
@@ -476,6 +496,16 @@ class Checker:
                     or not os.path.isdir(target):
                 return 'symlink-or-missing'
             real_wt, real_t = os.path.realpath(wt), os.path.realpath(target)
+            if UNSAFE_PATH_RE.search(real_wt) or UNSAFE_PATH_RE.search(real_t):
+                return 'unsafe-path'
+            if os.path.exists(os.path.join(real_t, '.ca-keep')):
+                return 'keep-marker'
+            if self.contents_problem(real_t):
+                return 'contains-release-or-evidence'
+            if self.tracked_dirty(real_wt):
+                return 'dirty'
+            if self.recent_write(real_t):
+                return 'recent-write'
             if any(self.match_queue(q, real_wt) for q in self.queued()):
                 return 'queued-dependency'
             rc, out, err = self.r.run(['/usr/sbin/lsof', '-w', '+D', real_t], self.timeouts['lsof'])
@@ -542,6 +572,10 @@ def trusted_cargo(path):
     return path
 
 
+def clean_argv(cargo, wt, target, build_dir):
+    return [cargo, 'clean', '--manifest-path', os.path.join(wt, 'Cargo.toml'), '--target-dir', target, '--config', 'build.build-dir=' + build_dir]
+
+
 def skip(ledger, target, reason, detail=None):
     ledger.note({'kind': 'skipped', 'path': target, 'reason': reason})
     emit(dict(detail or {}, kind='skip', path=target, reason=reason))
@@ -554,6 +588,12 @@ def cmd_apply(a, runner):
     Ledger.check_dir(directory, True)
     if not finite_positive(a.cap_gib) or (a.target_free_gib is not None and not finite_positive(a.target_free_gib)):
         raise Refused('invalid-number')
+    root = os.path.realpath(os.path.expanduser(a.root))
+    try:
+        if runner.device(root) != runner.device(DATA_VOLUME):
+            raise Refused('root-on-other-device')
+    except OSError:
+        raise Refused('root-device-unknown')
     marker = read_marker(directory, a.authorization_id, a.cap_gib, os.path.realpath(os.path.expanduser(a.root)), runner)
     cargo = trusted_cargo(a.cargo)
     if not re.match(r'^[A-Za-z0-9._-]{1,64}$', a.toolchain):
@@ -619,8 +659,7 @@ def _apply_locked(a, runner, ledger, marker, cargo):
         try:
             # cwd is the ledger dir and the toolchain is pinned here, so a worktree's rust-toolchain, .cargo/config.toml or rustup
             # override cannot choose what runs. No --offline/--frozen: they add nothing to `cargo clean` and --frozen needs a lockfile.
-            rc, _, err = runner.run([cargo, 'clean', '--manifest-path', os.path.join(wt, 'Cargo.toml'), '--target-dir', target,
-                                     '--config', 'build.build-dir=' + build_dir],
+            rc, _, err = runner.run(clean_argv(cargo, wt, target, build_dir),
                                     a.clean_timeout, cwd=ledger.dir, scrub_env=True, env_extra={'RUSTUP_TOOLCHAIN': a.toolchain})
         except RunError as exc:
             rc, err = -1, str(exc)
@@ -629,9 +668,11 @@ def _apply_locked(a, runner, ledger, marker, cargo):
             free_after = runner.free_bytes()
         except RunError:
             free_after = free_before
-        present = os.path.lexists(target)
+        present = os.path.lexists(target) and not (os.path.isdir(target) and not os.path.islink(target) and not os.listdir(target))
         measured = max(0, free_after - free_before)
-        charged = max(est, measured)
+        # Conservative over-charge: the df delta may include other processes' frees, so it is capped at twice the estimate. The cap is an
+        # honor-system same-uid limit, not a hard one.
+        charged = max(est, min(measured, 2 * est))
         rec = {'path': target, 'rc': rc, 'est_bytes': est, 'measured_bytes': measured, 'free_before_bytes': free_before,
                'free_after_bytes': free_after, 'still_present': present}
         ledger.finalize(rid, charged, rec)
