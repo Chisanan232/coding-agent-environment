@@ -332,6 +332,7 @@ class Checker:
     def __init__(self, runner, a, release_ok=False, min_idle_floor=MIN_IDLE_FLOOR):
         self.r = runner
         self.root = os.path.realpath(os.path.expanduser(a.root))
+        self.raw_root = os.path.abspath(os.path.expanduser(a.root))  # a process may have been started through a symlinked spelling of the root
         if len([c for c in self.root.split(os.sep) if c]) < 3 or self.root == os.path.realpath(os.path.expanduser('~')):
             raise Refused('root-too-broad')
         if not finite_positive(a.min_idle_hours) or a.min_idle_hours < min_idle_floor:
@@ -357,7 +358,7 @@ class Checker:
         self.timeouts = {'git': 60, 'find': a.find_timeout, 'lsof': a.lsof_timeout, 'ps': 30, 'queue': 60}
 
     def git(self, wt, *args):
-        return self.r.run(['git', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', wt] + list(args), self.timeouts['git'])
+        return self.r.run(['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-C', wt] + list(args), self.timeouts['git'])
 
     def queued(self):
         rc, out, _ = self.r.run([sys.executable, ADMISSION, 'queue', 'status', '--json'], self.timeouts['queue'])
@@ -371,33 +372,69 @@ class Checker:
         except (ValueError, KeyError, TypeError, AttributeError):
             raise RunError('queue-parse')
 
-    def build_running(self, wt):
-        """True when a cargo/rustc process has its cwd in the worktree, or any process command line names the worktree (path-boundary match)."""
+    def spellings(self, real_wt):
+        forms = {real_wt}
+        if within(real_wt, self.root):
+            forms.add(self.raw_root + real_wt[len(self.root):])
+        return forms
+
+    def build_running(self, real_wt):
+        """True when a cargo/rustc process has its cwd in the worktree, or any other process's command line names it, under either its
+        resolved or its unresolved spelling (path boundary: `fornax-x` never matches `fornax`). This process and its ancestors are ignored;
+        anything else naming the worktree (an editor, `claude --add-dir`) makes the entry skip conservatively."""
+        forms = self.spellings(real_wt)
         rc, out, err = self.r.run(['/usr/sbin/lsof', '-w', '-a', '-d', 'cwd', '-c', 'cargo', '-c', 'rustc', '-Fpn'], self.timeouts['lsof'])
         if rc not in (0, 1) or (rc == 1 and err.strip()):
             raise RunError('lsof-cwd')
         for line in out.splitlines():
-            if line.startswith('n') and within(os.path.realpath(line[1:]), wt):
+            if line.startswith('n') and any(within(os.path.realpath(line[1:]), f) or within(line[1:], f) for f in forms):
                 return True
-        rc, out, _ = self.r.run(['ps', '-axo', 'command='], self.timeouts['ps'])
+        rc, out, _ = self.r.run(['ps', '-axo', 'pid=,ppid=,command='], self.timeouts['ps'])
         if rc != 0:
             raise RunError('ps')
-        named = re.compile(re.escape(wt) + r'(?=/|\s|$|[:,;=\'"])')  # whole command line, path-boundary: `fornax-x` never matches `fornax`
-        return any(named.search(line) for line in out.splitlines())
+        rows, parent = [], {}
+        for line in out.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+                rows.append((int(parts[0]), parts[2]))
+                parent[int(parts[0])] = int(parts[1])
+        mine, pid = set(), os.getpid()
+        while pid and pid not in mine:
+            mine.add(pid)
+            pid = parent.get(pid, 0)
+        named = re.compile('(?:%s)(?=/|\\s|$|[:,;=\'"])' % '|'.join(re.escape(f) for f in sorted(forms)))
+        return any(pid not in mine and named.search(cmd) for pid, cmd in rows)
+
+    def identity(self, wt, target):
+        """Path identity shared by check and recheck: (reason, real_wt, real_t)."""
+        if os.path.islink(wt) or os.path.islink(target) or not os.path.isdir(target):
+            return 'symlink-or-missing', None, None
+        real_wt, real_t = os.path.realpath(wt), os.path.realpath(target)
+        if real_t != os.path.join(real_wt, 'target') or real_wt != os.path.abspath(wt):
+            return 'symlink-or-missing', None, None
+        if UNSAFE_PATH_RE.search(real_wt) or UNSAFE_PATH_RE.search(real_t):
+            return 'unsafe-path', None, None
+        if not within(real_t, self.root) or real_t == self.root:
+            return 'outside-root', None, None
+        if self.r.device(real_t) != self.r.device(DATA_VOLUME):
+            return 'other-device', None, None
+        return None, real_wt, real_t
+
+    @staticmethod
+    def cachedir_ok(real_t):
+        tag = os.path.join(real_t, 'CACHEDIR.TAG')  # cargo clean refuses a target without it; skip instead of failing the whole run
+        if os.path.islink(tag) or not os.path.isfile(tag):
+            return False
+        with open(tag, errors='replace') as f:
+            return f.read(64).startswith('Signature: 8a477f597d28d172789f06886806bc55')
 
     def check(self, wt, target):
         """Return (reason, detail). reason None means eligible; detail carries idle_hours."""
         r = self.r
         try:
-            if os.path.islink(wt) or os.path.islink(target) or not os.path.isdir(target):
-                return 'symlink-or-missing', {}
-            real_wt, real_t = os.path.realpath(wt), os.path.realpath(target)
-            if real_t != os.path.join(real_wt, 'target') or real_wt != os.path.abspath(wt):
-                return 'symlink-or-missing', {}
-            if UNSAFE_PATH_RE.search(real_wt) or UNSAFE_PATH_RE.search(real_t):
-                return 'unsafe-path', {}
-            if not within(real_t, self.root) or real_t == self.root:
-                return 'outside-root', {}
+            reason, real_wt, real_t = self.identity(wt, target)
+            if reason:
+                return reason, {}
             parts = os.path.relpath(real_t, os.path.dirname(self.root)).split(os.sep)
             if any(p in SHARED_NAMES or p.startswith('private-target') for p in parts):
                 return 'shared-target', {}
@@ -412,8 +449,7 @@ class Checker:
             if not self.release_ok:
                 if self.contents_problem(real_t):
                     return 'contains-release-or-evidence', {}
-            tag = os.path.join(real_t, 'CACHEDIR.TAG')  # cargo clean refuses a target without it; skip instead of failing the whole run
-            if os.path.islink(tag) or not os.path.isfile(tag) or not open(tag, errors='replace').read(64).startswith('Signature: 8a477f597d28d172789f06886806bc55'):
+            if not self.cachedir_ok(real_t):
                 return 'no-cachedir-tag', {}
             if not os.path.isfile(os.path.join(real_wt, 'Cargo.toml')):
                 return 'no-manifest', {}
@@ -493,34 +529,36 @@ class Checker:
         return bool(out.strip())
 
     def recheck(self, wt, target):
-        """Liveness and identity probes repeated immediately before deletion; returns a reason or None."""
+        """The deterministic and liveness checks repeated immediately before deletion: (reason or None, real_wt, real_t). The resolved
+        paths are what cargo clean receives."""
         try:
-            if os.path.islink(wt) or os.path.islink(target) or os.path.realpath(target) != os.path.join(os.path.realpath(wt), 'target') \
-                    or not os.path.isdir(target):
-                return 'symlink-or-missing'
-            real_wt, real_t = os.path.realpath(wt), os.path.realpath(target)
-            if any(self.match_queue(q, real_wt) for q in self.queued()):
-                return 'queued-dependency'
-            if UNSAFE_PATH_RE.search(real_wt) or UNSAFE_PATH_RE.search(real_t):
-                return 'unsafe-path'
-            if os.path.exists(os.path.join(real_t, '.ca-keep')):
-                return 'keep-marker'
-            if self.contents_problem(real_t):
-                return 'contains-release-or-evidence'
-            if self.tracked_dirty(real_wt):
-                return 'dirty'
-            if self.recent_write(real_t):
-                return 'recent-write'
-            rc, out, err = self.r.run(['/usr/sbin/lsof', '-w', '+D', real_t], self.timeouts['lsof'])
-            if rc not in (0, 1) or (rc == 1 and err.strip()):
-                return 'scan-error'
-            if out.strip():
-                return 'open-handle'
-            return 'build-running' if self.build_running(real_wt) else None
+            reason, real_wt, real_t = self.identity(wt, target)
+            if reason:
+                return reason, None, None
+            checks = (
+                lambda: 'queued-dependency' if any(self.match_queue(q, real_wt) for q in self.queued()) else None,
+                lambda: 'keep-marker' if os.path.exists(os.path.join(real_t, '.ca-keep')) else None,
+                lambda: 'contains-release-or-evidence' if self.contents_problem(real_t) else None,
+                lambda: None if self.cachedir_ok(real_t) else 'no-cachedir-tag',
+                lambda: 'dirty' if self.tracked_dirty(real_wt) else None,
+                lambda: 'recent-write' if self.recent_write(real_t) else None,
+                lambda: self.open_handle(real_t),
+                lambda: 'build-running' if self.build_running(real_wt) else None)
+            for check in checks:
+                reason = check()
+                if reason:
+                    return reason, None, None
+            return None, real_wt, real_t
         except RunError as exc:
-            return 'queue-unreadable' if str(exc).startswith('queue') else 'scan-error'
+            return ('queue-unreadable' if str(exc).startswith('queue') else 'scan-error'), None, None
         except OSError:
-            return 'scan-error'
+            return 'scan-error', None, None
+
+    def open_handle(self, real_t):
+        rc, out, err = self.r.run(['/usr/sbin/lsof', '-w', '+D', real_t], self.timeouts['lsof'])
+        if rc not in (0, 1) or (rc == 1 and err.strip()):
+            raise RunError('lsof')
+        return 'open-handle' if out.strip() else None
 
     @staticmethod
     def match_queue(q, real_wt):
@@ -573,6 +611,16 @@ def trusted_cargo(path):
     if not stat.S_ISREG(st.st_mode) or not os.access(real, os.X_OK) or st.st_uid not in (0, os.getuid()) or st.st_mode & 0o022:
         raise Refused('cargo-untrusted')
     return path
+
+
+def still_present(target):
+    """An empty leftover directory counts as removed; any doubt counts as present."""
+    if not os.path.lexists(target):
+        return False
+    try:
+        return not (os.path.isdir(target) and not os.path.islink(target) and not os.listdir(target))
+    except OSError:
+        return True
 
 
 def clean_argv(cargo, wt, target, build_dir):
@@ -646,10 +694,10 @@ def _apply_locked(a, runner, ledger, marker, cargo):
         if rid is None:
             skip(ledger, target, 'exceeds-remaining-cap', {'est_bytes': est})
             continue
-        build_dir = toml_string(target)
-        reason = None if build_dir else 'unsafe-path'
-        if reason is None:
-            reason = chk.recheck(wt, target)  # immediately before cargo clean, after the reservation
+        reason, real_wt, real_t = chk.recheck(wt, target)  # immediately before cargo clean, after the reservation
+        build_dir = toml_string(real_t) if reason is None else None
+        if reason is None and not build_dir:
+            reason = 'unsafe-path'
         if reason is None:
             try:
                 free_before = runner.free_bytes()
@@ -662,7 +710,7 @@ def _apply_locked(a, runner, ledger, marker, cargo):
         try:
             # cwd is the ledger dir and the toolchain is pinned here, so a worktree's rust-toolchain, .cargo/config.toml or rustup
             # override cannot choose what runs. No --offline/--frozen: they add nothing to `cargo clean` and --frozen needs a lockfile.
-            rc, _, err = runner.run(clean_argv(cargo, wt, target, build_dir),
+            rc, _, err = runner.run(clean_argv(cargo, real_wt, real_t, build_dir),
                                     a.clean_timeout, cwd=ledger.dir, scrub_env=True, env_extra={'RUSTUP_TOOLCHAIN': a.toolchain})
         except RunError as exc:
             rc, err = -1, str(exc)
@@ -671,7 +719,7 @@ def _apply_locked(a, runner, ledger, marker, cargo):
             free_after = runner.free_bytes()
         except RunError:
             free_after = free_before
-        present = os.path.lexists(target) and not (os.path.isdir(target) and not os.path.islink(target) and not os.listdir(target))
+        present = still_present(target)
         measured = max(0, free_after - free_before)
         # Conservative over-charge: the df delta may include other processes' frees, so it is capped at twice the estimate. The cap is an
         # honor-system same-uid limit, not a hard one.
