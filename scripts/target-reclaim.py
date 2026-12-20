@@ -35,6 +35,7 @@ import subprocess
 import sys
 import time
 import calendar
+import tomllib
 
 GIB = 2 ** 30
 MIN_REMAINING = GIB
@@ -226,6 +227,47 @@ class Ledger:
         return t
 
 
+UNSAFE_PATH_RE = re.compile(r'["\\{}\x00-\x1f\x7f]')
+TOOLCHAIN_MAX = 65536
+
+
+def toml_string(path):
+    """The path as a TOML basic string, or None when it does not round-trip exactly (never splice a raw path into a --config value)."""
+    encoded = json.dumps(path)
+    try:
+        return encoded if tomllib.loads('v=' + encoded)['v'] == path else None
+    except (tomllib.TOMLDecodeError, KeyError):
+        return None
+
+
+def toolchain_problem(wt):
+    """Inspect worktree-controlled rust-toolchain files without ever blocking on them or following links."""
+    for name in ('rust-toolchain.toml', 'rust-toolchain'):
+        try:
+            fd = os.open(os.path.join(wt, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return 'unsafe-toolchain-file'
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > TOOLCHAIN_MAX:
+                return 'unsafe-toolchain-file'
+            data = os.read(fd, TOOLCHAIN_MAX + 1).decode('utf-8', 'replace')
+        finally:
+            os.close(fd)
+        try:
+            doc = tomllib.loads(data)
+        except tomllib.TOMLDecodeError:
+            if name == 'rust-toolchain.toml':
+                return 'unsafe-toolchain-file'
+            continue  # legacy plain-text channel file
+        table = doc.get('toolchain')
+        if isinstance(table, dict) and 'path' in table:
+            return 'toolchain-path-override'
+    return None
+
+
 def finite_positive(x):
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x > 0
 
@@ -350,6 +392,8 @@ class Checker:
             real_wt, real_t = os.path.realpath(wt), os.path.realpath(target)
             if real_t != os.path.join(real_wt, 'target') or real_wt != os.path.abspath(wt):
                 return 'symlink-or-missing', {}
+            if UNSAFE_PATH_RE.search(real_wt) or UNSAFE_PATH_RE.search(real_t):
+                return 'unsafe-path', {}
             if not within(real_t, self.root) or real_t == self.root:
                 return 'outside-root', {}
             parts = os.path.relpath(real_t, os.path.dirname(self.root)).split(os.sep)
@@ -371,12 +415,9 @@ class Checker:
                 return 'no-manifest', {}
             if not self.allow_main and not os.path.isfile(os.path.join(real_wt, '.git')):
                 return 'main-checkout', {}
-            for name in ('rust-toolchain.toml', 'rust-toolchain'):
-                tf = os.path.join(real_wt, name)
-                if os.path.lexists(tf):
-                    with open(tf, errors='replace') as f:
-                        if re.search(r'^\s*path\s*=', f.read(65536), re.M):
-                            return 'toolchain-path-override', {}
+            problem = toolchain_problem(real_wt)
+            if problem:
+                return problem, {}
             rc, top, _ = self.git(real_wt, 'rev-parse', '--show-toplevel')
             if rc != 0 or os.path.realpath(top.strip()) != real_wt:
                 return 'not-worktree-root', {}
@@ -562,7 +603,10 @@ def _apply_locked(a, runner, ledger, marker, cargo):
         if rid is None:
             skip(ledger, target, 'exceeds-remaining-cap', {'est_bytes': est})
             continue
-        reason = chk.recheck(wt, target)  # immediately before cargo clean, after the reservation
+        build_dir = toml_string(target)
+        reason = None if build_dir else 'unsafe-path'
+        if reason is None:
+            reason = chk.recheck(wt, target)  # immediately before cargo clean, after the reservation
         if reason is None:
             try:
                 free_before = runner.free_bytes()
@@ -576,7 +620,7 @@ def _apply_locked(a, runner, ledger, marker, cargo):
             # cwd is the ledger dir and the toolchain is pinned here, so a worktree's rust-toolchain, .cargo/config.toml or rustup
             # override cannot choose what runs. No --offline/--frozen: they add nothing to `cargo clean` and --frozen needs a lockfile.
             rc, _, err = runner.run([cargo, 'clean', '--manifest-path', os.path.join(wt, 'Cargo.toml'), '--target-dir', target,
-                                     '--config', 'build.build-dir="%s"' % target, '--config', 'build.target-dir="%s"' % target],
+                                     '--config', 'build.build-dir=' + build_dir],
                                     a.clean_timeout, cwd=ledger.dir, scrub_env=True, env_extra={'RUSTUP_TOOLCHAIN': a.toolchain})
         except RunError as exc:
             rc, err = -1, str(exc)
