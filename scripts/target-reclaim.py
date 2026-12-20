@@ -496,6 +496,8 @@ class Checker:
                     or not os.path.isdir(target):
                 return 'symlink-or-missing'
             real_wt, real_t = os.path.realpath(wt), os.path.realpath(target)
+            if any(self.match_queue(q, real_wt) for q in self.queued()):
+                return 'queued-dependency'
             if UNSAFE_PATH_RE.search(real_wt) or UNSAFE_PATH_RE.search(real_t):
                 return 'unsafe-path'
             if os.path.exists(os.path.join(real_t, '.ca-keep')):
@@ -506,8 +508,6 @@ class Checker:
                 return 'dirty'
             if self.recent_write(real_t):
                 return 'recent-write'
-            if any(self.match_queue(q, real_wt) for q in self.queued()):
-                return 'queued-dependency'
             rc, out, err = self.r.run(['/usr/sbin/lsof', '-w', '+D', real_t], self.timeouts['lsof'])
             if rc not in (0, 1) or (rc == 1 and err.strip()):
                 return 'scan-error'
