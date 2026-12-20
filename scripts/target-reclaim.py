@@ -412,6 +412,9 @@ class Checker:
             if not self.release_ok:
                 if self.contents_problem(real_t):
                     return 'contains-release-or-evidence', {}
+            tag = os.path.join(real_t, 'CACHEDIR.TAG')  # cargo clean refuses a target without it; skip instead of failing the whole run
+            if os.path.islink(tag) or not os.path.isfile(tag) or not open(tag, errors='replace').read(64).startswith('Signature: 8a477f597d28d172789f06886806bc55'):
+                return 'no-cachedir-tag', {}
             if not os.path.isfile(os.path.join(real_wt, 'Cargo.toml')):
                 return 'no-manifest', {}
             if not self.allow_main and not os.path.isfile(os.path.join(real_wt, '.git')):
