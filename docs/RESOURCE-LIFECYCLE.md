@@ -149,6 +149,29 @@ at 50 GiB. Warning is the `low` tier. A target larger than its class estimate (`
 sweep or isolate, never an automatic deletion. Measure free space on the Data volume before and after every cleanup batch and stop on
 any inconsistency.
 
+**Per-worktree target reclaim (`target-reclaim.py`, HORO-2959).** Reviewed form of the one-off reclaim of whole `target/` directories of per-ticket
+worktrees (regenerable build output only). `plan` is read-only and prints every entry with a size estimate, plus a reason code for each skipped
+one; `apply` deletes; `status` prints ledger totals. Output is JSON lines. Every check fails closed and runs again for each entry immediately before
+its deletion: not a symlink; inside `--root` (default `~/Bryant-Developments`); not the shared target, `.cargo` or `private-target-*`; no
+evidence/qa/release/credential in the path; no `.ca-keep`; owned by the current uid; the worktree root is the target's parent; HEAD is an
+ancestor of `origin/main` or `origin/master` and the tracked tree is clean; `.git` HEAD and index idle for `--min-idle-hours` (72); no file in the
+target written inside that window; no open handle (`lsof +D`, bounded); not named by a non-terminal `disk-admission.py queue status` entry; no
+cargo/rustc whose cwd or absolute-path argument lies in the worktree (path-boundary match, so `fornax-x` never blocks `fornax`); not in the
+owner's `--exclude`/`--exclude-file` list. Squash-merge repositories (path matching `agent-assembly|aasm`) are refused unless `--allow-squash` is
+given with a `--pr-proof` file naming `MERGED` at the exact current HEAD. Deletion is `cargo clean --manifest-path ... --target-dir ...`, never
+`rm -rf`; a directory that is still present is reported and stops the run.
+
+*Authorization.* Each run needs an owner-written marker `target-reclaim-consumed-<id>.json` (`authorization_id`, `cap_gib`, `started`) in the
+ledger directory (`~/.cache/coding-agent-environment/reclaim`); without it `apply` refuses. The marker's cap is authoritative and `--cap-gib` must
+equal it. The append-only ledger `target-reclaim-<id>.jsonl` (file 0600, directory 0700, flock + fsync) takes a `reserved` charge before any
+deletion and finalizes it to max(estimate, measured `df` delta) afterwards; a crashed run leaves its reservation counted in full. A whole
+directory is never partly deleted, so an entry larger than the remaining cap is skipped; `apply` refuses when under 1 GiB remains. It also stops at
+`--target-free-gib`, at the cap, on any failed deletion, and when free space drops by more than 2 GiB across a deletion. The tool has no
+environment-variable hooks; tests inject a `Runner` through `main(argv, runner=...)`.
+
+*Status.* The tool and its tests exist in the repository. It is not installed, scheduled or enabled anywhere: nothing runs it automatically, and
+every reclaim needs a fresh owner-written marker.
+
 **Cost trade-off.** Dropping the shared `debug/deps` cost is a cold rebuild of every dependency for every project that uses it
 (minutes to tens of minutes per workspace on this host), so the cache is kept unless it is proven orphaned or the floor is at risk.
 `CARGO_INCREMENTAL=0` costs warm rebuild speed only on isolated one-shot targets, where there is none to lose.
