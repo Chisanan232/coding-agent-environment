@@ -318,6 +318,32 @@ class Reservations(Base):
         again = da.reserve('keep', 2 * GIB, proc.pid, self.path, lambda: 80 * GIB, now=NOW + timedelta(minutes=5))
         self.assertTrue(again['admit'], again)
 
+    def test_a_dead_holders_leftover_file_does_not_lend_its_floor_to_a_classless_reuse_of_the_label(self):
+        self.seed()
+        gate, _ = self.declare('python-gate', GATE_ARGV, 4 * GIB)
+        proc = subprocess.Popen(['/bin/sleep', '300'], stdin=subprocess.DEVNULL)
+        self.assertTrue(da.reserve('lbl', 4 * GIB, proc.pid, self.path, lambda: 45 * GIB, now=NOW, declared=gate)['admit'])
+        self.assertTrue(da.reserve('lbl', 4 * GIB, proc.pid, self.path, lambda: 45 * GIB, now=NOW)['admit'])   # same process refresh keeps it
+        proc.kill()
+        proc.wait()
+        leftover = self.path.parent / 'reservations/lbl.json'
+        self.assertTrue(leftover.exists())
+        reuse = self.reserve('lbl', None, 4 * GIB, 45 * GIB)       # new pid, no declaration, same label
+        self.assertFalse(reuse['admit'], reuse)
+        fresh = self.reserve('fresh-label', None, 4 * GIB, 45 * GIB)
+        self.assertEqual(reuse['reason'], fresh['reason'])
+        self.assertFalse(fresh['admit'])
+
+    def test_a_leftover_file_with_this_pid_but_another_start_token_is_not_this_process(self):
+        self.seed()
+        gate, _ = self.declare('python-gate', GATE_ARGV, 4 * GIB)
+        proc = subprocess.Popen(['/bin/sleep', '300'], stdin=subprocess.DEVNULL)
+        self.holders.append(proc)
+        self.assertTrue(da.reserve('lbl', 4 * GIB, proc.pid, self.path, lambda: 45 * GIB, now=NOW, declared=gate)['admit'])
+        self.assertEqual(da._own_declaration(self.path, 'lbl', proc.pid, lambda pid: 'another start token'), {})
+        self.assertEqual(da._own_declaration(self.path, 'lbl', proc.pid + 1, da.process_token), {})
+        self.assertEqual(da._own_declaration(self.path, 'lbl', proc.pid, da.process_token)['class'], 'python-gate')
+
     def test_the_low_tier_lane_cap_applies_only_to_proven_candidates(self):
         self.assertEqual(da.lanes_for('low', False, self.chrome()), da.LOW_TIER_LANES)
         self.assertEqual(da.lanes_for('low', False, {}), 0)
