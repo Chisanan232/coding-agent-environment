@@ -3,6 +3,7 @@
 from importlib.util import module_from_spec, spec_from_file_location
 import contextlib
 import shutil as _shutil
+import sys
 import unittest.mock as mock
 import io
 import json
@@ -44,6 +45,7 @@ class FakeRunner(tr.Runner):
         self.open_after = 0
         self.free_error = False
         self.on_plus_d = None
+        self.ps_pid = 99999
         self.on_queue = None
         self.queue_calls = 0
         self.clean_leaves_empty = False
@@ -70,7 +72,7 @@ class FakeRunner(tr.Runner):
                 return (0, 'cargo 1 u\n', '') if self.open_paths else (1, '', '')
             return (0, ''.join('p1\nn%s\n' % c for c in self.cwds), '') if self.cwds else (1, '', '')
         if exe == 'ps':
-            return 0, self.ps, ''
+            return 0, ''.join('%d 1 %s\n' % (self.ps_pid, l) for l in self.ps.splitlines()), ''
         if os.path.basename(argv[1]) == 'disk-admission.py':
             self.queue_calls += 1
             if self.on_queue:
@@ -845,6 +847,107 @@ class RealCargo(unittest.TestCase):
             self.assertFalse((wt / 'target' / 'debug').exists())
             for keep in ('Cargo.toml', 'Cargo.lock', 'src/lib.rs'):
                 self.assertTrue((wt / keep).exists(), keep)
+
+
+class Third(Base):
+    def test_parent_directory_symlink_swap_after_reserve(self):
+        grp = self.root / 'grp'
+        grp.mkdir()
+        wt = self.worktree('wt', parent=grp)
+        self.marker()
+
+        def swap():
+            os.rename(grp, self.root / 'grp-moved')
+            os.symlink(self.root / 'grp-moved', grp)
+        self.runner.on_queue = lambda n: swap() if n == 2 else None
+        rc, recs = self.run_tool(self.argv('apply'))
+        self.assertEqual(self.runner.clean_calls, [])
+        self.assertIn('symlink-or-missing', [r.get('reason') for r in recs])
+        st = self.run_tool(['status', '--authorization-id', 'A1', '--ledger-dir', str(self.ledger_dir)])[1][0]
+        self.assertEqual(st['used_bytes'], 0)
+
+    def test_data_volume_device_checked_per_target_in_check_and_recheck(self):
+        wt = self.worktree('wt')
+        self.runner.dev = {str(wt / 'target'): 7}
+        self.assertEqual(self.reasons()['wt'], 'other-device')
+        self.runner.dev = {}
+        self.marker()
+        self.runner.on_queue = lambda n: self.runner.dev.update({str(wt / 'target'): 7}) if n == 2 else None
+        rc, recs = self.run_tool(self.argv('apply'))
+        self.assertEqual(self.runner.clean_calls, [])
+        self.assertIn('other-device', [r.get('reason') for r in recs])
+
+    def test_cachedir_tag_removed_after_reserve_releases(self):
+        wt = self.worktree('wt')
+        self.marker()
+        self.runner.on_queue = lambda n: (wt / 'target' / 'CACHEDIR.TAG').unlink() if n == 2 else None
+        rc, recs = self.run_tool(self.argv('apply'))
+        self.assertEqual(self.runner.clean_calls, [])
+        self.assertIn('no-cachedir-tag', [r.get('reason') for r in recs])
+
+    def test_ps_matches_unresolved_spelling_and_ignores_own_ancestry(self):
+        self.worktree('wt')
+        alias = self.base / 'alias'
+        alias.symlink_to(self.root)
+        argv = ['plan', '--root', str(alias), '--min-idle-hours', '72', '--allow-main-checkout']
+        self.runner.ps = 'editor %s/wt/Cargo.toml' % alias
+        self.assertEqual(self.reasons(argv)['wt'], 'build-running')
+        self.runner.ps = 'editor %s/wt-other/Cargo.toml' % alias
+        self.assertEqual(self.reasons(argv)['wt'], 'ELIGIBLE')
+        self.runner.ps = 'claude --add-dir %s/wt' % self.root
+        self.runner.ps_pid = os.getpid()                       # this process, or an ancestor of it, is not a reason to skip
+        self.assertEqual(self.reasons(argv)['wt'], 'ELIGIBLE')
+        self.runner.ps_pid = 99999
+        self.assertEqual(self.reasons(argv)['wt'], 'build-running')
+
+    def test_still_present_treats_unreadable_dir_as_present(self):
+        wt = self.worktree('wt')
+        (wt / 'target' / 'debug' / 'blob').unlink()
+        (wt / 'target' / 'debug').rmdir()
+        (wt / 'target' / 'CACHEDIR.TAG').unlink()
+        self.assertFalse(tr.still_present(str(wt / 'target')))
+        with mock.patch.object(tr.os, 'listdir', side_effect=PermissionError):
+            self.assertTrue(tr.still_present(str(wt / 'target')))
+        self.assertFalse(tr.still_present(str(wt / 'gone')))
+
+
+class RealRunnerHermetic(Base):
+    """The real Runner against real subprocesses on temp files: no network, no cargo, nothing outside the temp dir."""
+
+    def checker(self):
+        return tr.Checker(tr.Runner(), tr.parser().parse_args(['plan', '--root', str(self.root), '--allow-main-checkout']))
+
+    def test_ps_parsing_finds_a_real_process_naming_the_worktree(self):
+        wt = self.worktree('wt')
+        sibling = self.worktree('wt-sibling')
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)', '%s/marker' % sibling])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.terminate)
+        time.sleep(0.5)
+        chk = self.checker()
+        self.assertFalse(chk.build_running(str(wt)))              # `wt` must not match `wt-sibling`
+        self.assertTrue(chk.build_running(str(sibling)))
+
+    def test_find_mmin_sees_only_recent_files(self):
+        wt = self.worktree('wt')
+        chk = self.checker()
+        self.assertFalse(chk.recent_write(str(wt / 'target')))
+        (wt / 'target' / 'debug' / 'fresh').write_text('x')
+        self.assertTrue(chk.recent_write(str(wt / 'target')))
+
+    def test_git_runs_with_fsmonitor_and_hooks_disabled(self):
+        wt = self.worktree('wt')
+        marker = self.base / 'fsmonitor-ran'
+        script = self.base / 'fsm.sh'
+        script.write_text('#!/bin/sh\ntouch %s\n' % marker)
+        os.chmod(script, 0o755)
+        git(wt, 'config', 'core.fsmonitor', str(script))
+        rc, out, _ = self.checker().git(str(wt), 'status', '--porcelain', '--untracked-files=no')
+        self.assertEqual(rc, 0)
+        self.assertFalse(marker.exists())
+        # control: without the override git does run the configured fsmonitor
+        subprocess.run(['git', '-C', str(wt), 'status'], capture_output=True)
+        self.assertTrue(marker.exists())
 
 
 class CommandLine(unittest.TestCase):
