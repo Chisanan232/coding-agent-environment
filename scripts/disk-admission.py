@@ -97,8 +97,11 @@ def next_latch(free_bytes, state):
     return False
 
 
-def decide(weight, free_bytes, state):
-    """Return (admit, new_state, reason) for one unit of work."""
+def decide(weight, free_bytes, state, class_floor=None):
+    """Return (admit, new_state, reason) for one unit of work.
+
+    class_floor (ADR 0017 revision 20) is a PROVEN per-class floor in bytes, EMERGENCY_BELOW <= floor < LOW_BELOW. It lets a heavy job
+    in the low tier through once free space is at least that floor. The latch above is judged first and is never relaxed."""
     if weight not in WEIGHTS:
         raise ValueError('weight must be heavy or light')
     current = tier(free_bytes)
@@ -107,6 +110,9 @@ def decide(weight, free_bytes, state):
         return False, new_state, '%s refused: latched until free space reaches 50 GiB (tier %s)' % (weight, current)
     if current in ADMITTED_TIERS[weight]:
         return True, new_state, '%s admitted in tier %s' % (weight, current)
+    if weight == 'heavy' and current == 'low' and class_floor is not None and EMERGENCY_BELOW <= class_floor < LOW_BELOW \
+            and free_bytes >= class_floor:
+        return True, new_state, 'heavy admitted in tier low under its %d GiB class floor' % (class_floor // GIB)
     return False, new_state, '%s refused in tier %s' % (weight, current)
 
 
@@ -308,6 +314,145 @@ LABEL_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9._-]{0,63}')
 DEFAULT_TTL = 4 * 3600
 MAX_TTL = 24 * 3600
 HEAVY_FLOOR = LOW_BELOW
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Workload-specific disk floors (ADR 0017 revision 20, founder "Decision N"). The universal floor above is HEAVY_FLOOR. A host may
+# carry a REVIEWED profile in this table, keyed by its verified IOPlatformUUID and CPU architecture, that names a lower floor for a few
+# classes. A floor applies to ONE job only when all of these hold, else that job keeps HEAVY_FLOOR (fail safe):
+#   1. the host identity read now (ioreg, platform.machine) is exactly a key of FLOOR_PROFILES, and the profile and floor validate;
+#   2. the job declared a class the profile lists, and its argv PROVED that class (floor_proof) at enqueue/run and again at claim;
+#   3. the floor is at least EMERGENCY_BELOW: no floor can undercut the emergency tier, and the 20 GiB latch / 50 GiB release are
+#      judged first and unchanged.
+# The mutual-exclusion keys, lane caps, queue order, memory/CPU budget and the memory gate are not part of this table. Any host not
+# listed (every other Mac) behaves exactly as before: no ioreg call is made unless a record carries a floor_proof.
+# A launcher is pinned by the sha256 of its script (the maintenance-allowlist precedent); a pin is its own reviewed edit of this table.
+FLOOR_PROFILES = {
+    ('ECD84ABF-45B6-54BE-8248-3232D49343CB', 'x86_64'): {
+        'host': 'MacBookPro15,1 (Intel i7-8850H, 16 GiB), founder development host',
+        'floors_gib': {'python-gate': 25, 'chrome-bench-isolated': 40},
+        # class -> {launcher script sha256: identifier}; empty until the owner reviews and pins the CIB launcher (docs/RESOURCE-ADMISSION.md)
+        'launchers': {'chrome-bench-isolated': {}},
+    },
+}
+# Classes whose only purpose is a reduced floor: a declaration whose argv does not prove it is REFUSED instead of silently charged 100 GiB.
+FLOOR_ONLY_CLASSES = ('chrome-bench-isolated',)
+CHROME_BENCH_INTERPRETERS = ('node', 'python3')
+# A reduced floor is only honoured for a class whose default bytes fit under it with the emergency tier still 1 GiB away.
+FLOOR_MIN_HEADROOM_GIB = 1
+LOW_TIER_LANES = 1   # one lane for a proven reduced-floor job in the low tier. A second lane there is not offered: the resource budget's own caps and floor stay at the universal figures
+IOREG = '/usr/sbin/ioreg'
+_UUID_RE = re.compile(r'"IOPlatformUUID"\s*=\s*"([0-9A-Fa-f-]{36})"')
+
+
+def read_host_identity():
+    """(IOPlatformUUID upper-case, machine architecture) of this host, or None when either cannot be read."""
+    try:
+        done = subprocess.run([IOREG, '-rd1', '-c', 'IOPlatformExpertDevice'], capture_output=True, text=True, timeout=10,
+                              stdin=subprocess.DEVNULL)
+        found = _UUID_RE.search(done.stdout or '') if done.returncode == 0 else None
+        arch = os.uname().machine
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (found.group(1).upper(), arch) if found and arch else None
+
+
+HOST_IDENTITY_FN = read_host_identity   # tests replace this; production never reads it from the environment or a file
+_PROFILE_MEMO = []
+
+
+def reset_floor_profile():
+    del _PROFILE_MEMO[:]
+
+
+def _valid_profile(profile):
+    try:
+        floors = profile['floors_gib']
+        return (isinstance(floors, dict) and isinstance(profile.get('launchers', {}), dict)
+                and all(name in WORKLOAD_CLASSES and name != MAINTENANCE_CLASS and type(gib) is int
+                        and EMERGENCY_BELOW // GIB <= gib < LOW_BELOW // GIB
+                        and gib >= EMERGENCY_BELOW // GIB + FLOOR_MIN_HEADROOM_GIB + WORKLOAD_CLASSES[name]['disk_gib']
+                        for name, gib in floors.items()))
+    except (KeyError, TypeError):
+        return False
+
+
+def host_floor_profile():
+    """The reviewed floor profile of THIS host, or None (the universal floor). Memoised per process; reads the identity once."""
+    if not _PROFILE_MEMO:
+        try:
+            identity = HOST_IDENTITY_FN()
+            profile = FLOOR_PROFILES.get(tuple(identity)) if identity else None
+        except Exception:
+            profile = None
+        _PROFILE_MEMO.append(profile if profile is not None and _valid_profile(profile) else None)
+    return _PROFILE_MEMO[0]
+
+
+def profile_floor_bytes(name):
+    """The reduced floor (bytes) this host's profile gives class `name`, or None."""
+    if not isinstance(name, str) or not any(isinstance(table, dict) and name in (table.get('floors_gib') or {}) for table in FLOOR_PROFILES.values()):
+        return None   # a class no profile lists never costs a host-identity read
+    profile = host_floor_profile()
+    gib = profile['floors_gib'].get(name) if profile else None
+    return gib * GIB if gib else None
+
+
+def floor_proof(name, argv):
+    """None when `argv` proves the job is class `name`, else why not. Executes nothing; reads one pinned script for a launcher."""
+    inner = _maintenance_inner_argv(argv)
+    if not inner:
+        return 'no command to classify'
+    if name == 'python-gate':
+        try:
+            from importlib.util import module_from_spec, spec_from_file_location
+            spec = spec_from_file_location('classify_step_floor', Path(__file__).resolve().with_name('classify-step.py'))
+            module = module_from_spec(spec)
+            spec.loader.exec_module(module)
+            verdict = module.classify(list(inner), trust_file=os.devnull)
+        except Exception as exc:
+            return 'the step classifier is unavailable (%s)' % exc.__class__.__name__
+        return None if verdict.get('class') == 'python-gate' else 'the command is not a whole-suite python-gate shape'
+    if name == 'chrome-bench-isolated':
+        pins = (host_floor_profile() or {}).get('launchers', {}).get(name) or {}
+        if os.path.basename(inner[0]) not in CHROME_BENCH_INTERPRETERS or len(inner) < 2 or not os.path.isabs(inner[1]):
+            return 'argv must be an interpreter (%s) followed by an absolute pinned launcher script' % ', '.join(CHROME_BENCH_INTERPRETERS)
+        try:
+            digest = _file_sha256(inner[1])
+        except (OSError, ValueError) as exc:
+            return 'the launcher script cannot be read (%s)' % exc.__class__.__name__
+        if not any(hmac.compare_digest(digest, pinned) for pinned in pins):
+            return 'the launcher script sha256 %s is not pinned in the host floor profile' % digest
+        return None
+    return 'no proof is defined for class %s' % name
+
+
+def record_floor(record):
+    """The disk floor in bytes for one reservation, queue entry or declaration: the profile's floor only when the record carries a
+    floor_proof naming its own class and this host's profile lists it, else HEAVY_FLOOR. A record that has no floor_proof (every record
+    written before revision 20, and every record on a host without a profile) never reaches the host identity check."""
+    if isinstance(record, dict) and record.get('floor_proof') and record.get('floor_proof') == record.get('class'):
+        floor = profile_floor_bytes(record['floor_proof'])
+        if floor is not None and EMERGENCY_BELOW <= floor < HEAVY_FLOOR:
+            return floor
+    return HEAVY_FLOOR
+
+
+def effective_floor(candidate, holders):
+    """The floor a candidate must leave free: the largest floor among itself and every live, granted or claimed holder, so a lane
+    admitted on the full floor never has its margin eaten by a reduced-floor neighbour."""
+    return max([record_floor(candidate)] + [record_floor(holder) for holder in holders])
+
+
+def lanes_for(tier_name, latch, candidate):
+    """heavy_lane_cap, plus LOW_TIER_LANES in the low tier for a candidate whose floor is proven below HEAVY_FLOOR (never when latched)."""
+    lanes = heavy_lane_cap(tier_name, latch)
+    if lanes == 0 and not latch and tier_name == 'low' and record_floor(candidate) < HEAVY_FLOOR:
+        return LOW_TIER_LANES
+    return lanes
+
+
+def floor_text(floor):
+    return '%d GiB' % (floor // GIB)
 # Concurrent heavy lanes per tier. Lane 1 is admitted by the disk rules alone; lanes 2 and up also need the resource budget to
 # pass (see _budget_allows), so a tier's number is a ceiling, not a promise.
 HEAVY_LANES = {'emergency': 0, 'low': 0, 'stable': 2, 'wide': 2}
@@ -608,6 +753,10 @@ WORKLOAD_CLASSES = {
     # never excludes a cargo job (it still takes a normal heavy lane, the byte floor and the resource budget). Not in GRANT_ENV
     # (no Cargo/libtest cap to export) and not in THIRD_LANE_CLASSES (a third lane stays build-crate/light only).
     'python-gate': {'mem_base_mib': 1024, 'mem_per_job_mib': 512, 'jobs': 2, 'min_jobs': 1, 'disk_gib': 4, 'excl': None},
+    # ADR 0017 revision 20: ONE isolated Chrome profile driven by a pinned launcher (the CIB touch A/B). mem = 2048 + 512 x 2 = 3 GiB, 2 cpu slots;
+    # disk 2 GiB (a fresh headless profile measured 2.8 MiB, one extension-loaded profile is under 1 GiB: 2x). `excl` None: it takes no Cargo or
+    # Docker key. Its reduced floor exists only through the host profile (FLOOR_PROFILES); on any other host it is charged HEAVY_FLOOR.
+    'chrome-bench-isolated': {'mem_base_mib': 2048, 'mem_per_job_mib': 512, 'jobs': 2, 'min_jobs': 1, 'disk_gib': 2, 'excl': None},
     # SPE-217 / ADR 0017 revision 17: an allowlisted job that only FREES space (see MAINTENANCE_ALLOWLIST). It declares --bytes 1 (every
     # `bytes > 0` check, and older checkouts reading the entry, stay valid), takes no heavy lane and is exempt from the byte floor.
     'maintenance': {'mem_base_mib': 512, 'mem_per_job_mib': 0, 'jobs': 1, 'min_jobs': 1, 'disk_gib': 0, 'excl': 'allowlist'},
@@ -617,7 +766,7 @@ MAX_MEM_BYTES = 2 ** 44      # 16 TiB: far above any real host, small enough to 
 MAX_CPU_SLOTS = 1024
 MAX_EXCL_KEYS = 8
 MAX_EXCL_KEY_LEN = 512
-WORKLOAD_FIELDS = ('class', 'mem_bytes', 'cpu_slots', 'test_threads', 'excl_keys', 'created', 'owner')
+WORKLOAD_FIELDS = ('class', 'mem_bytes', 'cpu_slots', 'test_threads', 'excl_keys', 'created', 'owner', 'floor_proof')
 DECLARED_FIELDS = ('class', 'mem_bytes', 'cpu_slots', 'test_threads')   # compared at claim; the rest is provenance
 MIB = 1024 ** 2
 
@@ -906,6 +1055,12 @@ def resolve_workload(name, mem_gib, cpus, nbytes, env=None, home=None, cwd=None,
         fields['excl_keys'] = [key] if key else []
     elif name is not None:
         fields['excl_keys'] = []
+    if name is not None and profile_floor_bytes(name) is not None:
+        why = floor_proof(name, argv)
+        if why is None:
+            fields['floor_proof'] = name
+        elif name in FLOOR_ONLY_CLASSES:
+            return None, 'invalid-request: class %s: %s (a reduced floor is never taken on assertion)' % (name, why)
     fields['created'] = iso_utc(now or datetime.now(timezone.utc))
     fields['owner'] = {'uid': os.getuid(), 'session_id': session_id, 'ticket': ticket}
     return fields, None
@@ -922,6 +1077,7 @@ def _valid_declared(record):
 
     owner = record.get('owner')
     return (('class' not in record or (isinstance(record['class'], str) and CLASS_RE.fullmatch(record['class']) is not None))
+            and ('floor_proof' not in record or (isinstance(record['floor_proof'], str) and CLASS_RE.fullmatch(record['floor_proof']) is not None))
             and number('mem_bytes', MAX_MEM_BYTES) and number('cpu_slots', MAX_CPU_SLOTS) and number('test_threads', MAX_CPU_SLOTS)
             and number('granted_jobs', MAX_CPU_SLOTS)
             and ('excl_keys' not in record or (isinstance(record['excl_keys'], list) and len(record['excl_keys']) <= MAX_EXCL_KEYS
@@ -1098,7 +1254,7 @@ def live_reservations(state_path, now=None, token_fn=process_token, table_fn=Non
 REFUSED = {'admit': False, 'tier': None, 'free_bytes': None, 'latch': None, 'timestamp': None}
 
 
-def _evaluate_locked(weight, state_path, free_fn, now):
+def _evaluate_locked(weight, state_path, free_fn, now, class_floor=None):
     """The measure-decide-persist step; the caller holds state_lock."""
     try:
         free = free_fn()
@@ -1116,7 +1272,7 @@ def _evaluate_locked(weight, state_path, free_fn, now):
     missing = not state and free < RELEASE_AT and corrupt is None
     if missing:
         state = {'latch': True}
-    admit, new_state, reason = decide(weight or 'light', free, state)
+    admit, new_state, reason = decide(weight or 'light', free, state, class_floor)
     if missing:
         reason = 'state-missing: %s' % reason
     if corrupt:
@@ -1127,14 +1283,14 @@ def _evaluate_locked(weight, state_path, free_fn, now):
                 latch=record['latch'], timestamp=record['timestamp'])
 
 
-def evaluate(weight, state_path, free_fn=measure_free_bytes, now=None):
+def evaluate(weight, state_path, free_fn=measure_free_bytes, now=None, class_floor=None):
     """Measure, decide and persist under one lock; weight None only refreshes state.
 
     Returns a result dict. admit is False whenever anything is untrustworthy.
     """
     try:
         with state_lock(state_path):
-            return _evaluate_locked(weight, state_path, free_fn, now)
+            return _evaluate_locked(weight, state_path, free_fn, now, class_floor)
     except StateError as exc:
         return dict(REFUSED, reason='%s: %s' % (exc.kind, exc))
     except OSError as exc:
@@ -1182,7 +1338,9 @@ def _reserve(label, nbytes, pid, state_path, free_fn, now, token_fn, ttl, owner_
     now = now or datetime.now(timezone.utc)
     try:
         with state_lock(state_path):
-            result = _evaluate_locked('heavy', state_path, free_fn, now)
+            own = declared or _own_declaration(state_path, label)   # a refresh without a declaration keeps its recorded floor proof
+            cand_floor = record_floor(own)
+            result = _evaluate_locked('heavy', state_path, free_fn, now, cand_floor if cand_floor < HEAVY_FLOOR else None)
             if not result['admit']:
                 return result
             live, problems = live_reservations(state_path, now, token_fn, table_fn)
@@ -1224,11 +1382,12 @@ def _reserve(label, nbytes, pid, state_path, free_fn, now, token_fn, ttl, owner_
                 declared = _declared_fields(same[0])   # a refresh without a declaration keeps what the job declared before
             if same and same[0].get('workload') is not None:
                 workload = merge_workload(same[0]['workload'], workload)   # a refresh must not forget reparented members
-            lanes = heavy_lane_cap(result['tier'], result['latch'])
+            lanes = lanes_for(result['tier'], result['latch'], declared or own)
             reserved = sum(r['bytes'] for r in others) + sum(e['bytes'] for e in orphans)
             in_use = len(others) + len(orphans)
             lane_full = in_use >= lanes
-            floor_ok = result['free_bytes'] - reserved - nbytes >= HEAVY_FLOOR
+            floor = effective_floor(declared or own, others + orphans)
+            floor_ok = result['free_bytes'] - reserved - nbytes >= floor
             budget = None
             if host is not None:
                 budget = _shadow_site(host, 'reserve', label, lambda: (budget_holders(others, orphans, queued, now), budget_request(
@@ -1246,8 +1405,8 @@ def _reserve(label, nbytes, pid, state_path, free_fn, now, token_fn, ttl, owner_
                                              for r in others))), budget)
             if not floor_ok:
                 return _with_budget(dict(result, admit=False, reserved_bytes=reserved,
-                                         reason='over-capacity: %.1f GiB free, %.1f GiB reserved, %.1f GiB requested, floor 100 GiB' % (
-                                             result['free_bytes'] / GIB, reserved / GIB, nbytes / GIB)), budget)
+                                         reason='over-capacity: %.1f GiB free, %.1f GiB reserved, %.1f GiB requested, floor %s' % (
+                                             result['free_bytes'] / GIB, reserved / GIB, nbytes / GIB, floor_text(floor))), budget)
             if budget_why:
                 return _with_budget(dict(result, admit=False, reserved_bytes=reserved, reason=budget_why), budget)
             kept = same[0].get('granted_jobs') if same else None
@@ -1263,6 +1422,15 @@ def _reserve(label, nbytes, pid, state_path, free_fn, now, token_fn, ttl, owner_
         return _refusal('%s: %s' % (exc.kind, exc))
     except OSError as exc:
         return _refusal('state-unwritable: %s' % exc)
+
+
+def _own_declaration(state_path, label):
+    """The declared fields of this label's existing reservation, or {} (read-only; any problem means no recorded declaration)."""
+    try:
+        record = _read_reservation(reservations_dir(state_path) / (label + '.json'))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+    return _declared_fields(record) if isinstance(record, dict) else {}
 
 
 def release(label, state_path, free_fn=read_free_bytes):
@@ -2294,8 +2462,8 @@ def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, h
             if not waiting:
                 _drop_loss_baseline(state_path)
                 return out
-            lanes = heavy_lane_cap(result['tier'], result['latch'])
             first = waiting[0]
+            lanes = lanes_for(result['tier'], result['latch'], first)
             if lanes == 0:
                 if first['state'] != 'ELIGIBLE':
                     first['state'] = 'ELIGIBLE'
@@ -2356,7 +2524,8 @@ def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, h
                     if backfill['in_flight'] + backfill['taken'] >= BACKFILL_MAX:
                         return out
                     continue
-                floor_ok = result['free_bytes'] - reserved - nxt['bytes'] >= HEAVY_FLOOR
+                floor = effective_floor(nxt, [r for r in live + granted + orphans if not _is_maintenance(r)])
+                floor_ok = result['free_bytes'] - reserved - nxt['bytes'] >= floor
                 budget = None
                 if host is not None:
                     budget = _shadow_site(host, 'advance', nxt['label'], lambda: (
@@ -2372,8 +2541,8 @@ def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, h
                     if ordinary_granted():
                         return out   # a pass that granted in order never also backfills: the pivot is always the oldest waiting entry
                     out['reason'] = ('lane occupied' if in_use >= lanes else
-                                     'over-capacity: %.1f GiB free, %.1f GiB reserved, %.1f GiB requested for %s, floor 100 GiB' % (
-                                         result['free_bytes'] / GIB, reserved / GIB, nxt['bytes'] / GIB, nxt['id'])
+                                     'over-capacity: %.1f GiB free, %.1f GiB reserved, %.1f GiB requested for %s, floor %s' % (
+                                         result['free_bytes'] / GIB, reserved / GIB, nxt['bytes'] / GIB, nxt['id'], floor_text(floor))
                                      if not floor_ok else budget_why)
                     loss_baseline = _loss_baseline_sync(state_path, nxt, result['free_bytes'], reserved, now)
                     blockers = _excl_only_blockers(budget, in_use, lanes, floor_ok, result['free_bytes'], reserved, nxt, live, entries)
@@ -2541,6 +2710,9 @@ def _queue_claim(state_path, qid, label, nbytes, argv, cwd, free_fn, pid, now, t
         if _declared(entry) != _declared(declared or {}):
             return '%s was queued with a different workload class or estimate (class %s, mem_bytes %s, cpu_slots %s)' % (
                 qid, entry.get('class'), entry.get('mem_bytes'), entry.get('cpu_slots'))
+        if entry.get('floor_proof') != (declared or {}).get('floor_proof'):
+            return '%s was queued with a different disk-floor proof (%s, now %s); re-enqueue' % (
+                qid, entry.get('floor_proof'), (declared or {}).get('floor_proof'))
         if is_maintenance and entry.get('excl_keys') != [maintenance_key(maintenance_spec)]:
             return 'maintenance-not-allowed: %s does not name the allowlisted exclusion key' % qid
         if os.path.realpath(cwd) != entry['worktree']:
@@ -2583,7 +2755,9 @@ def _queue_claim(state_path, qid, label, nbytes, argv, cwd, free_fn, pid, now, t
                 if why:
                     return refuse('maintenance-not-allowed: ' + why)
             # A maintenance job takes no heavy lane: only the latch (and so the light tier rules) applies to it.
-            result = _evaluate_locked('light' if is_maintenance else 'heavy', state_path, free_fn, now)
+            cand_floor = record_floor(entry)
+            result = _evaluate_locked('light' if is_maintenance else 'heavy', state_path, free_fn, now,
+                                      cand_floor if cand_floor < HEAVY_FLOOR else None)
             if not result['admit']:
                 return refuse(result['reason'])
             try:
@@ -2616,11 +2790,12 @@ def _queue_claim(state_path, qid, label, nbytes, argv, cwd, free_fn, pid, now, t
                                 and _excl_id_set(e) & key_ids), None)
                 if held_by is not None:
                     return refuse('maintenance-hold: %s runs a maintenance job on this exclusion key; the grant is kept, retry' % held_by['id'])
-            lanes = heavy_lane_cap(result['tier'], result['latch'])
+            lanes = lanes_for(result['tier'], result['latch'], entry)
             reserved = sum(r['bytes'] for r in live) + sum(e['bytes'] for e in orphans)
             in_use = sum(1 for record in list(live) + list(orphans) if not _is_maintenance(record))   # maintenance occupies no lane
             lane_full = in_use >= lanes and not is_maintenance
-            floor_ok = is_maintenance or result['free_bytes'] - reserved - nbytes >= HEAVY_FLOOR   # a job that only frees space has no floor
+            floor = effective_floor(entry, [r for r in list(live) + list(orphans) if not _is_maintenance(r)])
+            floor_ok = is_maintenance or result['free_bytes'] - reserved - nbytes >= floor   # a job that only frees space has no floor
             if host is not None and not is_maintenance:
                 budget = _shadow_site(host, 'claim', label, lambda: (budget_holders(live, orphans, entries, now, skip_id=qid),
                                                           budget_request(entry, nbytes, label)), result['tier'], result['free_bytes'], reserved, True)
@@ -2634,8 +2809,8 @@ def _queue_claim(state_path, qid, label, nbytes, argv, cwd, free_fn, pid, now, t
                                     ' UNRESOLVED: ' + r['unresolved'] if r.get('unresolved') else '') for r in live] +
                     ['%s pid %d (reservation removed, job still running)' % (e['label'], e['holder']['pid']) for e in orphans]))), budget)
             if not floor_ok:
-                return _with_budget(refuse('over-capacity: %.1f GiB free, %.1f GiB reserved, %.1f GiB requested, floor 100 GiB' % (
-                    result['free_bytes'] / GIB, reserved / GIB, nbytes / GIB)), budget)
+                return _with_budget(refuse('over-capacity: %.1f GiB free, %.1f GiB reserved, %.1f GiB requested, floor %s' % (
+                    result['free_bytes'] / GIB, reserved / GIB, nbytes / GIB, floor_text(floor))), budget)
             if budget_why:
                 return _with_budget(refuse(budget_why), budget)   # the grant is kept: a later claim may fit
             lost = None if is_maintenance else _backfill_protection_lost(host, entry, entries, live, orphans, now, result, reserved, in_use,
@@ -4493,6 +4668,9 @@ def build_parser():
     commands = parser.add_subparsers(dest='command', required=True)
     check = commands.add_parser('check', allow_abbrev=False, help='exit 0 to admit, 77 to refuse')
     check.add_argument('--weight', choices=WEIGHTS, required=True)
+    check.add_argument('--class', dest='workload_class', help='heavy only: the declared workload class; its reduced disk floor applies only when the '
+                       'command after -- proves it (ADR 0017 revision 20), else the universal 100 GiB floor')
+    check.add_argument('job', nargs=argparse.REMAINDER, help='-- COMMAND [ARG...], the job whose class is declared')
     status = commands.add_parser('status', allow_abbrev=False, help='report the current tier and latch')
     status.add_argument('--json', action='store_true', required=True)
     take = commands.add_parser('reserve', allow_abbrev=False, help='reserve bytes for one heavy job')
@@ -4728,7 +4906,21 @@ def main(argv=None, free_fn=measure_free_bytes, state_path=None, host_fn=None):
                           host_fn=host_fn)
         print(json.dumps(record, sort_keys=True))
         return REFUSED_EXIT if 'error' in record else 0
-    result = evaluate(args.weight if args.command == 'check' else None, state_path, free_fn)
+    class_floor = None
+    if args.command == 'check' and args.workload_class:
+        if args.weight != 'heavy' or args.job[:1] != ['--']:
+            print('refused: invalid-request: --class is for --weight heavy and needs -- COMMAND after the options')
+            return REFUSED_EXIT
+        declared, error = resolve_workload(args.workload_class, None, None, None, argv=args.job[1:])
+        if error:
+            print('refused: ' + error)
+            return REFUSED_EXIT
+        floor = record_floor(declared)
+        class_floor = floor if floor < HEAVY_FLOOR else None
+    elif args.command == 'check' and args.job:
+        print('refused: invalid-request: a command after the options needs --class')
+        return REFUSED_EXIT
+    result = evaluate(args.weight if args.command == 'check' else None, state_path, free_fn, class_floor=class_floor)
     if args.command == 'status':
         keys = ('tier', 'free_bytes', 'latch', 'timestamp')
         shown = dict({key: result[key] for key in keys}, **({} if result['tier'] else {'error': result['reason']}))
