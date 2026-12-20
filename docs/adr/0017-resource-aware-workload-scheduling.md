@@ -950,6 +950,8 @@ because candidates keep the universal floor (deliberately conservative). (3) A s
 ignores `floor_proof`; it is safe but refuses what the new one admits, and a mixed fleet can disagree about one entry. (4) The memory gate's shadow adaptive rules still
 cite 100 GiB; enforcing them (`policy adaptive`) would refuse a reduced job until that figure is made class-aware.
 
+(5) `python-gate` proof is argv-shape only: a pytest whose tests invoke cargo, or write more than the 4 GiB class default, can exceed the class and the 25 GiB floor does not see it; a repo whose tests build Rust must declare `build-crate`. (6) A refresh of a reduced reservation without a declaration keeps its floor proof only when the reservation file carries this process's own pid and start token; a leftover file of an exited holder never lends its floor to a classless reuse of the label.
+
 Rollback: set `FLOOR_PROFILES = {}` (every host returns to 100 GiB) or revert the pull request. Nothing else reads the new field; a reader that does not know `floor_proof`
 ignores it and charges 100 GiB.
 
