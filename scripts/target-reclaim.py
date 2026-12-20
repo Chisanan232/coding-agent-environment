@@ -548,6 +548,9 @@ class Checker:
                 reason = check()
                 if reason:
                     return reason, None, None
+            reason, again_wt, again_t = self.identity(wt, target)  # the slow scans above must not have raced a path swap
+            if reason or (again_wt, again_t) != (real_wt, real_t):
+                return reason or 'symlink-or-missing', None, None
             return None, real_wt, real_t
         except RunError as exc:
             return ('queue-unreadable' if str(exc).startswith('queue') else 'scan-error'), None, None
