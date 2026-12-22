@@ -2657,6 +2657,51 @@ class EnrollHostedEquivalents(Base):
         spec.loader.exec_module(gate)
         self.assertEqual(gate.EXEC_ARCHS, omr.EXEC_ARCHS)
 
+    def test_enrol_records_each_supported_arch_exactly_and_nothing_else(self):
+        for arch in omr.EXEC_ARCHS:
+            with self.subTest(arch=arch):
+                self.allow.write_text(json.dumps({"repos": {REPO: {
+                    "required_checks": [], "reviewers": ["independent-1"], "local_equivalent_ci": True,
+                    "required_local_checks": ["ruff"]}}}))
+                os.chmod(self.allow, 0o600)
+                code, _, err = self.run_enroll("--apply", "--arch", arch)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self.doc()["repos"][REPO]["hosted_equivalents"],
+                                 {CIRC_UBU: {"checks": ["linux-test"], "platform": "linux", "arch": arch}})
+                self.assertTrue(omr.load_allowlist(str(self.allow)))   # the runner accepts what was written
+
+    def test_enrol_without_arch_writes_no_arch_key(self):
+        code, _, err = self.run_enroll("--apply")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("arch", self.doc()["repos"][REPO]["hosted_equivalents"][CIRC_UBU])
+
+    def test_enrol_plan_with_arch_writes_nothing(self):
+        before = self.allow.read_bytes()
+        code, out, err = self.run_enroll("--arch", "aarch64")
+        self.assertEqual(code, 0, err)
+        self.assertIn("plan only", out)
+        self.assertEqual(self.allow.read_bytes(), before)
+        self.assertFalse(self.backups.exists())
+
+    def test_enrol_refuses_an_unsupported_arch_before_touching_anything(self):
+        before = self.allow.read_bytes()
+        for bad in ("amd64", "arm64", "x86", "X86_64", ""):
+            with self.subTest(arch=bad), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    self.run_enroll("--apply", "--arch", bad)
+                self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(self.allow.read_bytes(), before)
+        self.assertFalse(self.backups.exists())
+
+    def test_enrol_refuses_an_arch_that_contradicts_the_hosted_name_hint(self):
+        before = self.allow.read_bytes()
+        code, _, err = self.run_enroll("--apply", "--arch", "x86_64", name="test (ubuntu-24.04-arm)")
+        self.assertEqual(code, 1)
+        self.assertIn("REFUSED", err)
+        self.assertEqual(self.allow.read_bytes(), before)
+        code, _, err = self.run_enroll("--apply", "--arch", "aarch64", name="test (ubuntu-24.04-arm)")
+        self.assertEqual(code, 0, err)   # the matching arch for the same name is accepted
+
     def test_plan_changes_nothing(self):
         before = self.allow.read_bytes()
         code, out, _ = self.run_enroll()
