@@ -47,12 +47,19 @@ class ConfirmedEmpty(unittest.TestCase):
         self.assertEqual(et.decide(evidence(), TARGET, FREE_NOW + 10 * GIB, T0 + 60)[0], et.SKIP)
 
     def test_a_small_fall_below_the_drop_threshold_still_skips(self):
-        self.assertEqual(et.decide(evidence(), TARGET, FREE_NOW - et.EMPTY_REGROWTH_FREE_DROP, T0 + 60)[0], et.SKIP)
+        self.assertEqual(et.decide(evidence(), TARGET, FREE_NOW - et.EMPTY_REGROWTH_FREE_DROP + 1, T0 + 60)[0], et.SKIP)
 
 
 class LaterNewData(unittest.TestCase):
     def test_free_space_falling_by_the_threshold_means_regrowth(self):
         self.assertEqual(et.decide(evidence(), TARGET, FREE_NOW - et.EMPTY_REGROWTH_FREE_DROP - 1, T0 + 60), (et.RUN, 'regrowth'))
+
+    def test_the_drop_boundary_and_its_neighbours(self):
+        drop = et.EMPTY_REGROWTH_FREE_DROP
+        cases = [(FREE_NOW - drop - 1, et.RUN), (FREE_NOW - drop, et.RUN),        # exactly the drop is regrowth, not a skip
+                 (FREE_NOW - drop + 1, et.SKIP), (FREE_NOW - 1, et.SKIP), (FREE_NOW, et.SKIP), (FREE_NOW + 1, et.SKIP)]
+        for free, expected in cases:
+            self.assertEqual(et.decide(evidence(), TARGET, free, T0 + 60)[0], expected, free - FREE_NOW)
 
     def test_a_large_fall_means_regrowth(self):
         self.assertEqual(et.decide(evidence(), TARGET, FREE_NOW - 20 * GIB, T0 + 60), (et.RUN, 'regrowth'))
@@ -70,9 +77,12 @@ class StaleOrMissingMeasurements(unittest.TestCase):
         self.assertEqual(et.decide(evidence(), TARGET, FREE_NOW, T0 + et.EMPTY_EVIDENCE_MAX_AGE_S + 1), (et.RUN, 'stale-measurement'))
         self.assertEqual(et.decide(evidence(), TARGET, FREE_NOW, T0 + et.EMPTY_EVIDENCE_MAX_AGE_S)[0], et.SKIP)
 
-    def test_a_measurement_from_the_future_is_not_believed(self):
-        self.assertEqual(et.decide(evidence(), TARGET, FREE_NOW, T0 - 3600), (et.RUN, 'future-measurement'))
-        self.assertEqual(et.decide(evidence(), TARGET, FREE_NOW, T0 - et.FUTURE_SLACK_S)[0], et.SKIP)
+    def test_any_measurement_from_the_future_is_not_believed(self):
+        # evidence finished at T0; `now` before it means the evidence is dated in the future, by however little
+        for ahead in (1, 2, 60, 299, 300, 301, 3600):
+            self.assertEqual(et.decide(evidence(), TARGET, FREE_NOW, T0 - ahead), (et.RUN, 'future-measurement'), ahead)
+        self.assertEqual(et.decide(evidence(), TARGET, FREE_NOW, T0)[0], et.SKIP)       # age 0 is the earliest believable instant
+        self.assertEqual(et.decide(evidence(), TARGET, FREE_NOW, T0 + 1)[0], et.SKIP)
 
     def test_a_missing_or_odd_du_is_not_an_empty_measurement(self):
         for bad in (None, True, 0.0, '0', -1):
@@ -124,7 +134,7 @@ class EvidenceFromOutcome(unittest.TestCase):
 class NothingElseChanges(unittest.TestCase):
     def test_the_guard_carries_no_threshold_or_tier(self):
         public = {name for name in dir(et) if name.isupper()}
-        self.assertEqual(public, {'GIB', 'EMPTY_EVIDENCE_MAX_AGE_S', 'EMPTY_REGROWTH_FREE_DROP', 'FUTURE_SLACK_S', 'SKIP', 'RUN'})
+        self.assertEqual(public, {'GIB', 'EMPTY_EVIDENCE_MAX_AGE_S', 'EMPTY_REGROWTH_FREE_DROP', 'SKIP', 'RUN'})
 
     def test_only_one_case_can_skip(self):
         actions = {et.decide(ev, TARGET, free, now)[0]

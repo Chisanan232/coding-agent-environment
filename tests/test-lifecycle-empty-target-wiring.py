@@ -63,6 +63,14 @@ class SkipOnlyWhenConfirmedEmpty(Wiring):
         self.assertEqual(self.tick(127, now=T0 + 4 * 3600)[1]['action'], 'ran')   # fell 3 GiB: something may have repopulated it
         self.assertEqual(len(self.calls), 2)
 
+    def test_a_fall_of_exactly_two_gib_counts_as_regrowth(self):
+        self.tick(130)
+        self.assertEqual(self.tick(128, now=T0 + 4 * 3600)[1]['action'], 'ran')   # 130 -> 128 GiB is exactly the 2 GiB drop
+
+    def test_just_under_two_gib_does_not_wake_the_reclaim(self):
+        self.tick(130)
+        self.assertEqual(self.tick(128.001, now=T0 + 4 * 3600)[1]['action'], 'skip-empty')
+
     def test_a_small_fall_does_not_wake_the_reclaim(self):
         self.tick(130)
         self.assertEqual(self.tick(129, now=T0 + 4 * 3600)[1]['action'], 'skip-empty')
