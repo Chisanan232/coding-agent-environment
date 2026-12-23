@@ -15,6 +15,7 @@ no attempt is recorded, so no cooldown starts, and the next 15-minute tick re-ch
 Only near the 100 GiB heavy floor (below EMERGENCY_AT) does a busy host not defer; the reclaim script still refuses while any build holds
 its lock or any consumer has a path open, and nothing here ever kills, pauses or restarts a workload."""
 import argparse, fcntl, json, math, os, pwd, subprocess, sys, tempfile, time
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 GIB = 1024 ** 3
@@ -48,6 +49,22 @@ REFUSED_EXIT = 77   # heavy-run: refused by the queue (for example the allowlist
 
 class StateCorrupt(Exception):
     pass
+
+
+def load_empty_target_guard():
+    """The pure empty-target guard (scripts/lifecycle-empty-target.py), or None when it cannot be loaded: without it the tick behaves exactly as
+    before. It has no I/O, so loading it executes nothing but definitions."""
+    try:
+        spec = spec_from_file_location('lifecycle_empty_target', Path(__file__).resolve().parent / 'lifecycle-empty-target.py')
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception:
+        return None
+
+
+def target_id(home):
+    return os.path.join(home, '.cargo/shared-target/debug/incremental')
 
 
 def tier_of(free_bytes):
@@ -245,12 +262,39 @@ def parse_outcome(code, out):
             continue
         if isinstance(rec, dict) and rec.get('result') in ('DONE', 'REFUSED', 'FAILED', 'INTERRUPTED'):
             kb = rec.get('reclaimed_kb_by_df')
-            return {'result': rec['result'], 'reclaimed_kb': max(0, kb) if isinstance(kb, int) else 0, 'reason': str(rec.get('reason', ''))[:120]}
+            outcome = {'result': rec['result'], 'reclaimed_kb': max(0, kb) if isinstance(kb, int) else 0, 'reason': str(rec.get('reason', ''))[:120]}
+            du, finished = rec.get('du_before_kb'), rec.get('finished')
+            if type(du) is int and du >= 0:
+                outcome['du_before_kb'] = du   # kept so a target measured empty is not reclaimed again for nothing (lifecycle-empty-target.py)
+            if isinstance(finished, str) and len(finished) <= 32:
+                outcome['finished'] = finished
+            return outcome
     if code == REFUSED_EXIT:
         return {'result': 'REFUSED', 'reclaimed_kb': 0, 'reason': 'queue-refused'}   # for example the allowlist entry expired
     if code == 75:
         return {'result': 'FAILED', 'reclaimed_kb': 0, 'reason': 'not-admitted'}
     return {'result': 'TIMEOUT' if code is None else 'FAILED', 'reclaimed_kb': 0, 'reason': 'no evidence' if code is not None else 'timeout'}
+
+
+def empty_target_skip(state, home, free, now):
+    """A reason string when another reclaim would be redundant (the last DONE attempt measured this very target empty, recently, and free
+    space has not fallen since), else None. Never skips in the emergency range: near the heavy floor an attempt is always allowed."""
+    if free < EMERGENCY_AT:
+        return None
+    guard = load_empty_target_guard()
+    if guard is None:
+        return None
+    done = [a for a in state.get('attempts', []) if a.get('result') == 'DONE']
+    if not done:
+        return None
+    last = done[-1]
+    after = last.get('free_after')
+    outcome = {'result': 'DONE', 'du_before_kb': last.get('du_before_kb'), 'finished': last.get('finished'),
+               'free_after_kb': after // 1024 if type(after) is int else None}
+    stored = last.get('target')   # the target that attempt reclaimed; an older record has none and so proves nothing
+    evidence = guard.evidence_from_outcome(outcome, stored) if isinstance(stored, str) else None
+    action, why = guard.decide(evidence, target_id(home), free, now)
+    return why if action == guard.SKIP else None
 
 
 WORKTREE_WARNING = 'script-in-linked-worktree: install the canonical checkout copy'
@@ -295,6 +339,9 @@ def tick(dry_run=False, environ=None, isolated=None):
         allowed_at, why = next_eligible(state, tier, now, regrowing)
         if now < allowed_at:
             return 0, dict(report, action='cooldown', reason=why, next_eligible_ts=int(allowed_at))
+        skip = empty_target_skip(state, home, free, now)
+        if skip:
+            return 0, dict(report, action='skip-empty', reason=skip)   # no attempt recorded; the next tick re-checks by itself
         busy = host_busy(hooks) if free >= EMERGENCY_AT else None
         if busy:
             return 0, dict(report, action='deferred-busy', reason=busy)   # no attempt recorded: the next tick re-checks and resumes by itself
@@ -316,7 +363,7 @@ def tick(dry_run=False, environ=None, isolated=None):
             after = free_bytes(hooks)
         except Exception:
             after = None
-        state['attempts'][-1] = dict(pending, **outcome, free_after=after)
+        state['attempts'][-1] = dict(pending, **outcome, free_after=after, target=target_id(home))
         for _ in range(2):   # the disk may be nearly full: try once more before leaving the PENDING record to stand
             try:
                 write_state(state_dir, state)
