@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Pure guard for the disk lifecycle (SPE-217): do not spend another reclaim admission on a target that was just measured empty.
+
+q002330 and q002331 each took a maintenance admission, found ~/.cargo/shared-target/debug/incremental empty (du_before_kb 0, 0 KB
+reclaimed) and left free space unchanged. The existing yield backoff needs two small DONE attempts in a row before it holds, so an empty
+target costs two admissions before anything changes. This module decides, from the last reclaim evidence alone, whether one more attempt
+is redundant. It has no I/O, no clock, no imports beyond `math` and `calendar`, and it is not wired into scripts/disk-lifecycle.py.
+
+Scope, deliberately narrow:
+  * it can only answer 'skip' for one case: the last attempt on the SAME target measured it empty, recently, and free space has not
+    fallen since. Every other input answers 'run', which means "this guard does not object": the lifecycle's own tier, cooldown, busy and
+    admission rules still decide whether anything actually runs;
+  * it never changes a threshold, a tier or the heavy floor, and it knows nothing about other work, so it cannot suppress it;
+  * anything missing, malformed, stale, from the future or unmeasured answers 'run' (fail toward the existing behaviour).
+"""
+import calendar
+import math
+import time
+
+GIB = 1024 ** 3
+# How long an "empty" measurement stays believable. A day: after that one attempt re-measures the target.
+EMPTY_EVIDENCE_MAX_AGE_S = 24 * 3600
+# Free space that fell by at least this much since the empty measurement means something wrote to the volume (a build may have
+# repopulated the target), so the guard stands down. Below it, ordinary noise does not wake the reclaim.
+EMPTY_REGROWTH_FREE_DROP = 2 * GIB
+FUTURE_SLACK_S = 300
+
+SKIP = 'skip'
+RUN = 'run'
+
+
+def _int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def evidence_from_outcome(outcome, target_id):
+    """The closed-vocabulary evidence record for one reclaim result, or None when the outcome cannot support a decision.
+
+    `outcome` is the reclaim script's evidence JSON as a dict (result, du_before_kb, free_after_kb, finished); `target_id` is the target the
+    caller reclaimed. Nothing else from the outcome is kept: no paths, no process names."""
+    if not isinstance(outcome, dict) or not isinstance(target_id, str) or not target_id:
+        return None
+    du, free_after, finished = outcome.get('du_before_kb'), outcome.get('free_after_kb'), outcome.get('finished')
+    if outcome.get('result') != 'DONE' or not _int(du) or du < 0 or not _int(free_after) or free_after < 0:
+        return None
+    if not isinstance(finished, str):
+        return None
+    try:
+        stamp = calendar.timegm(time.strptime(finished, '%Y-%m-%dT%H:%M:%SZ'))
+    except (ValueError, OverflowError):
+        return None
+    return {'result': 'DONE', 'du_before_kb': du, 'free_after_kb': free_after, 'finished_ts': stamp, 'target_id': target_id}
+
+
+def decide(evidence, target_id, free_now, now, max_age_s=EMPTY_EVIDENCE_MAX_AGE_S, drop=EMPTY_REGROWTH_FREE_DROP):
+    """(action, reason). `SKIP` only when the last reclaim of this same target found it empty, recently, and free space has not fallen since.
+
+    evidence: dict from evidence_from_outcome (or None); target_id: the target the next attempt would reclaim; free_now: df free bytes now;
+    now: epoch seconds. `RUN` means only that this guard has no objection."""
+    if evidence is None:
+        return RUN, 'no-evidence'
+    if not isinstance(evidence, dict) or not isinstance(target_id, str) or not target_id:
+        return RUN, 'malformed'
+    du, free_after, finished = evidence.get('du_before_kb'), evidence.get('free_after_kb'), evidence.get('finished_ts')
+    if evidence.get('result') != 'DONE':
+        return RUN, 'not-done'
+    if not _int(du) or du < 0:
+        return RUN, 'missing-measurement'
+    if not _int(free_after) or free_after < 0 or not _finite_number(finished) or finished <= 0:
+        return RUN, 'malformed'
+    if not isinstance(evidence.get('target_id'), str) or evidence['target_id'] != target_id:
+        return RUN, 'target-changed'
+    if du > 0:
+        return RUN, 'not-empty'
+    if not _finite_number(now) or not _finite_number(free_now) or free_now < 0 or not _finite_number(max_age_s) or not _finite_number(drop):
+        return RUN, 'unmeasured'
+    age = now - finished
+    if age < -FUTURE_SLACK_S:
+        return RUN, 'future-measurement'
+    if age > max_age_s:
+        return RUN, 'stale-measurement'
+    if free_now < free_after * 1024 - drop:
+        return RUN, 'regrowth'
+    return SKIP, 'confirmed-empty'
