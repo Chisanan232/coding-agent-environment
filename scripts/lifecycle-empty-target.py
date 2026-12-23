@@ -4,7 +4,8 @@
 q002330 and q002331 each took a maintenance admission, found ~/.cargo/shared-target/debug/incremental empty (du_before_kb 0, 0 KB
 reclaimed) and left free space unchanged. The existing yield backoff needs two small DONE attempts in a row before it holds, so an empty
 target costs two admissions before anything changes. This module decides, from the last reclaim evidence alone, whether one more attempt
-is redundant. It has no I/O, no clock, no imports beyond `math` and `calendar`, and it is not wired into scripts/disk-lifecycle.py.
+is redundant. It has no I/O, no clock, no imports beyond `math`, `calendar` and `time` (for string parsing only). scripts/disk-lifecycle.py calls
+it from `empty_target_skip` before a tick spends an admission; nothing else uses it.
 
 Scope, deliberately narrow:
   * it can only answer 'skip' for one case: the last attempt on the SAME target measured it empty, recently, and free space has not
@@ -20,10 +21,9 @@ import time
 GIB = 1024 ** 3
 # How long an "empty" measurement stays believable. A day: after that one attempt re-measures the target.
 EMPTY_EVIDENCE_MAX_AGE_S = 24 * 3600
-# Free space that fell by at least this much since the empty measurement means something wrote to the volume (a build may have
-# repopulated the target), so the guard stands down. Below it, ordinary noise does not wake the reclaim.
+# Free space that fell by this much or more since the empty measurement means something wrote to the volume (a build may have
+# repopulated the target), so the guard stands down: a fall of exactly this amount is regrowth. A smaller fall is ordinary noise.
 EMPTY_REGROWTH_FREE_DROP = 2 * GIB
-FUTURE_SLACK_S = 300
 
 SKIP = 'skip'
 RUN = 'run'
@@ -84,10 +84,10 @@ def decide(evidence, target_id, free_now, now, max_age_s=EMPTY_EVIDENCE_MAX_AGE_
     if not _finite_number(now) or not _finite_number(free_now) or free_now < 0 or not _finite_number(max_age_s) or not _finite_number(drop):
         return RUN, 'unmeasured'
     age = now - finished
-    if age < -FUTURE_SLACK_S:
-        return RUN, 'future-measurement'
+    if age < 0:
+        return RUN, 'future-measurement'   # no slack: a measurement dated after now cannot be trusted at all
     if age > max_age_s:
         return RUN, 'stale-measurement'
-    if free_now < free_after * 1024 - drop:
-        return RUN, 'regrowth'
+    if free_now <= free_after * 1024 - drop:
+        return RUN, 'regrowth'   # a fall of exactly `drop` already counts; only a smaller fall (or a rise) can skip
     return SKIP, 'confirmed-empty'
