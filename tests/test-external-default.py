@@ -47,6 +47,9 @@ class Eligibility(unittest.TestCase):
         d = tempfile.mkdtemp(dir=BASE); f = os.path.join(d, 's.sh'); open(f, 'w').write('cargo build\n'); self.assertTrue(E.target_is_ours(['bash', f])[0])
         g = os.path.join(d, 't.sh'); open(g, 'w').write('export CARGO_TARGET_DIR=/q\ncargo build\n'); self.assertFalse(E.target_is_ours(['bash', g])[0])
         self.assertFalse(E.target_is_ours(['bash', os.path.join(d, 'missing.sh')])[0])
+    def test_aliases_and_unknown_subcommands_refused_builtins_kept(self):
+        for c in (['cargo', 'myalias'], ['cargo', 'xtask', 'dist'], ['cargo'], ['cargo', '--version']): self.assertFalse(E.target_is_ours(c)[0], c)
+        for c in (['cargo', 'b'], ['cargo', '+nightly', 'build'], ['cargo', 'nextest', 'run'], ['cargo', 'test', '--workspace'], ['cargo', 'clippy']): self.assertTrue(E.target_is_ours(c)[0], c)
     def test_argv_overrides_and_every_word_checked(self):
         for c in (['CARGO_TARGET_DIR=/x', 'cargo', 'build'], ['env', 'CARGO_BUILD_TARGET_DIR=/x', 'cargo', 'build'], ['cargo', '--config', 'build.target-dir="/x"', 'build'],
                   ['cargo', '--config=build.target-dir="/x"', 'build'], ['env', '-u', 'HOME', 'cargo', 'build'], ['env', '-i', 'cargo', 'build'],
@@ -55,13 +58,15 @@ class Eligibility(unittest.TestCase):
             self.assertFalse(E.target_is_ours(c)[0], c)
         self.assertTrue(E.target_is_ours(['cargo', 'build', '--manifest-path', 'Cargo.toml'])[0])
     def test_script_text_deny_and_cd(self):
-        for text in ('cd /x && cargo build', 'pushd sub; cargo build', 'cargo build --manifest-path a/Cargo.toml', 'cargo build # uses evidence dir', 'cargo build && cat ~/.ssh/x'):
+        for text in ('cd /x && cargo build', 'pushd sub; cargo build', 'cargo build # uses evidence dir', 'cargo build && cat ~/.ssh/x'):
             self.assertFalse(E.target_is_ours(['bash', '-c', text])[0], text)
         self.assertTrue(E.target_is_ours(['bash', '-c', 'cargo build && cargo test'])[0])
     def test_nested_and_complex_scripts_are_not_ours(self):
-        for text in ('./build-all.sh', 'source env.sh; cargo build', 'cargo build | tee x', 'cargo build &', 'make', 'cargo build && ./post.sh', 'x=$(cargo build)', '`cargo build`'):
+        for text in ("cargo build --'target'-dir=/Users/x/Private/t", 'cargo \'--target\'"-dir" /x build', "set -- --'target'-dir /x; cargo build \"$@\"", 'set -e\ncargo build', 'cargo build > out.txt',
+                     'cargo build 2>&1', 'cargo build < in', '(cargo build)', 'cargo build $X', 'cargo build ~/x', 'cargo myalias', 'cargo build CARGO_BUILD_BUILD_DIR=/x', 'cargo -Z build-dir build',
+                     'cat <<EOF\ncargo build\nEOF', './build-all.sh', 'source env.sh; cargo build', 'cargo build | tee x', 'cargo build &', 'make', 'cargo build && ./post.sh', 'x=$(cargo build)', '`cargo build`'):
             self.assertFalse(E.target_is_ours(['bash', '-c', text])[0], text)
-        for text in ('cargo build && cargo test', 'set -e\ncargo build\n# note\ncargo test', 'cargo build || true'):
+        for text in ('cargo build && cargo test', 'cargo build\n# note\ncargo test', 'cargo build || cargo test', 'cargo "build"'):
             self.assertTrue(E.target_is_ours(['bash', '-c', text])[0], text)
     def test_script_over_the_read_bound_is_not_judged_by_its_head(self):
         d = tempfile.mkdtemp(dir=BASE); f = os.path.join(d, 'big.sh'); open(f, 'w').write('cargo build\n' + '# pad\n' * 60000 + 'export CARGO_TARGET_DIR=/x\n')
