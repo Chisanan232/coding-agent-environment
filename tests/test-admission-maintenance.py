@@ -526,7 +526,7 @@ class Compatibility(MaintBase):
         self.assertEqual(da._read_queue_entry(path)['class'], 'maintenance')
         self.assertTrue(set(entries[maint]) - {'version'} <= set(entries[build]))
         self.assertEqual(da.WORKLOAD_FIELDS, ('class', 'mem_bytes', 'cpu_slots', 'test_threads', 'excl_keys', 'created', 'owner',
-                                                 'floor_proof'))   # floor_proof: ADR 0017 revision 20; the maintenance entry itself has none
+                                                 'floor_proof', 'ext_target', 'ext_uuid'))   # floor_proof: ADR 0017 revision 20; ext_*: opt-in external-target record, absent on every legacy and maintenance entry (an older reader ignores them, tests/test-external-split-e2e.py)
 
     def test_the_cli_advance_treats_a_drain_as_a_normal_outcome(self):
         self.reserve_build('holder')
