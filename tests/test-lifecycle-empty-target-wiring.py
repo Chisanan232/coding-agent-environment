@@ -522,5 +522,39 @@ class OutcomeParsing(unittest.TestCase):
         self.assertNotIn('finished', lc.parse_outcome(0, json.dumps({'result': 'DONE', 'finished': 5})))
 
 
+class SampleReadingIntegrity(Wiring):
+    """Review findings on 81ba80c: the regrowth reference must not accept an ambiguous row, and a torn append must not poison the next row."""
+    def rows(self, text):
+        os.makedirs(self.home, exist_ok=True)
+        with open(os.path.join(self.home, 'samples.jsonl'), 'w') as handle:
+            handle.write(text)
+
+    def test_last_sample_free_skips_a_repeated_key_row(self):
+        good = json.dumps({'ts': 100, 'free_bytes': 150 * GIB})
+        self.rows(good + '\n' + '{"ts":110,"free_bytes":%d,"free_bytes":%d}\n' % (200 * GIB, 119 * GIB))
+        self.assertEqual(lc.last_sample_free(self.home), (150 * GIB, 100))
+
+    def test_last_sample_free_still_reads_a_clean_newest_row(self):
+        self.rows(json.dumps({'ts': 100, 'free_bytes': 150 * GIB}) + '\n' + json.dumps({'ts': 110, 'free_bytes': 119 * GIB}) + '\n')
+        self.assertEqual(lc.last_sample_free(self.home), (119 * GIB, 110))
+
+    def test_last_sample_free_none_when_no_row_is_readable(self):
+        self.rows('{"ts":110,"ts":111,"free_bytes":5}\nnot json\n')
+        self.assertIsNone(lc.last_sample_free(self.home))
+
+    def test_append_after_a_torn_line_keeps_the_new_row_readable(self):
+        self.rows('{"ts":130,"free_by')
+        lc.append_sample(self.home, {'ts': 140, 'free_bytes': 120 * GIB, 'tier': 'priority'})
+        with open(os.path.join(self.home, 'samples.jsonl')) as handle:
+            text = handle.read()
+        guard = lc.load_empty_target_guard()
+        self.assertEqual(guard.parse_sample_lines(text.splitlines()), [None, (140, 120 * GIB)])
+
+    def test_append_to_a_clean_file_adds_no_blank_line(self):
+        lc.append_sample(self.home, {'ts': 1, 'free_bytes': 1, 'tier': 'ok'}); lc.append_sample(self.home, {'ts': 2, 'free_bytes': 2, 'tier': 'ok'})
+        with open(os.path.join(self.home, 'samples.jsonl')) as handle:
+            self.assertEqual(len(handle.read().splitlines()), 2)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
