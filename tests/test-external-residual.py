@@ -1,4 +1,4 @@
-import importlib.util, os, sys, tempfile, threading, time, unittest
+import importlib.util, os, sys, tempfile, threading, time, types, unittest, unittest.mock
 from datetime import datetime, timezone
 H=os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0,H+'/scripts')
 import hdd_route as R
@@ -105,4 +105,64 @@ class Proof(unittest.TestCase):
         class A: workload_class='build-crate'; mem_gib=None; cpus=None; no_cargo_target=False; external_proof=None
         self.assertEqual(NEW._declared_from_args(A,10*G,argv=['cargo','build','-p','x'])[1],None)
         A.external_proof='/nonexistent'; self.assertIn('external target refused',NEW._declared_from_args(A,2*G,argv=['cargo','build','-p','x'])[1])
+class Reader(unittest.TestCase):
+    """Review findings on f14c1cb: the proof reader validates the OPENED descriptor, with an explicit read bound and no symlink following."""
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix='reader-', dir=os.path.dirname(os.path.abspath(__file__)) if False else None)
+    def write(self, name, data, mode=0o600):
+        p = os.path.join(self.d, name)
+        with open(p, 'w') as f: f.write(data)
+        os.chmod(p, mode); return p
+    def test_regular_small_file_reads(self): self.assertEqual(NEW.read_small_json_file(self.write('a.json', '{"x": 1}')), ({'x': 1}, None))
+    def test_symlink_refused(self):
+        p = self.write('a.json', '{}'); os.symlink(p, self.d + '/l.json'); self.assertIsNotNone(NEW.read_small_json_file(self.d + '/l.json')[1])
+    def test_fifo_refused_without_hanging(self):
+        os.mkfifo(self.d + '/f.json'); self.assertIsNotNone(NEW.read_small_json_file(self.d + '/f.json')[1])
+    def test_directory_and_missing_refused(self):
+        self.assertIsNotNone(NEW.read_small_json_file(self.d)[1]); self.assertIsNotNone(NEW.read_small_json_file(self.d + '/none')[1])
+    def test_oversize_refused_and_exact_bound_accepted(self):
+        pad = ' ' * (NEW.EXT_FILE_MAX_BYTES - 2)
+        self.assertEqual(NEW.read_small_json_file(self.write('ok.json', '{}' + pad)), ({}, None))
+        self.assertIsNotNone(NEW.read_small_json_file(self.write('big.json', '{}' + pad + ' '))[1])
+    def test_repeated_key_and_non_object_refused(self):
+        self.assertIsNotNone(NEW.read_small_json_file(self.write('d.json', '{"a": 1, "a": 2}'))[1])
+        self.assertIsNotNone(NEW.read_small_json_file(self.write('l.json', '[1]'))[1]); self.assertIsNotNone(NEW.read_small_json_file(self.write('b.json', '{bad'))[1])
+    def test_foreign_owner_refused(self):
+        p = self.write('a.json', '{}'); real = os.fstat
+        def fake(fd):
+            st = real(fd); return types.SimpleNamespace(st_mode=st.st_mode, st_uid=st.st_uid + 1, st_size=st.st_size)
+        with unittest.mock.patch.object(os, 'fstat', fake): self.assertIsNotNone(NEW.read_small_json_file(p)[1])
+    def test_the_check_is_on_the_descriptor_not_the_path(self):
+        p = self.write('a.json', '{"x": 1}')
+        with unittest.mock.patch.object(os, 'lstat', side_effect=AssertionError('path metadata used')), unittest.mock.patch.object(os, 'stat', side_effect=AssertionError('path metadata used')):
+            self.assertEqual(NEW.read_small_json_file(p), ({'x': 1}, None))
+    def test_a_file_that_grows_after_the_size_check_is_still_bounded(self):
+        p = self.write('g.json', '{"x": "' + 'a' * 6000 + '"}'); real = os.fstat
+        def small(fd):
+            st = real(fd); return types.SimpleNamespace(st_mode=st.st_mode, st_uid=st.st_uid, st_size=10)
+        with unittest.mock.patch.object(os, 'fstat', small): self.assertIsNotNone(NEW.read_small_json_file(p)[1])
+    def test_read_volume_is_bounded_even_for_a_huge_file(self):
+        p = self.write('h.json', '{"x": "' + 'a' * 200000 + '"}'); real = os.fstat; total = []
+        def small(fd):
+            st = real(fd); return types.SimpleNamespace(st_mode=st.st_mode, st_uid=st.st_uid, st_size=10)
+        real_read = os.read
+        def counting(fd, n): data = real_read(fd, n); total.append(len(data)); return data
+        with unittest.mock.patch.object(os, 'fstat', small), unittest.mock.patch.object(os, 'read', counting):
+            self.assertIsNotNone(NEW.read_small_json_file(p)[1])
+        self.assertLessEqual(sum(total), NEW.EXT_FILE_MAX_BYTES + 1)
+    def test_load_external_proof_wraps_the_reader(self):
+        self.assertIn('proof file', NEW.load_external_proof(self.d + '/none')[1]); self.assertEqual(NEW.load_external_proof(self.write('p.json', '{"t": 1}')), ({'t': 1}, None))
+
+class Freshness(unittest.TestCase):
+    def ext(self, **o):
+        e = dict(mounted=True, dev=7, expect_dev=7, internal_dev=3, free_bytes=500 * G, ts=1000.0, charge_bytes=10 * G, held_bytes=0, held_jobs=0); e.update(o); return e
+    def test_nonfinite_or_non_numeric_times_refuse(self):
+        for ts in (float('nan'), float('inf'), float('-inf'), None, True, '1000', [1000]):
+            self.assertIn('stale', NEW.external_residual('build-crate', self.ext(ts=ts), 1000.0)[1], ts)
+        for now in (float('nan'), float('inf'), None):
+            self.assertIn('stale', NEW.external_residual('build-crate', self.ext(), now)[1], now)
+    def test_finite_fresh_time_accepted_and_boundary(self):
+        self.assertEqual(NEW.external_residual('build-crate', self.ext(), 1000.0)[0], 2 * G)
+        self.assertIsNone(NEW.external_residual('build-crate', self.ext(), 1060.0)[1]); self.assertIsNotNone(NEW.external_residual('build-crate', self.ext(), 1060.001)[1])
+
 if __name__=='__main__': unittest.main(verbosity=0)

@@ -14,8 +14,9 @@ GIB = 1024 ** 3; UUID = '11111111-2222-3333-4444-555555555555'; OTHER = 'AAAAAAA
 
 class Vol:
     """Fake external volume: patched readers for UUID and device, never touching a real disk."""
-    def __init__(self, root): self.root = root; self.uuid = UUID; self.mount_dev = 77; self.target_dev = 77; self.mounted = True
+    def __init__(self, root): self.root = root; self.uuid = UUID; self.mount_dev = 77; self.target_dev = 77; self.mounted = True; self.free = 500 * GIB
     def uuid_of(self, mount): return self.uuid if self.mounted else None
+    def free_of(self, path): return self.free
     def dev_of(self, path):
         if path == '/System/Volumes/Data': return 3
         return self.mount_dev if os.path.realpath(path) == os.path.realpath(self.root) else self.target_dev
@@ -23,17 +24,20 @@ class Vol:
 class Base(qt.QueueBase):
     def setUp(self):
         super().setUp(); root = Path(self.temp.name).resolve(); self.ext = root / 'ext'; self.ext.mkdir(); self.vol = Vol(str(self.ext))
-        self.enrol = root / 'enrol.json'; self.enrol.write_text(json.dumps({'mount': str(self.ext), 'uuid': UUID})); os.chmod(self.enrol, 0o600)
-        for n, v in (('external_uuid_of', self.vol.uuid_of), ('external_dev_of', self.vol.dev_of)):
+        self.enrol = root / 'enrol.json'; self.res = str(self.ext / '.reservations'); os.makedirs(self.res); self.enrol.write_text(json.dumps({'mount': str(self.ext), 'uuid': UUID, 'reservations': self.res})); os.chmod(self.enrol, 0o600)
+        for n, v in (('external_uuid_of', self.vol.uuid_of), ('external_dev_of', self.vol.dev_of), ('external_capacity_of', self.vol.free_of)):
             p = unittest.mock.patch.object(da, n, v); p.start(); self.addCleanup(p.stop)
-        self.res = str(root / 'extres')
     def target(self, name): return str(self.ext / 't' / name / 'target')
-    def proof(self, name, **o):
-        d = dict(target=self.target(name), uuid=UUID, free_bytes=500 * GIB, ts=datetime.now(timezone.utc).timestamp(), charge_bytes=10 * GIB, held_bytes=0, held_jobs=0); d.update(o)
+    def hold(self, label, target, gib=10, **o):
+        d = dict(id=label, gib=gib, pid=os.getpid(), ts=1, target=target); d.update(o)
+        p = Path(self.res) / (label + '.res'); p.write_text(json.dumps(d)); os.chmod(p, 0o600); return p
+    def proof(self, name, hold=True, **o):
+        if hold: self.hold('ext-' + name, self.target(name))
+        d = dict(target=self.target(name), uuid=UUID, ts=datetime.now(timezone.utc).timestamp()); d.update(o)
         p = Path(self.temp.name) / f'proof-{name}.json'; p.write_text(json.dumps(d)); os.chmod(p, 0o600); return str(p)
     def args(self, name, proof=None, enrol=True, cls='build-crate'):
         return argparse.Namespace(workload_class=cls, mem_gib=None, cpus=None, no_cargo_target=False,
-                                  external_proof=proof or self.proof(name), external_enrolment=str(self.enrol) if enrol else None)
+                                  label='ext-' + name, external_proof=proof or self.proof(name), external_enrolment=str(self.enrol) if enrol else None)
     def argv(self, name, override=None): return ['cargo', 'build', '-p', 'x', '--target-dir', override or self.target(name)]
     def declared(self, name, nbytes=2 * GIB, **kw):
         return da._declared_from_args(self.args(name, **kw), nbytes, argv=self.argv(name))
@@ -62,10 +66,38 @@ class Verify(Base):
     def test_device_revalidated_now(self):
         self.vol.target_dev = 78; self.assertIn('not on the enrolled volume', self.declared('a')[1])
         self.vol.target_dev = 3; self.assertIn('not on the enrolled volume', self.declared('a')[1])
-    def test_stale_future_missing_evidence(self):
+    def test_stale_future_nonfinite_proof_time(self):
         now = datetime.now(timezone.utc).timestamp()
-        for kw in (dict(ts=now - 600), dict(ts=now + 600), dict(ts=None), dict(free_bytes=None), dict(free_bytes=105 * GIB), dict(held_jobs=2), dict(charge_bytes=0)):
-            self.assertIn('external target refused', self.declared('a', proof=self.proof('a', **kw))[1], kw)
+        for ts in (now - 600, now + 600, None, float('nan'), float('inf'), float('-inf'), True, 'x'):
+            self.assertIn('external target refused', self.declared('a', proof=self.proof('a', ts=ts))[1], ts)
+    def test_capacity_is_measured_live_not_read_from_the_proof(self):
+        self.vol.free = 105 * GIB
+        self.assertIn('external floor', self.declared('a', proof=self.proof('a', free_bytes=10 ** 15, held_bytes=0, held_jobs=0, charge_bytes=1))[1])
+        self.vol.free = 500 * GIB
+        self.assertIsNone(self.declared('a', proof=self.proof('a', free_bytes=0, held_bytes=10 ** 15, held_jobs=99, charge_bytes=10 ** 15))[1])
+        self.vol.free = None; self.assertIn('could not be measured', self.declared('a')[1]); self.vol.free = -1; self.assertIn('could not be measured', self.declared('a')[1])
+    def test_floor_boundary_uses_the_measured_reservation_charge(self):
+        self.vol.free = 110 * GIB; self.assertIsNone(self.declared('a')[1])           # 10 GiB own hold + 100 GiB floor exactly
+        self.vol.free = 110 * GIB - 1; self.assertIn('external floor', self.declared('a')[1])
+    def test_reservation_binding(self):
+        self.assertIn('no external reservation exists', self.declared('a', proof=self.proof('a', hold=False))[1])
+        self.hold('ext-a', self.target('b')); self.assertIn('binds another target', self.declared('a', proof=self.proof('a', hold=False))[1])
+        self.hold('ext-a', None); self.assertIn('binds another target', self.declared('a', proof=self.proof('a', hold=False))[1])
+    def test_other_holds_count_and_unreadable_ones_fail_closed(self):
+        self.hold('peer-1', self.target('p1'))
+        self.assertIsNone(self.declared('a')[1])                                       # one other + this = cap of 2
+        self.hold('peer-2', self.target('p2')); self.assertIn('contention cap', self.declared('a')[1])
+        (Path(self.res) / 'peer-2.res').unlink(); self.assertIsNone(self.declared('a')[1])
+        (Path(self.res) / 'junk.res').write_text('{bad'); self.assertIn('not a readable reservation', self.declared('a')[1])
+        (Path(self.res) / 'junk.res').unlink(); self.hold('liar', self.target('p3'), id='someone-else'); self.assertIn('does not match its own id', self.declared('a')[1])
+    def test_enrolment_without_a_reservation_directory_inside_the_volume_refuses(self):
+        for res in (None, 'relative', str(self.ext), str(Path(self.temp.name).resolve() / 'outside')):
+            doc = {'mount': str(self.ext), 'uuid': UUID}
+            if res is not None: doc['reservations'] = res
+            self.enrol.write_text(json.dumps(doc)); self.assertIn('reservation directory', self.declared('a')[1], res)
+    def test_label_must_be_valid(self):
+        a = self.args('a'); a.label = None; self.assertIn('job label', da._declared_from_args(a, 2 * GIB, argv=self.argv('a'))[1])
+        a.label = '../x'; self.assertIn('job label', da._declared_from_args(a, 2 * GIB, argv=self.argv('a'))[1])
     def test_missing_files_and_symlinks(self):
         self.assertIn('refused', self.declared('a', proof='/nonexistent')[1])
         link = Path(self.temp.name) / 'lnk.json'; os.symlink(self.proof('a'), link); self.assertIn('refused', self.declared('a', proof=str(link))[1])
@@ -115,7 +147,6 @@ class Flow(Base):
         self.assertEqual(d['verdict'], 'ALLOW'); R.free_job(d, lambda: None); self.assertEqual(R.held(self.res)['jobs'], 0)
     def test_interruption_reaped_only_dead(self):
         p = subprocess.Popen(['/bin/sleep', '300']); self.holders.append(p)
-        os.makedirs(self.res); 
         for i, pid in (('live', os.getpid()), ('dead', 2 ** 22 - 5)):
             with open(f'{self.res}/{i}.res', 'w') as f: json.dump(dict(id=i, gib=10, pid=pid, ts=1), f)
         self.assertEqual(R.reap(self.res), ['dead']); self.assertEqual(R.held(self.res)['jobs'], 1)
@@ -130,8 +161,12 @@ class Flow(Base):
         def run(kind):
             tmp = tempfile.mkdtemp(); path = Path(tmp) / 'admission/state.json'; granted = []
             for i in range(6):
+                f = e = None
                 if kind == 'ext':
-                    f, e = self.declared(f'c{i}'); assert e is None
+                    f, e = self.declared(f'c{i}')
+                    if i < 2: assert e is None, e                # the external cap of 2 holds the discount to two jobs
+                    else: assert 'contention cap' in e, e        # the rest must take the legacy charge, never the discount
+                if kind == 'ext' and e is None:
                     nb = 2 * GIB; argv = self.argv(f'c{i}')
                 else: f, nb, argv = dict(sb.CRATE, excl_keys=[f'cargo-target:/legacy/{i}']), 10 * GIB, ['cargo', 'build', '-p', f'p{i}']
                 f = dict(f, excl_keys=[f'cargo-target:/k/{kind}/{i}'])
