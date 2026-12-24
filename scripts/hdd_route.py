@@ -46,12 +46,27 @@ def held(dirpath):
 def release(path):
     if path and os.path.exists(path): os.unlink(path)
 
-def route(job, snap, resdir, policy=None, now=None):
-    """Decide and reserve under one exclusive flock, so racing jobs are serialised and the cap and floor are exact (no timestamp ranking)."""
+class LockTimeout(Exception):
+    pass
+
+def _lock_file(resdir, timeout_s=10.0):
+    """Open and exclusively flock `<resdir>/.lock`, retrying non-blocking for at most timeout_s; raises LockTimeout. Caller closes the file."""
     import fcntl
     os.makedirs(resdir, exist_ok=True)
-    with open(os.path.join(resdir, '.lock'), 'a') as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+    lk = open(os.path.join(resdir, '.lock'), 'a'); end = time.monotonic() + timeout_s
+    while True:
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB); return lk
+        except OSError:
+            if time.monotonic() >= end:
+                lk.close(); raise LockTimeout('reservation lock busy')
+            time.sleep(0.05)
+
+def route(job, snap, resdir, policy=None, now=None):
+    """Decide and reserve under one exclusive flock, so racing jobs are serialised and the cap and floor are exact (no timestamp ranking)."""
+    try: lk = _lock_file(resdir)
+    except LockTimeout: return {'verdict': 'QUEUE', 'reason': 'reservation-lock-busy', 'target': None, 'reservation': None}
+    with lk:
         v, why = decide(job, snap, held(resdir), policy, now)
         if v != 'ALLOW': return {'verdict': v, 'reason': why, 'target': None, 'reservation': None}
         try: res = reserve(resdir, job['id'], job['ext_charge_gib'], os.path.join(snap['mountpoint'], job['target_rel']), job.get('owner_pid'))
@@ -76,16 +91,23 @@ def free_job(d, internal_release):
 
 
 def reap(dirpath, alive=None):
-    """Remove only reservation files whose recorded pid is gone (an interrupted job). Unreadable files are left (fail closed). Returns removed ids."""
+    """Remove only reservation files whose recorded pid is gone, under the same lock as route() and re-reading each file right before it is removed.
+    A file that is unreadable or not an object is left alone (fail closed); one bad file does not stop the sweep. Returns the removed ids."""
     alive = alive or (lambda pid: _alive(pid))
     gone = []
-    for n in sorted(os.listdir(dirpath) if os.path.isdir(dirpath) else []):
-        if not n.endswith('.res'): continue
-        p = os.path.join(dirpath, n)
-        try:
-            with open(p) as f: d = json.load(f)
-        except Exception: continue
-        if not alive(d.get('pid')): os.unlink(p); gone.append(d.get('id'))
+    if not os.path.isdir(dirpath): return gone
+    lk = _lock_file(dirpath)
+    with lk:
+        for n in sorted(os.listdir(dirpath)):
+            if not n.endswith('.res'): continue
+            p = os.path.join(dirpath, n)
+            try:
+                with open(p) as f: d = json.load(f)
+                if not isinstance(d, dict) or d.get('id') is None or alive(d.get('pid')): continue
+                with open(p) as f: again = json.load(f)          # re-read just before removing: the same dead owner, not a fresh reservation
+                if again != d: continue
+                os.unlink(p); gone.append(d['id'])
+            except Exception: continue
     return gone
 
 def _alive(pid):
@@ -118,7 +140,7 @@ def main(argv=None, da=None, out=None):
     r = sub.add_parser('reserve', allow_abbrev=False)
     r.add_argument('--enrolment', required=True); r.add_argument('--label', required=True); r.add_argument('--target', required=True)
     r.add_argument('--gib', type=float, required=True); r.add_argument('--owner-pid', type=int, required=True); r.add_argument('--proof-out', required=True)
-    d = sub.add_parser('release', allow_abbrev=False); d.add_argument('--enrolment', required=True); d.add_argument('--label', required=True); d.add_argument('--proof')
+    d = sub.add_parser('release', allow_abbrev=False); d.add_argument('--enrolment', required=True); d.add_argument('--label', required=True); d.add_argument('--owner-pid', type=int, required=True)
     q = sub.add_parser('reap', allow_abbrev=False); q.add_argument('--enrolment', required=True)
     args = ap.parse_args(argv); da = da or _load_da()
     def say(code, **kw): out.write(json.dumps(kw, sort_keys=True) + '\n'); return code
@@ -129,8 +151,10 @@ def main(argv=None, da=None, out=None):
     if args.cmd == 'release':
         path = os.path.join(enrol['resdir'], args.label + '.res'); doc, w = da.read_small_json_file(path)
         if w or doc.get('id') != args.label: return say(2, verdict='REFUSE', reason='no-own-reservation')
-        release(path)
-        if args.proof and os.path.isfile(args.proof) and not os.path.islink(args.proof): os.unlink(args.proof)
+        if doc.get('pid') != args.owner_pid and _alive(doc.get('pid')): return say(2, verdict='REFUSE', reason='not-the-owner')   # only the owner, or anyone once the owner is gone
+        try: lk = _lock_file(enrol['resdir'])
+        except LockTimeout: return say(3, verdict='QUEUE', reason='reservation-lock-busy')
+        with lk: release(path)
         return say(0, verdict='OK', released=args.label)
     # reserve
     if not (args.gib == args.gib and 0 < args.gib < 10**6) or args.owner_pid <= 0 or not _alive(args.owner_pid): return say(2, verdict='REFUSE', reason='invalid-gib-or-owner')
