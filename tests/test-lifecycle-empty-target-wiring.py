@@ -348,6 +348,75 @@ class StaleWake(Seeded):
         self.assertEqual((rec['action'], rec['reason']), ('cooldown', 'backoff'))                    # ... but not honoured
         self.assertEqual(self.calls, [])
 
+    SAMPLES = ('.cache/coding-agent-environment/lifecycle', 'samples.jsonl')
+
+    def samples_path(self):
+        return os.path.join(self.home, self.SAMPLES[0], self.SAMPLES[1])
+
+    def force_rotation(self):
+        """Make the next append_sample rotate samples.jsonl to samples.jsonl.1, exactly as the product does past SAMPLE_MAX_BYTES. Only the test's
+        own fixture directory is touched."""
+        return unittest.mock.patch.object(lc, 'SAMPLE_MAX_BYTES', os.path.getsize(self.samples_path()) - 1)
+
+    def unreadable_samples(self):
+        real_open = open
+
+        def fake(path, mode='r', *args, **kwargs):
+            if str(path).endswith('samples.jsonl') and 'r' in mode:
+                raise OSError('unreadable sample history')
+            return real_open(path, mode, *args, **kwargs)
+        return unittest.mock.patch('builtins.open', fake)
+
+    def failed_clear_run(self, tiny, hide):
+        """190 -> busy 120 -> recover 190 -> 177 -> 164 -> 151 in 15 minute ticks with every clear failing; `hide` interferes with the sample history."""
+        self.seed(self.eligible_history(tiny), [self.sample(self.NOW - 900, 190)])
+        self.assertEqual(self.tick(120, now=self.NOW, **self.BUSY)[1]['action'], 'deferred-busy')
+        with unittest.mock.patch.object(lc, 'write_state', side_effect=OSError('disk full')):
+            self.assertEqual(self.tick(190, now=self.NOW + 900)[1]['action'], 'none')
+            self.assertEqual(self.tick(177, now=self.NOW + 1800)[1]['action'], 'none')
+            if hide == 'rotate':      # the rotation lands after 177 and before 164: 190 and 177 move to samples.jsonl.1
+                with self.force_rotation():
+                    self.assertEqual(self.tick(164, now=self.NOW + 2700)[1]['action'], 'none')
+                self.assertTrue(os.path.exists(self.samples_path() + '.1'))
+            else:
+                self.assertEqual(self.tick(164, now=self.NOW + 2700)[1]['action'], 'none')
+        self.assertIsNotNone(self.state().get('wake'))                                               # the wake is still on disk
+        if hide == 'unreadable':
+            with self.unreadable_samples():
+                return self.tick(151, now=self.NOW + 3600)[1]
+        return self.tick(151, now=self.NOW + 3600)[1]
+
+    def test_a_rotation_after_177_cannot_revive_the_wake_one_tiny_done(self):
+        rec = self.failed_clear_run(1, 'rotate')
+        self.assertEqual((rec['action'], self.calls), ('skip-empty', []))
+
+    def test_a_rotation_after_177_cannot_revive_the_wake_two_tiny_dones(self):
+        rec = self.failed_clear_run(2, 'rotate')
+        self.assertEqual((rec['action'], rec['reason'], self.calls), ('cooldown', 'backoff', []))
+
+    def test_an_unreadable_sample_history_cannot_revive_the_wake(self):
+        rec = self.failed_clear_run(2, 'unreadable')
+        self.assertEqual((rec['action'], rec['reason'], self.calls), ('cooldown', 'backoff', []))
+        rec = self.failed_clear_run_one_tiny_unreadable()
+        self.assertEqual((rec['action'], self.calls), ('skip-empty', []))
+
+    def failed_clear_run_one_tiny_unreadable(self):
+        self.home = self.home + '-one'
+        os.makedirs(self.home, exist_ok=False)
+        self.calls = []
+        return self.failed_clear_run(1, 'unreadable')
+
+    def test_without_interference_the_failed_clear_run_is_still_safe(self):
+        rec = self.failed_clear_run(2, 'none')
+        self.assertEqual((rec['action'], rec['reason'], self.calls), ('cooldown', 'backoff', []))
+
+    def test_a_fresh_deferral_survives_a_rotation_that_happens_on_its_own_tick(self):
+        self.seed(self.eligible_history(2), [self.sample(self.NOW - 900, 190)])
+        with self.force_rotation():                                                                   # the busy tick's own append rotates
+            self.assertEqual(self.tick(120, now=self.NOW, **self.BUSY)[1]['action'], 'deferred-busy')
+        self.assertTrue(os.path.exists(self.samples_path() + '.1'))
+        self.assertEqual(self.tick(120, now=self.NOW + 900)[1]['action'], 'ran')                      # the wake's own sample is in the readable file
+
     def test_an_unsaved_wake_is_reported_not_swallowed(self):
         self.seed(self.eligible_history(2), [self.sample(self.NOW - 900, 190)])
         with unittest.mock.patch.object(lc, 'write_state', side_effect=OSError('read-only')):
@@ -418,6 +487,13 @@ class WakeFunctions(unittest.TestCase):
         self.assertFalse(lc.recovered_since(w, [(later, self.PEAK - lc.REGROWTH_DROP)]))                # exactly the drop is not recovered
         self.assertFalse(lc.recovered_since(w, [(self.TS - 900, self.PEAK)]))                           # samples before the wake say nothing
         self.assertFalse(lc.recovered_since(w, [(self.TS, self.PEAK)]))                                 # the wake's own tick is not a recovery
+
+    def test_history_is_complete_only_when_the_wakes_own_sample_is_readable(self):
+        w = self.wake()
+        self.assertTrue(lc.history_complete(w, [(self.TS, self.FREE), (self.TS + 900, self.PEAK - 1)]))
+        self.assertFalse(lc.history_complete(w, []))                                                  # unreadable or empty history
+        self.assertFalse(lc.history_complete(w, [(self.TS + 900, self.FREE)]))                        # rotated away: only later samples remain
+        self.assertFalse(lc.history_complete(w, [(self.TS - 900, self.PEAK)]))                        # only earlier samples
 
     def test_malformed_wakes_are_never_valid(self):
         for bad in (None, 'x', 5, [], {}, self.wake(ts='a'), self.wake(ts=True), self.wake(peak_bytes=None), self.wake(peak_bytes=-1),
