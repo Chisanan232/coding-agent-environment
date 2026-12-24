@@ -47,6 +47,17 @@ class Eligibility(unittest.TestCase):
         d = tempfile.mkdtemp(dir=BASE); f = os.path.join(d, 's.sh'); open(f, 'w').write('cargo build\n'); self.assertTrue(E.target_is_ours(['bash', f])[0])
         g = os.path.join(d, 't.sh'); open(g, 'w').write('export CARGO_TARGET_DIR=/q\ncargo build\n'); self.assertFalse(E.target_is_ours(['bash', g])[0])
         self.assertFalse(E.target_is_ours(['bash', os.path.join(d, 'missing.sh')])[0])
+    def test_expansion_bypasses_found_in_review_are_refused(self):
+        for text in ('cargo build --target-\\\ndir=/x', 'cargo build "--target-\\\ndir=/x"', 'cargo build --target-{dir,}=/x', 'cargo build --target-d* /x', 'cargo build --target-d? /x',
+                     'cargo build --target-[d]ir /x', 'cargo build # --target-dir /x', 'cargo build !x', 'cargo build --target-dir="$X"', "cargo build '--target-dir' /x",
+                     'RUSTFLAGS=--out-dir=/x cargo build', 'RUSTC_WRAPPER=/w cargo build', 'CARGO_X=1 cargo build', 'cargo -C /x build', 'cargo --color always build', 'cargo -Zfoo build'):
+            self.assertFalse(E.target_is_ours(['bash', '-c', text])[0], text)
+        self.assertTrue(E.target_is_ours(['bash', '-c', 'cargo build -p my-crate --features a,b --release'])[0])
+    def test_whole_command_checks_precede_the_script_branch(self):
+        self.assertFalse(E.target_is_ours(['env', 'CARGO_TARGET_DIR=/x', 'bash', '-c', 'cargo build'])[0])
+        d = tempfile.mkdtemp(dir=BASE); sub = os.path.join(d, 'evidence-dir'); os.makedirs(sub); f = os.path.join(sub, 's.sh'); open(f, 'w').write('cargo build\n')
+        self.assertFalse(E.target_is_ours(['bash', f])[0])
+        self.assertFalse(E.target_is_ours(['env', 'RUSTFLAGS=-Cx', 'cargo', 'build'])[0])
     def test_aliases_and_unknown_subcommands_refused_builtins_kept(self):
         for c in (['cargo', 'myalias'], ['cargo', 'xtask', 'dist'], ['cargo'], ['cargo', '--version']): self.assertFalse(E.target_is_ours(c)[0], c)
         for c in (['cargo', 'b'], ['cargo', '+nightly', 'build'], ['cargo', 'nextest', 'run'], ['cargo', 'test', '--workspace'], ['cargo', 'clippy']): self.assertTrue(E.target_is_ours(c)[0], c)
