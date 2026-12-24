@@ -178,4 +178,56 @@ class Flow(Base):
             return len(granted), out.get('reason')
         ext, legacy = run('ext'), run('legacy'); print('SIX-CONTENDER grants (ext, legacy):', ext, legacy)
         self.assertGreaterEqual(ext[0], legacy[0]); self.assertLessEqual(ext[0], 3); self.assertGreaterEqual(legacy[0], 1)
+class Writer(Base):
+    """The supported writer (hdd_route.py reserve/release/reap) is the only thing that creates the reservation admission binds to."""
+    def cli(self, *argv):
+        import io
+        out = io.StringIO(); code = R.main(list(argv), da=da, out=out); return code, json.loads(out.getvalue())
+    def reserve(self, name, gib='10', pid=None, proof=None):
+        proof = proof or str(Path(self.temp.name) / ('wproof-%s.json' % name))
+        return self.cli('reserve', '--enrolment', str(self.enrol), '--label', 'ext-' + name, '--target', self.target(name), '--gib', gib,
+                        '--owner-pid', str(pid or os.getpid()), '--proof-out', proof), proof
+    def test_writer_then_admission_then_release_end_to_end(self):
+        (code, doc), proof = self.reserve('a'); self.assertEqual((code, doc['verdict']), (0, 'ALLOW'), doc)
+        self.assertEqual(json.loads((Path(self.res) / 'ext-a.res').read_text())['target'], self.target('a'))
+        a = self.args('a', proof=proof); f, e = da._declared_from_args(a, 2 * GIB, argv=self.argv('a')); self.assertIsNone(e, e)
+        self.assertEqual(f['ext_target'], self.target('a'))
+        code, doc = self.cli('release', '--enrolment', str(self.enrol), '--label', 'ext-a', '--proof', proof); self.assertEqual((code, doc['verdict']), (0, 'OK'))
+        self.assertFalse((Path(self.res) / 'ext-a.res').exists()); self.assertFalse(os.path.exists(proof))
+        self.assertIn('no external reservation exists', da._declared_from_args(self.args('a', proof=self.proof('a', hold=False)), 2 * GIB, argv=self.argv('a'))[1])
+    def test_without_the_writer_admission_refuses(self):
+        proof = self.proof('a', hold=False); self.assertIn('no external reservation exists', da._declared_from_args(self.args('a', proof=proof), 2 * GIB, argv=self.argv('a'))[1])
+    def test_writer_enforces_the_cap_and_queues(self):
+        self.assertEqual(self.reserve('a')[0][0], 0); self.assertEqual(self.reserve('b')[0][0], 0)
+        (code, doc), _ = self.reserve('c'); self.assertEqual((code, doc['verdict'], doc['reason']), (3, 'QUEUE', 'external-contention-cap'))
+        self.assertFalse((Path(self.res) / 'ext-c.res').exists())
+    def test_writer_refuses_lost_volume_low_space_and_bad_input(self):
+        self.vol.mounted = False; self.assertEqual(self.reserve('a')[0][0], 2); self.vol.mounted = True
+        self.vol.free = 105 * GIB; (code, doc), proof = self.reserve('a'); self.assertEqual((code, doc['reason']), (2, 'external-floor')); self.assertFalse(os.path.exists(proof)); self.vol.free = 500 * GIB
+        for bad in (dict(gib='nan'), dict(gib='0'), dict(gib='-1'), dict(pid=2 ** 22 - 7)):
+            self.assertEqual(self.reserve('a', **bad)[0][0], 2, bad)
+        self.assertEqual(self.cli('reserve', '--enrolment', str(self.enrol), '--label', '../x', '--target', self.target('a'), '--gib', '5', '--owner-pid', str(os.getpid()), '--proof-out', str(Path(self.temp.name) / 'p.json'))[0], 2)
+        self.assertEqual(self.cli('reserve', '--enrolment', str(self.enrol), '--label', 'ext-a', '--target', '/tmp/not/canonical/../x', '--gib', '5', '--owner-pid', str(os.getpid()), '--proof-out', str(Path(self.temp.name) / 'p2.json'))[0], 2)
+        self.assertEqual(R.held(self.res)['jobs'], 0)
+    def test_writer_does_not_overwrite_an_existing_proof_and_rolls_back(self):
+        existing = Path(self.temp.name) / 'exists.json'; existing.write_text('{}')
+        (code, doc), _ = self.reserve('a', proof=str(existing)); self.assertEqual((code, doc['reason']), (2, 'proof-not-written')); self.assertEqual(R.held(self.res)['jobs'], 0)
+    def test_release_only_touches_own_reservation_and_reap_only_dead(self):
+        self.assertEqual(self.reserve('a')[0][0], 0)
+        self.assertEqual(self.cli('release', '--enrolment', str(self.enrol), '--label', 'ext-zzz')[0], 2); self.assertTrue((Path(self.res) / 'ext-a.res').exists())
+        dead = Path(self.res) / 'ext-dead.res'; dead.write_text(json.dumps(dict(id='ext-dead', gib=5, pid=2 ** 22 - 9, ts=1, target=self.target('d'))))
+        code, doc = self.cli('reap', '--enrolment', str(self.enrol)); self.assertEqual(doc['reaped'], ['ext-dead']); self.assertTrue((Path(self.res) / 'ext-a.res').exists())
+    def test_huge_or_fractional_charges_in_a_hold_are_handled(self):
+        for gib in (10 ** 400, 1e300, float('inf'), float('nan'), 0, -1, True, '5'):
+            self.hold('big', self.target('x'), gib=gib); self.assertIn('not a readable reservation', self.declared('a')[1], repr(gib)); (Path(self.res) / 'big.res').unlink()
+        (Path(self.res) / 'ext-a.res').unlink()
+        self.hold('frac', self.target('x'), gib=2.9999999999)   # a fractional hold is rounded UP, so it never under-counts
+        self.assertEqual(da.external_reservations_of(self.res, 'ext-a', self.target('a'))[3], 'no external reservation exists for ext-a')
+        self.hold('ext-a', self.target('a'), gib=1)
+        own, others, jobs, why = da.external_reservations_of(self.res, 'ext-a', self.target('a'))
+        self.assertEqual((own, jobs, why), (GIB, 1, None)); self.assertEqual(others, 3 * GIB)   # ceil(2.9999999999 GiB) is 3 GiB: never floors
+    def test_held_rejects_malformed_numbers(self):
+        for body in ('{"gib": "5"}', '{"gib": NaN}', '[1]', '{"gib": -3}'):
+            (Path(self.res) / 'm.res').write_text(body); self.assertEqual(R.held(self.res)['jobs'], 10 ** 6, body); (Path(self.res) / 'm.res').unlink()
+
 if __name__ == '__main__': unittest.main(verbosity=0)
