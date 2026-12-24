@@ -15,6 +15,7 @@ no attempt is recorded, so no cooldown starts, and the next 15-minute tick re-ch
 Only near the 100 GiB heavy floor (below EMERGENCY_AT) does a busy host not defer; the reclaim script still refuses while any build holds
 its lock or any consumer has a path open, and nothing here ever kills, pauses or restarts a workload."""
 import argparse, fcntl, json, math, os, pwd, subprocess, sys, tempfile, time
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 GIB = 1024 ** 3
@@ -48,6 +49,22 @@ REFUSED_EXIT = 77   # heavy-run: refused by the queue (for example the allowlist
 
 class StateCorrupt(Exception):
     pass
+
+
+def load_empty_target_guard():
+    """The pure empty-target guard (scripts/lifecycle-empty-target.py), or None when it cannot be loaded: without it the tick behaves exactly as
+    before. It has no I/O, so loading it executes nothing but definitions."""
+    try:
+        spec = spec_from_file_location('lifecycle_empty_target', Path(__file__).resolve().parent / 'lifecycle-empty-target.py')
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception:
+        return None
+
+
+def target_id(home):
+    return os.path.join(home, '.cargo/shared-target/debug/incremental')
 
 
 def tier_of(free_bytes):
@@ -185,8 +202,16 @@ def append_sample(state_dir, sample):
             os.replace(path, path + '.1')   # one backup, replaced each rotation
     except FileNotFoundError:
         pass
+    # A torn earlier append (killed or out of space mid-write) leaves no trailing newline; the next row would fuse with it and both would be
+    # unreadable, so start on a fresh line.
+    try:
+        with open(path, 'rb') as probe:
+            probe.seek(0, os.SEEK_END)
+            torn = probe.tell() > 0 and (probe.seek(-1, os.SEEK_END), probe.read(1))[1] != b'\n'
+    except OSError:
+        torn = False
     with open(path, 'a') as handle:
-        handle.write(json.dumps(sample, separators=(',', ':')) + '\n')
+        handle.write(('\n' if torn else '') + json.dumps(sample, separators=(',', ':')) + '\n')
 
 
 def last_sample_free(state_dir, now=None):
@@ -198,6 +223,13 @@ def last_sample_free(state_dir, now=None):
             handle.seek(max(0, handle.tell() - 4096))
             lines = handle.read().decode('utf-8', 'replace').splitlines()
     except OSError:
+        return None
+    guard = load_empty_target_guard()
+    if guard is not None:
+        # The same unambiguous reading wake_history uses: a row with a repeated key is skipped, never read as its last value.
+        for row in reversed(guard.parse_sample_lines(lines)):
+            if row is not None and row[1] >= 0 and row[0] > 0:
+                return row[1], row[0]
         return None
     for line in reversed(lines):
         try:
@@ -245,12 +277,106 @@ def parse_outcome(code, out):
             continue
         if isinstance(rec, dict) and rec.get('result') in ('DONE', 'REFUSED', 'FAILED', 'INTERRUPTED'):
             kb = rec.get('reclaimed_kb_by_df')
-            return {'result': rec['result'], 'reclaimed_kb': max(0, kb) if isinstance(kb, int) else 0, 'reason': str(rec.get('reason', ''))[:120]}
+            outcome = {'result': rec['result'], 'reclaimed_kb': max(0, kb) if isinstance(kb, int) else 0, 'reason': str(rec.get('reason', ''))[:120]}
+            du, finished = rec.get('du_before_kb'), rec.get('finished')
+            if type(du) is int and du >= 0:
+                outcome['du_before_kb'] = du   # kept so a target measured empty is not reclaimed again for nothing (lifecycle-empty-target.py)
+            if isinstance(finished, str) and len(finished) <= 32:
+                outcome['finished'] = finished
+            return outcome
     if code == REFUSED_EXIT:
         return {'result': 'REFUSED', 'reclaimed_kb': 0, 'reason': 'queue-refused'}   # for example the allowlist entry expired
     if code == 75:
         return {'result': 'FAILED', 'reclaimed_kb': 0, 'reason': 'not-admitted'}
     return {'result': 'TIMEOUT' if code is None else 'FAILED', 'reclaimed_kb': 0, 'reason': 'no evidence' if code is not None else 'timeout'}
+
+
+def new_wake(previous, free, now, edge):
+    """The wake to remember when a regrowth edge lands on a tick that cannot act (the host is busy), else None. `previous` is the
+    (free_bytes, ts) reference sample the edge was measured against. Without this the next tick compares against the sample this tick just
+    appended, the edge is gone, and a 24 h yield backoff then holds although the documented behaviour is to resume once the host is idle.
+    An inconsistent edge (negative free space, or a fall below REGROWTH_DROP) is never remembered."""
+    if not edge or previous is None or not _finite(free) or free < 0 or not _finite(previous[0]) or previous[0] - free < REGROWTH_DROP:
+        return None
+    return {'ts': int(now), 'peak_bytes': previous[0], 'free_bytes': free}
+
+
+def wake_valid(wake, free, now):
+    """True while a remembered wake still stands on its own terms: well formed, a real edge (non-negative original free space that fell at least
+    REGROWTH_DROP below the peak), no older than REGROWTH_WINDOW_S (bounded freshness, not extended by repeated deferrals), not dated in the
+    future, and free space is still at least REGROWTH_DROP below that peak. Recovery seen in between is a separate check (wake_history)."""
+    if not isinstance(wake, dict) or not _finite(free) or not _finite(now) or free < 0:
+        return False
+    ts, peak, original = wake.get('ts'), wake.get('peak_bytes'), wake.get('free_bytes')
+    if not (_finite(ts) and ts > 0 and _finite(peak) and peak >= 0 and _finite(original) and original >= 0):
+        return False
+    if peak - original < REGROWTH_DROP:
+        return False   # an impossible stored edge: it never fell far enough to be one
+    return 0 <= now - ts <= REGROWTH_WINDOW_S and peak - free >= REGROWTH_DROP
+
+
+def read_sample_rows(state_dir, guard):
+    """The ordered rows (scripts/lifecycle-empty-target.py parse_sample_lines) of the last 16 KiB of samples.jsonl. A row that cannot be parsed stays in
+    place as None, so a lost row is never mistaken for no row. Never raises; an unreadable file gives [], which wake_history treats as incomplete."""
+    try:
+        with open(os.path.join(state_dir, 'samples.jsonl'), 'rb') as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 16384))
+            text = handle.read().decode('utf-8', 'replace')
+    except OSError:
+        return []
+    return guard.parse_sample_lines(text.splitlines())
+
+
+def wake_standing(state_dir, wake, free, now):
+    """The wake counts now: valid on its own terms, and the ordered sample history since it was stored (guard.wake_history: the wake's own row found
+    exactly once, every later row readable and in order, none showing a recovery) still stands. Anything unclear is NOT honoured: recovery cannot be
+    ruled out, so the answer is the pre-wake behaviour. That includes the pure rules being unavailable. A fresh deferral is unaffected, because its
+    own row was appended in the same tick and nothing follows it."""
+    if not wake_valid(wake, free, now):
+        return False
+    guard = load_empty_target_guard()
+    if guard is None:
+        return False
+    return guard.wake_history(wake, read_sample_rows(state_dir, guard), REGROWTH_DROP) == guard.HISTORY_STANDING
+
+
+def settle_wake(state_dir, free, now):
+    """Best effort, for ticks that never act (ok and watch tiers): drop a stored wake that has expired, recovered or is malformed. Correctness does
+    not depend on this write succeeding, because recovery is also read from the samples."""
+    try:
+        state = read_state(state_dir, now)
+    except (StateCorrupt, OSError):
+        return
+    wake = state.get('wake')
+    if wake is None or wake_standing(state_dir, wake, free, now):
+        return
+    state.pop('wake', None)
+    try:
+        write_state(state_dir, state)
+    except OSError:
+        pass
+
+
+def empty_target_skip(state, home, free, now, regrowing=False):
+    """A reason string when another reclaim would be redundant (the last DONE attempt measured this very target empty, recently, and free
+    space has not fallen since), else None. Never skips in the emergency range: near the heavy floor an attempt is always allowed."""
+    if free < EMERGENCY_AT:
+        return None
+    guard = load_empty_target_guard()
+    if guard is None:
+        return None
+    done = [a for a in state.get('attempts', []) if a.get('result') == 'DONE']
+    if not done:
+        return None
+    last = done[-1]
+    after = last.get('free_after')
+    outcome = {'result': 'DONE', 'du_before_kb': last.get('du_before_kb'), 'finished': last.get('finished'),
+               'free_after_kb': after // 1024 if type(after) is int else None}
+    stored = last.get('target')   # the target that attempt reclaimed; an older record has none and so proves nothing
+    evidence = guard.evidence_from_outcome(outcome, stored) if isinstance(stored, str) else None
+    action, why = guard.decide(evidence, target_id(home), free, now, regrowing=regrowing)
+    return why if action == guard.SKIP else None
 
 
 WORKTREE_WARNING = 'script-in-linked-worktree: install the canonical checkout copy'
@@ -285,6 +411,8 @@ def tick(dry_run=False, environ=None, isolated=None):
         if not dry_run:
             append_sample(state_dir, {'ts': int(now), 'free_bytes': free, 'tier': tier})
         if tier in ('ok', 'watch'):
+            if not dry_run:
+                settle_wake(state_dir, free, now)   # a recovery seen on a healthy tick ends the wake before any later fall can reuse it
             if in_worktree and not dry_run:
                 note_warning(state_dir, now)
             return 0, report
@@ -292,11 +420,32 @@ def tick(dry_run=False, environ=None, isolated=None):
             state = read_state(state_dir, now)
         except StateCorrupt as exc:
             return 3, dict(report, action='state-corrupt', reason=str(exc))
+        edge = regrowing
+        wake = state.get('wake')
+        woken = wake_standing(state_dir, wake, free, now)
+        if wake is not None and not woken and not dry_run:
+            state.pop('wake', None)   # expired, recovered or malformed: drop it so it cannot revive on a later slow fall
+            try:
+                write_state(state_dir, state)
+            except OSError:
+                pass
+        regrowing = edge or woken   # a remembered wake counts exactly like the edge that created it
         allowed_at, why = next_eligible(state, tier, now, regrowing)
         if now < allowed_at:
             return 0, dict(report, action='cooldown', reason=why, next_eligible_ts=int(allowed_at))
+        skip = empty_target_skip(state, home, free, now, regrowing)
+        if skip:
+            return 0, dict(report, action='skip-empty', reason=skip)   # no attempt recorded; the next tick re-checks by itself
         busy = host_busy(hooks) if free >= EMERGENCY_AT else None
         if busy:
+            fresh = new_wake(previous, free, now, edge) if not dry_run else None
+            if fresh is not None:
+                state['wake'] = fresh   # a fresh edge on a deferral is remembered, not lost
+                try:
+                    write_state(state_dir, state)
+                except OSError as exc:
+                    # Not swallowed: the edge is lost, so say so and exit 5 (nothing was run; the exit code is the existing state-write failure).
+                    return 5, dict(report, action='deferred-busy', reason=busy, warning='wake-not-saved: %s' % type(exc).__name__)
             return 0, dict(report, action='deferred-busy', reason=busy)   # no attempt recorded: the next tick re-checks and resumes by itself
         argv = action_argv(canonical, home, hooks)
         if dry_run:
@@ -304,6 +453,7 @@ def tick(dry_run=False, environ=None, isolated=None):
         # Record the attempt BEFORE running it: a crash, SIGKILL or failed write after the reclaim then still leaves a cooldown behind.
         pending = {'result': 'PENDING', 'reclaimed_kb': 0, 'ts': int(now), 'tier': tier, 'free_before': free}
         state['attempts'] = (state.get('attempts', []) + [pending])[-HISTORY_KEEP:]
+        state.pop('wake', None)   # the wake is consumed by this attempt, whatever it finds
         if in_worktree:
             state['warning'] = WORKTREE_WARNING
         try:
@@ -316,7 +466,7 @@ def tick(dry_run=False, environ=None, isolated=None):
             after = free_bytes(hooks)
         except Exception:
             after = None
-        state['attempts'][-1] = dict(pending, **outcome, free_after=after)
+        state['attempts'][-1] = dict(pending, **outcome, free_after=after, target=target_id(home))
         for _ in range(2):   # the disk may be nearly full: try once more before leaving the PENDING record to stand
             try:
                 write_state(state_dir, state)
