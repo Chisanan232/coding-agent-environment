@@ -12,7 +12,7 @@ Heavy builds are also admitted by the shared heavy-job queue (scripts/disk-admis
 ADR 0017, SPE-174): class build-workspace, one lane reservation per build, released when
 cargo exits. A build already running under a lane (CAE_ADMISSION_HOLDER names this process
 or an ancestor) is not charged again; `--light` is never charged. Exit codes: 75 free-space
-refusal, 76 over artifact budget, 77 refused by the queue (distinct from cargo's own).
+refusal, 76 over artifact budget, 77 refused by the queue (distinct from cargo's own), 78 the enrolled external volume is absent (cargo NOT started, nothing rebuilt internally).
 A build whose backfilled grant is revoked at claim or lapses unclaimed (SPE-176) is re-queued
 at its original FIFO position and keeps waiting, at most REQUEUE_MAX times.
 """
@@ -47,6 +47,7 @@ ADMISSION_BYTES = 40 * 2**30
 RECOVERY_LIB = os.path.join(os.path.dirname(RUNNER), "admission-recovery.py")
 HOLDER_ENV = "CAE_ADMISSION_HOLDER"          # "<label>:<pid>", exported by the runner's run / queue claim
 REFUSED_EXIT = 77                            # the runner's refusal code
+EXTERNAL_PENDING_EXIT = 78                   # the enrolled external volume is absent: cargo was NOT started (distinct from the runner's 77)
 EXTERNAL_LIB = os.path.join(os.path.dirname(RUNNER), "external_default.py")
 HDD_ROUTE_LIB = os.path.join(os.path.dirname(RUNNER), "hdd_route.py")
 EXTERNAL_ENROLMENT = os.path.expanduser("~/.config/coding-agent-environment/local/external-enrolment.json")
@@ -261,7 +262,7 @@ def admitted_build(args, env, sleep=time.sleep, clock=time.monotonic) -> int:
         log(f"PENDING external volume absent: {pending}")
         print(f"la-cargo: {pending}; the enrolled external volume is absent, so cargo was NOT started (no internal rebuild). Re-run when it is mounted, "
               "or set LA_CARGO_EXTERNAL=off to build on the internal disk.", file=sys.stderr)
-        return REFUSED_EXIT
+        return EXTERNAL_PENDING_EXIT
     scratch = tempfile.mkdtemp(prefix="la-cargo-")
     proof = os.path.join(scratch, "started")
     # The job writes the proof then execs cargo (same pid), so the runner's reservation is held by cargo itself and "cargo ran"
@@ -291,7 +292,7 @@ def admitted_build(args, env, sleep=time.sleep, clock=time.monotonic) -> int:
                 _EXTERNAL["route"] = None
                 if not route["ext"].volume_present(route["plan"], route["da"]):
                     print("la-cargo: the external declaration was refused and the enrolled volume is absent; cargo was NOT started (pending, no internal rebuild).", file=sys.stderr)
-                    return REFUSED_EXIT
+                    return EXTERNAL_PENDING_EXIT
                 print("la-cargo: the external declaration was refused (volume present); retrying once on the internal disk.", file=sys.stderr)
                 route, watch = None, None
                 env["CARGO_TARGET_DIR"] = TARGET

@@ -251,6 +251,8 @@ def internal_charge(workload_class, declared_bytes, da):
     share of the estimate is treated as target output that moves to the volume; an explicit larger estimate is never silently reduced (the extra
     stays charged to the internal disk, which is the conservative reading of it)."""
     default = int(da.WORKLOAD_CLASSES[workload_class]['disk_gib']) * GIB
+    # Legacy admission never charges below the class default (heavy-run raises a smaller estimate to it; a direct declaration below it is refused), so a
+    # smaller estimate counts as the default here: the charge is never lower than legacy would have made it for the part that stays on the SSD.
     return OFFERED_RESIDUAL_GIB[workload_class] * GIB + max(0, int(declared_bytes) - default)
 
 
