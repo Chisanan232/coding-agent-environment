@@ -41,10 +41,11 @@ class Wiring(unittest.TestCase):
         self.calls.append(argv)
         return 0, 'heavy-run: granted\n' + json.dumps(self.outcome) + '\n'
 
-    def tick(self, free_gib, now=T0):
+    def tick(self, free_gib, now=T0, dry_run=False, **extra):
         env = {'CAE_LIFECYCLE_TEST_ROOT': self.home, 'CAE_LIFECYCLE_TEST_DF_KB': str(int(free_gib * KB_PER_GIB)), 'CAE_LIFECYCLE_TEST_NOW': str(now)}
+        env.update({'CAE_LIFECYCLE_TEST_' + k: str(v) for k, v in extra.items()})
         with unittest.mock.patch.object(lc, '_exec', self.fake_exec):
-            return lc.tick(environ=env, isolated=False)
+            return lc.tick(dry_run=dry_run, environ=env, isolated=False)
 
     def state(self):
         return json.loads(Path(self.home, '.cache/coding-agent-environment/lifecycle/state.json').read_text())
@@ -116,8 +117,8 @@ class SkipOnlyWhenConfirmedEmpty(Wiring):
         self.assertIsNone(lc.empty_target_skip(state, self.home, 130 * GIB, T0 + 4 * 3600))
 
 
-class RegrowthWake(Wiring):
-    """A real regrowth wake (free space fell 15 GiB since the previous sample) survives tiny or empty DONE attempts and is not repeated."""
+class Seeded(Wiring):
+    """Seeded lifecycle state in a fresh directory: attempts, samples and the NOW every sequence is anchored on."""
     NOW = T0 + 4 * 3600
 
     def seed(self, attempts, samples):
@@ -135,6 +136,11 @@ class RegrowthWake(Wiring):
     @staticmethod
     def sample(ts, gib):
         return {'ts': ts, 'free_bytes': int(gib * GIB), 'tier': lc.tier_of(int(gib * GIB))}
+
+
+
+class RegrowthWake(Seeded):
+    """A real regrowth wake (free space fell 15 GiB since the previous sample) survives tiny or empty DONE attempts and is not repeated."""
 
     def test_a_121_gib_empty_done_then_140_to_120_runs(self):
         self.seed([self.empty_done(T0)], [self.sample(self.NOW - 900, 140)])
@@ -183,6 +189,152 @@ class RegrowthWake(Wiring):
     def test_near_the_floor_with_the_signal_still_runs(self):
         self.seed([self.empty_done(T0, 111)], [self.sample(self.NOW - 900, 140)])
         self.assertEqual(self.tick(110, now=self.NOW)[1]['action'], 'ran')
+
+
+class DeferredWake(Seeded):
+    """A regrowth edge that lands on a busy tick is a deferral, not a loss: the wake resumes when the host is idle (documented behaviour), within a
+    bounded freshness window, never after the free space recovered, and exactly once."""
+    BUSY = {'LOAD': 40}
+
+    def tiny_pair(self):
+        return [self.empty_done(T0 - 4 * 3600), self.empty_done(T0)]    # two tiny empty DONEs, the later one ended 4 h before NOW
+
+    def state_wake(self):
+        return self.state().get('wake')
+
+    def test_busy_then_idle_resumes_the_wake_after_two_tiny_dones(self):
+        self.seed(self.tiny_pair(), [self.sample(self.NOW - 900, 140)])
+        self.assertEqual(self.tick(120, now=self.NOW, **self.BUSY)[1]['action'], 'deferred-busy')
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.tick(120, now=self.NOW + 900)[1]['action'], 'ran')   # no edge on this tick: the stored wake carries it
+        self.assertEqual(len(self.calls), 1)
+
+    def test_busy_then_idle_resumes_the_wake_after_one_tiny_done(self):
+        self.seed([self.empty_done(T0)], [self.sample(self.NOW - 900, 140)])
+        self.assertEqual(self.tick(120, now=self.NOW, **self.BUSY)[1]['action'], 'deferred-busy')
+        self.assertEqual(self.tick(120, now=self.NOW + 900)[1]['action'], 'ran')   # not skip-empty: the guard stands down for the wake
+        self.assertEqual(len(self.calls), 1)
+
+    def test_repeated_busy_keeps_one_wake_until_idle(self):
+        self.seed(self.tiny_pair(), [self.sample(self.NOW - 900, 140)])
+        for step in range(3):
+            self.assertEqual(self.tick(120, now=self.NOW + step * 900, **self.BUSY)[1]['action'], 'deferred-busy', step)
+        wake = self.state_wake()
+        self.assertEqual(wake['ts'], int(self.NOW))                       # the first edge's time: repeated busy does not extend freshness
+        self.assertEqual(self.tick(120, now=self.NOW + 3 * 900)[1]['action'], 'ran')
+        self.assertEqual(len(self.calls), 1)
+
+    def test_an_expired_wake_is_not_resumed(self):
+        self.seed(self.tiny_pair(), [self.sample(self.NOW - 900, 140)])
+        self.assertEqual(self.tick(120, now=self.NOW, **self.BUSY)[1]['action'], 'deferred-busy')
+        for late in (lc.REGROWTH_WINDOW_S + 1, lc.REGROWTH_WINDOW_S + 900):
+            rec = self.tick(120, now=self.NOW + late)[1]
+            self.assertEqual((rec['action'], rec['reason']), ('cooldown', 'backoff'), late)
+        self.assertEqual(self.calls, [])
+        self.assertIsNone(self.state_wake())                              # the stale wake was dropped, not left to revive
+
+    def test_a_wake_at_exactly_the_window_still_resumes(self):
+        self.seed(self.tiny_pair(), [self.sample(self.NOW - 900, 140)])
+        self.tick(120, now=self.NOW, **self.BUSY)
+        self.assertEqual(self.tick(120, now=self.NOW + lc.REGROWTH_WINDOW_S)[1]['action'], 'ran')
+
+    def test_recovery_cancels_the_wake_for_good(self):
+        self.seed(self.tiny_pair(), [self.sample(self.NOW - 900, 140)])
+        self.assertEqual(self.tick(120, now=self.NOW, **self.BUSY)[1]['action'], 'deferred-busy')
+        rec = self.tick(131, now=self.NOW + 900)[1]                       # free recovered to within 9 GiB of the old peak
+        self.assertEqual((rec['action'], rec['reason']), ('cooldown', 'backoff'))
+        self.assertIsNone(self.state_wake())
+        rec = self.tick(120, now=self.NOW + 1800)[1]                      # a later slow fall back to 120 is not the old wake
+        self.assertEqual((rec['action'], rec['reason']), ('cooldown', 'backoff'))
+        self.assertEqual(self.calls, [])
+
+    def test_one_successful_consumption_clears_the_wake_and_it_does_not_repeat(self):
+        self.outcome = self.empty_outcome(self.NOW + 910)
+        self.seed(self.tiny_pair(), [self.sample(self.NOW - 900, 140)])
+        self.tick(120, now=self.NOW, **self.BUSY)
+        self.assertEqual(self.tick(120, now=self.NOW + 900)[1]['action'], 'ran')
+        self.assertIsNone(self.state_wake())
+        for step in range(1, 12):
+            self.assertEqual(self.tick(120, now=self.NOW + 900 + step * 900)[1]['action'], 'cooldown', step)   # cooldown, then backoff
+        self.assertEqual(len(self.calls), 1)
+
+    def test_after_a_large_reclaim_the_consumed_wake_is_followed_by_skips_not_repeats(self):
+        big = dict(self.empty_done(T0), reclaimed_kb=23_242_644, du_before_kb=28_898_908)
+        self.outcome = self.empty_outcome(self.NOW + 910)
+        self.seed([big], [self.sample(self.NOW - 900, 140)])
+        self.tick(120, now=self.NOW, **self.BUSY)
+        self.assertEqual(self.tick(120, now=self.NOW + 900)[1]['action'], 'ran')
+        for step in range(4):
+            self.assertEqual(self.tick(120, now=self.NOW + 900 + 3 * 3600 + 60 + step * 900)[1]['action'], 'skip-empty', step)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_the_normal_cooldown_still_gates_a_stored_wake(self):
+        self.seed([self.empty_done(self.NOW - 1800)], [self.sample(self.NOW - 900, 140)])
+        rec = self.tick(120, now=self.NOW, **self.BUSY)[1]
+        self.assertEqual(rec['action'], 'cooldown')                       # cooldown is checked before the busy deferral, as before
+        self.assertIsNone(self.state_wake())
+        self.assertEqual(self.calls, [])
+
+    def test_a_busy_tick_without_an_edge_stores_no_wake(self):
+        self.seed(self.tiny_pair(), [self.sample(self.NOW - 900, 121)])
+        self.tick(120, now=self.NOW, **self.BUSY)
+        self.assertIsNone(self.state_wake())
+
+    def test_dry_run_stores_nothing(self):
+        self.seed(self.tiny_pair(), [self.sample(self.NOW - 900, 140)])
+        before = self.state()
+        self.assertEqual(self.tick(120, now=self.NOW, dry_run=True, **self.BUSY)[1]['action'], 'deferred-busy')
+        self.assertEqual(self.state(), before)
+
+    def test_a_malformed_stored_wake_is_ignored(self):
+        self.seed(self.tiny_pair(), [self.sample(self.NOW - 900, 121)])
+        state = self.state()
+        for bad in ('x', 5, [], {'ts': 'a'}, {'ts': self.NOW, 'peak_bytes': None, 'free_bytes': 1}, {'ts': float('nan'), 'peak_bytes': 1, 'free_bytes': 1}):
+            state['wake'] = bad
+            lc.write_state(os.path.join(self.home, '.cache/coding-agent-environment/lifecycle'), state)
+            rec = self.tick(120, now=self.NOW + 60)[1]
+            self.assertEqual(rec['action'], 'cooldown', bad)
+        self.assertEqual(self.calls, [])
+
+    def test_below_the_emergency_line_nothing_defers_and_nothing_is_stored(self):
+        self.seed(self.tiny_pair(), [self.sample(self.NOW - 900, 140)])
+        self.assertEqual(self.tick(110, now=self.NOW, **self.BUSY)[1]['action'], 'ran')
+        self.assertIsNone(self.state_wake())
+
+
+class WakeFunctions(unittest.TestCase):
+    """The pure predicates behind the stored wake: bounded freshness and recovery."""
+    PEAK, FREE, TS = 140 * GIB, 120 * GIB, 1_800_000_000
+
+    def wake(self, **over):
+        w = {'ts': self.TS, 'peak_bytes': self.PEAK, 'free_bytes': self.FREE}
+        w.update(over)
+        return w
+
+    def test_new_wake_only_for_an_edge(self):
+        self.assertEqual(lc.new_wake((self.PEAK, self.TS - 900), self.FREE, self.TS, True), self.wake())
+        self.assertIsNone(lc.new_wake((self.PEAK, self.TS - 900), self.FREE, self.TS, False))
+        self.assertIsNone(lc.new_wake(None, self.FREE, self.TS, True))
+
+    def test_freshness_window_boundaries(self):
+        w = self.wake()
+        self.assertTrue(lc.wake_valid(w, self.FREE, self.TS + lc.REGROWTH_WINDOW_S))
+        self.assertFalse(lc.wake_valid(w, self.FREE, self.TS + lc.REGROWTH_WINDOW_S + 1))
+        self.assertTrue(lc.wake_valid(w, self.FREE, self.TS))
+        self.assertFalse(lc.wake_valid(w, self.FREE, self.TS - 1))        # dated in the future
+
+    def test_recovery_boundary_uses_the_same_drop_as_the_edge(self):
+        w = self.wake()
+        self.assertTrue(lc.wake_valid(w, self.PEAK - lc.REGROWTH_DROP, self.TS + 60))        # exactly the drop below the peak still counts
+        self.assertFalse(lc.wake_valid(w, self.PEAK - lc.REGROWTH_DROP + 1, self.TS + 60))   # one byte of recovery cancels it
+        self.assertTrue(lc.wake_valid(w, 0, self.TS + 60))
+
+    def test_malformed_wakes_are_never_valid(self):
+        for bad in (None, 'x', 5, [], {}, self.wake(ts='a'), self.wake(ts=True), self.wake(peak_bytes=None), self.wake(peak_bytes=-1),
+                    self.wake(free_bytes='x'), self.wake(ts=float('nan')), self.wake(peak_bytes=float('inf'))):
+            self.assertFalse(lc.wake_valid(bad, self.FREE, self.TS + 60), bad)
+        self.assertFalse(lc.wake_valid(self.wake(), float('nan'), self.TS + 60))
+        self.assertFalse(lc.wake_valid(self.wake(), self.FREE, float('nan')))
 
 
 class OutcomeParsing(unittest.TestCase):
