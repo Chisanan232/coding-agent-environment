@@ -24,10 +24,10 @@ def decide(job, snap, held, policy=None, now=None):
     if free - held['gib'] - job['ext_charge_gib'] < p['ext_floor_gib']: return ('REFUSE', 'external-floor')
     return ('ALLOW', 'ok')
 
-def reserve(dirpath, job_id, gib):
+def reserve(dirpath, job_id, gib, target=None):
     os.makedirs(dirpath, exist_ok=True); path = os.path.join(dirpath, job_id + '.res')
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)  # raises if the same job id already holds one
-    with os.fdopen(fd, 'w') as f: json.dump({'id': job_id, 'gib': gib, 'pid': os.getpid(), 'ts': time.time()}, f)
+    with os.fdopen(fd, 'w') as f: json.dump({'id': job_id, 'gib': gib, 'pid': os.getpid(), 'ts': time.time(), 'target': target}, f)
     return path
 
 def held(dirpath):
@@ -51,7 +51,7 @@ def route(job, snap, resdir, policy=None, now=None):
         fcntl.flock(lk, fcntl.LOCK_EX)
         v, why = decide(job, snap, held(resdir), policy, now)
         if v != 'ALLOW': return {'verdict': v, 'reason': why, 'target': None, 'reservation': None}
-        try: res = reserve(resdir, job['id'], job['ext_charge_gib'])
+        try: res = reserve(resdir, job['id'], job['ext_charge_gib'], os.path.join(snap['mountpoint'], job['target_rel']))
         except FileExistsError: return {'verdict': 'REFUSE', 'reason': 'duplicate-job-id', 'target': None, 'reservation': None}
     return {'verdict': 'ALLOW', 'reason': 'ok', 'target': os.path.join(snap['mountpoint'], job['target_rel']), 'reservation': res}
 

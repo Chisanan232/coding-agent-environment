@@ -53,6 +53,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -1038,11 +1039,14 @@ def _under(path, root):
     return path == root or path.startswith(root.rstrip('/') + '/')
 
 
-def verify_external_target(proof, enrolment, job_target, now_ts, internal_dev, uuid_fn=None, dev_fn=None):
+def verify_external_target(proof, enrolment, job_target, now_ts, internal_dev, uuid_fn=None, dev_fn=None, label=None, free_fn=None, res_fn=None):
     """(external dict for external_residual, ext fields, None) or (None, None, why). The proof is checked against evidence read NOW, never
     against itself: the job's own resolved Cargo target must be the proof's target (a conflicting --target-dir, CARGO_TARGET_DIR or config
     value refuses), the target must lie under the enrolled mount, the mount's CURRENT volume UUID must equal the enrolled UUID, and the
-    CURRENT device of the target's nearest existing ancestor must equal the enrolled mount's current device and differ from the internal one."""
+    CURRENT device of the target's nearest existing ancestor must equal the enrolled mount's current device and differ from the internal one.
+    Capacity and reservations are MEASURED here, never taken from the proof: free space from the volume now, and this job's own charge plus every
+    other hold from the enrolled reservation directory, whose entry for `label` must bind exactly this target. The proof document contributes only
+    its target, volume UUID and timestamp."""
     uuid_fn = uuid_fn or external_uuid_of
     dev_fn = dev_fn or external_dev_of
     if not isinstance(enrolment, dict) or not isinstance(enrolment.get('mount'), str) or not os.path.isabs(enrolment['mount']):
@@ -1068,22 +1072,109 @@ def verify_external_target(proof, enrolment, job_target, now_ts, internal_dev, u
     mount_dev, target_dev = dev_fn(mount), dev_fn(target)
     if mount_dev is None or target_dev is None or mount_dev != target_dev:
         return None, None, 'target is not on the enrolled volume now'
-    external = dict(proof, mounted=True, dev=target_dev, expect_dev=mount_dev, internal_dev=internal_dev)
+    resdir = enrolment.get('reservations')
+    if not (isinstance(resdir, str) and os.path.isabs(resdir)) or not _under(os.path.realpath(resdir), mount) or os.path.realpath(resdir) == mount:
+        return None, None, 'enrolment names no reservation directory inside the volume'
+    if not (isinstance(label, str) and LABEL_RE.fullmatch(label)):
+        return None, None, 'no valid job label to bind the external reservation to'
+    own, held_bytes, held_jobs, why = (res_fn or external_reservations_of)(os.path.realpath(resdir), label, target)
+    if why:
+        return None, None, why
+    free = (free_fn or external_capacity_of)(target)
+    if type(free) is not int or free < 0:
+        return None, None, 'external free space could not be measured'
+    external = dict(mounted=True, dev=target_dev, expect_dev=mount_dev, internal_dev=internal_dev, ts=proof.get('ts'),
+                    free_bytes=free, charge_bytes=own, held_bytes=held_bytes, held_jobs=held_jobs)
     return external, {'ext_target': target, 'ext_uuid': uuid.upper()}, None
 
 
-def load_external_proof(path):
-    """(proof dict, None) from a small regular JSON file the caller owns, else (None, why). Never follows a symlink."""
-    import json as _json
+EXT_FILE_MAX_BYTES = 4096
+
+
+def _no_repeated_keys(pairs):
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError('repeated key')
+    return dict(pairs)
+
+
+def read_small_json_file(path):
+    """(object, None) from a small regular JSON file owned by this user, else (None, why). Every check is made on the OPENED descriptor, so the
+    file that is validated is the file that is read: opened with O_NOFOLLOW (a symlink refuses) and O_NONBLOCK (a FIFO cannot hang the open),
+    then fstat for regular-file status, owner and size, then at most EXT_FILE_MAX_BYTES + 1 bytes are read, so a file that grows or is swapped
+    after the open cannot exceed the bound. A repeated JSON key refuses."""
+    fd = None
     try:
-        st = os.lstat(path)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > 4096 or st.st_uid != os.getuid():
-            return None, 'proof file must be a small regular file owned by this user'
-        with open(path) as handle:
-            proof = _json.load(handle)
-    except (OSError, ValueError):
-        return None, 'proof file is unreadable or not JSON'
-    return (proof, None) if isinstance(proof, dict) else (None, 'proof file is not an object')
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0))
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > EXT_FILE_MAX_BYTES:
+            return None, 'must be a small regular file owned by this user'
+        data = b''
+        while len(data) <= EXT_FILE_MAX_BYTES:
+            chunk = os.read(fd, EXT_FILE_MAX_BYTES + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > EXT_FILE_MAX_BYTES:
+            return None, 'must be a small regular file owned by this user'
+        record = json.loads(data.decode('utf-8'), object_pairs_hook=_no_repeated_keys)
+    except (OSError, ValueError, RecursionError):
+        return None, 'is unreadable or not unambiguous JSON'
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return (record, None) if isinstance(record, dict) else (None, 'is not a JSON object')
+
+
+def load_external_proof(path):
+    """(proof dict, None) from `path` (see read_small_json_file), else (None, why)."""
+    record, why = read_small_json_file(path)
+    return (record, None) if why is None else (None, 'proof file ' + why)
+
+
+def external_capacity_of(path):
+    """Free bytes NOW on the volume holding `path` (its nearest existing ancestor), or None. The authoritative measurement; tests replace it."""
+    probe = path
+    while probe and not os.path.lexists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            return None
+        probe = parent
+    try:
+        info = os.statvfs(probe)
+    except OSError:
+        return None
+    return info.f_bavail * info.f_frsize
+
+
+def external_reservations_of(resdir, label, target):
+    """(own_charge_bytes, others_bytes, others_jobs, None) read NOW from the external reservation directory, else (None, 0, 0, why). This job's
+    own reservation (`<label>.res`) must exist and name exactly this target; every other `.res` file is counted. Any unreadable, malformed or
+    foreign-owned reservation refuses (fail closed), never counts as zero."""
+    try:
+        names = sorted(os.listdir(resdir))
+    except OSError:
+        return None, 0, 0, 'external reservation directory is unreadable'
+    own, others_bytes, others_jobs = None, 0, 0
+    for name in names:
+        if not name.endswith('.res'):
+            continue
+        record, why = read_small_json_file(os.path.join(resdir, name))
+        gib = record.get('gib') if record else None
+        if why or type(gib) not in (int, float) or not math.isfinite(gib) or gib <= 0 or not isinstance(record.get('id'), str):
+            return None, 0, 0, 'external reservation %s is not a readable reservation' % name
+        if record['id'] + '.res' != name:
+            return None, 0, 0, 'external reservation %s does not match its own id' % name
+        if record['id'] == label:
+            if record.get('target') != target:
+                return None, 0, 0, 'the external reservation of %s binds another target' % label
+            own = int(gib * GIB)
+        else:
+            others_bytes += int(gib * GIB)
+            others_jobs += 1
+    if own is None:
+        return None, 0, 0, 'no external reservation exists for %s' % label
+    return own, others_bytes, others_jobs, None
 
 
 def external_residual(name, external, now_ts):
@@ -1099,8 +1190,9 @@ def external_residual(name, external, now_ts):
     if dev == external.get('internal_dev'):
         return None, 'external target is on the internal device'
     ts = external.get('ts')
-    if type(ts) not in (int, float) or abs(now_ts - ts) > EXTERNAL_PROOF_MAX_AGE_S:
-        return None, 'external volume proof is stale'
+    if (type(ts) not in (int, float) or not math.isfinite(ts) or type(now_ts) not in (int, float) or not math.isfinite(now_ts)
+            or abs(now_ts - ts) > EXTERNAL_PROOF_MAX_AGE_S):
+        return None, 'external volume proof is stale or not a finite time'
     free, charge = external.get('free_bytes'), external.get('charge_bytes')
     held, jobs = external.get('held_bytes'), external.get('held_jobs')
     if not all(type(v) is int and v >= 0 for v in (free, charge, held, jobs)) or charge <= 0:
@@ -4811,7 +4903,7 @@ def _declared_from_args(args, nbytes, session_id=None, ticket=None, argv=None):
             return None, 'invalid-request: external target refused: ' + (why or why2)
         job_target = _cargo_target_dir(os.environ, account_home(), os.getcwd(), argv)
         external, ext_fields, why = verify_external_target(proof_doc, enrolment, job_target, datetime.now(timezone.utc).timestamp(),
-                                                           external_dev_of('/System/Volumes/Data'))
+                                                           external_dev_of('/System/Volumes/Data'), label=getattr(args, 'label', None))
         if why:
             return None, 'invalid-request: external target refused: ' + why
     fields, error = resolve_workload(args.workload_class, args.mem_gib, args.cpus, nbytes, session_id=session_id, ticket=ticket, argv=argv,
