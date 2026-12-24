@@ -202,8 +202,16 @@ def append_sample(state_dir, sample):
             os.replace(path, path + '.1')   # one backup, replaced each rotation
     except FileNotFoundError:
         pass
+    # A torn earlier append (killed or out of space mid-write) leaves no trailing newline; the next row would fuse with it and both would be
+    # unreadable, so start on a fresh line.
+    try:
+        with open(path, 'rb') as probe:
+            probe.seek(0, os.SEEK_END)
+            torn = probe.tell() > 0 and (probe.seek(-1, os.SEEK_END), probe.read(1))[1] != b'\n'
+    except OSError:
+        torn = False
     with open(path, 'a') as handle:
-        handle.write(json.dumps(sample, separators=(',', ':')) + '\n')
+        handle.write(('\n' if torn else '') + json.dumps(sample, separators=(',', ':')) + '\n')
 
 
 def last_sample_free(state_dir, now=None):
@@ -215,6 +223,13 @@ def last_sample_free(state_dir, now=None):
             handle.seek(max(0, handle.tell() - 4096))
             lines = handle.read().decode('utf-8', 'replace').splitlines()
     except OSError:
+        return None
+    guard = load_empty_target_guard()
+    if guard is not None:
+        # The same unambiguous reading wake_history uses: a row with a repeated key is skipped, never read as its last value.
+        for row in reversed(guard.parse_sample_lines(lines)):
+            if row is not None and row[1] >= 0 and row[0] > 0:
+                return row[1], row[0]
         return None
     for line in reversed(lines):
         try:
