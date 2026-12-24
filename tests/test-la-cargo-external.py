@@ -57,10 +57,10 @@ class Routed(Case):
 
 class Pending(Case):
     def test_absent_volume_is_pending_not_an_internal_build(self):
-        self.e.da.state['present'] = False; rc, calls, err = self.build(); self.assertEqual(rc, la.REFUSED_EXIT); self.assertEqual(calls, []); self.assertIn('NOT started', err); self.assertIn('no internal rebuild', err)
+        self.e.da.state['present'] = False; rc, calls, err = self.build(); self.assertEqual(rc, la.EXTERNAL_PENDING_EXIT); self.assertNotEqual(la.EXTERNAL_PENDING_EXIT, la.REFUSED_EXIT); self.assertEqual(calls, []); self.assertIn('NOT started', err); self.assertIn('no internal rebuild', err)
         self.assertEqual([n for n in os.listdir(self.e.res) if n.endswith('.res')], [])
     def test_wrong_volume_is_pending(self):
-        self.e.da.external_uuid_of = lambda m: '00000000-0000-0000-0000-000000000000'; rc, calls, err = self.build(); self.assertEqual((rc, calls), (la.REFUSED_EXIT, []))
+        self.e.da.external_uuid_of = lambda m: '00000000-0000-0000-0000-000000000000'; rc, calls, err = self.build(); self.assertEqual((rc, calls), (la.EXTERNAL_PENDING_EXIT, []))
     def test_prestart_refusal_with_volume_gone_does_not_rebuild_internally(self):
         def gone(): self.e.da.state['present'] = False
         calls = []
@@ -68,7 +68,7 @@ class Pending(Case):
             calls.append(cmd); gone(); return 64
         with unittest.mock.patch.object(la.subprocess, 'call', fake_call), unittest.mock.patch.object(la, 'log'), contextlib.redirect_stderr(io.StringIO()) as err:
             rc = la.admitted_build(['build'], self.env)
-        self.assertEqual((rc, len(calls)), (la.REFUSED_EXIT, 1)); self.assertIn('NOT started', err.getvalue()); self.assertFalse(os.path.exists(self.res()))
+        self.assertEqual((rc, len(calls)), (la.EXTERNAL_PENDING_EXIT, 1)); self.assertIn('NOT started', err.getvalue()); self.assertFalse(os.path.exists(self.res()))
     def test_prestart_refusal_with_volume_present_retries_once_internally_with_the_full_estimate(self):
         rc, calls, err = self.build(rcs=(64, 0), proof_on=(1,)); self.assertEqual(rc, 0); self.assertEqual(len(calls), 2)
         c = calls[1]['cmd']; self.assertEqual(c[c.index('--bytes') + 1], str(40 * G)); self.assertNotIn('--external-proof', c); self.assertEqual(calls[1]['target'], self.e.orig); self.assertFalse(os.path.exists(self.res()))

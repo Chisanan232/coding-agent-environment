@@ -71,6 +71,15 @@ class Apply(Case):
         self.e.da.external_capacity_of = lambda path: 105 * G
         slept = []; p, why = E.begin(['cargo', 'build'], 'build-crate', self.e.enrol, self.e.orig, 'job1', os.getpid(), 10 * G, self.e.da, env={}, host=('darwin', 'arm64'), hdd_route=R,
                                     wait_s=600, sleep=slept.append); self.assertIsNone(p); self.assertIn('floor', why); self.assertEqual(slept, [])
+    def test_estimate_below_the_default_is_raised_first_exactly_as_legacy_does(self):
+        # heavy-run raises a smaller estimate to the class default before routing (legacy refuses/raises it too), so the split starts from the default.
+        for declared in (5, 8, 10):
+            self.assertEqual(E.internal_charge('build-crate', declared * G, self.e.da), 2 * G)
+        self.assertEqual(E.internal_charge('build-crate', 12 * G, self.e.da), 4 * G); self.assertEqual(E.internal_charge('build-workspace', 40 * G, self.e.da), 6 * G)
+        with unittest.mock.patch.dict(os.environ, self.env), unittest.mock.patch.object(hr, 'admitted_external') as ae, unittest.mock.patch.object(hr, 'admitted'), \
+             unittest.mock.patch.object(hr, 'classify_auto', return_value={'weight': 'heavy', 'class': 'build-crate', 'reason': 'x'}), contextlib.redirect_stderr(io.StringIO()):
+            hr.main(['--label', 'job1', '--class', 'auto', '--bytes', str(5 * G), '--', 'cargo', 'build', '-p', 'x'])
+            self.assertEqual(ae.call_args[0][0].bytes, 2 * G); self.assertEqual(json.load(open(os.path.join(self.e.res, 'job1.res')))['gib'], 10)
     def test_explicit_estimate_above_the_class_default_is_never_silently_reduced(self):
         a = hr.parse(['--label', 'job1', '--class', 'build-crate', '--bytes', str(32 * G), '--', 'cargo', 'build', '-p', 'x']); route, err = self.run_default(a)
         self.assertEqual(a.bytes, 2 * G + 22 * G); self.assertEqual(json.load(open(os.path.join(self.e.res, 'job1.res')))['gib'], 32)
