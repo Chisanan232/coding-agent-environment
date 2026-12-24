@@ -307,8 +307,16 @@ def recovered_since(wake, samples):
     return any(sample_ts > ts and peak - sample_free < REGROWTH_DROP for sample_ts, sample_free in samples)
 
 
+def history_complete(wake, samples):
+    """True when the readable sample history provably covers everything since the wake was stored: the sample the wake's own tick appended (same
+    second, before the wake was saved) is still in it. samples.jsonl is append-only, so if that sample is readable every later one is too. A rotation
+    to samples.jsonl.1, a history longer than the window read, or an unreadable file leaves it missing, and then recovery cannot be ruled out."""
+    return any(sample_ts == wake['ts'] for sample_ts, _ in samples)
+
+
 def read_samples_since(state_dir, since_ts):
-    """[(ts, free_bytes)] of the well-formed samples newer than `since_ts` in the last 16 KiB of samples.jsonl. Never raises."""
+    """[(ts, free_bytes)] of the well-formed samples at or after `since_ts` in the last 16 KiB of samples.jsonl. Never raises; an unreadable file
+    gives [], which history_complete treats as incomplete."""
     try:
         with open(os.path.join(state_dir, 'samples.jsonl'), 'rb') as handle:
             handle.seek(0, os.SEEK_END)
@@ -322,14 +330,19 @@ def read_samples_since(state_dir, since_ts):
             record = json.loads(line)
         except (ValueError, RecursionError):
             continue
-        if isinstance(record, dict) and _finite(record.get('ts')) and _finite(record.get('free_bytes')) and record['ts'] > since_ts:
+        if isinstance(record, dict) and _finite(record.get('ts')) and _finite(record.get('free_bytes')) and record['ts'] >= since_ts:
             found.append((record['ts'], record['free_bytes']))
     return found
 
 
 def wake_standing(state_dir, wake, free, now):
-    """The wake counts now: valid on its own terms and no recovery sample since it was stored."""
-    return wake_valid(wake, free, now) and not recovered_since(wake, read_samples_since(state_dir, wake['ts']))
+    """The wake counts now: valid on its own terms, the sample history since it was stored is complete, and no sample in it shows a recovery. When
+    the history is incomplete (rotated, unreadable, too old to read) the wake is NOT honoured: recovery cannot be ruled out, so the conservative
+    answer is the pre-wake behaviour. A fresh deferral is unaffected, because its own sample was appended in the same tick."""
+    if not wake_valid(wake, free, now):
+        return False
+    samples = read_samples_since(state_dir, wake['ts'])
+    return history_complete(wake, samples) and not recovered_since(wake, samples)
 
 
 def settle_wake(state_dir, free, now):
