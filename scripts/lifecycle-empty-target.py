@@ -61,11 +61,15 @@ def evidence_from_outcome(outcome, target_id):
     return {'result': 'DONE', 'du_before_kb': du, 'free_after_kb': free_after, 'finished_ts': stamp, 'target_id': target_id}
 
 
-def decide(evidence, target_id, free_now, now, max_age_s=EMPTY_EVIDENCE_MAX_AGE_S, drop=EMPTY_REGROWTH_FREE_DROP):
+def decide(evidence, target_id, free_now, now, max_age_s=EMPTY_EVIDENCE_MAX_AGE_S, drop=EMPTY_REGROWTH_FREE_DROP, regrowing=False):
     """(action, reason). `SKIP` only when the last reclaim of this same target found it empty, recently, and free space has not fallen since.
 
     evidence: dict from evidence_from_outcome (or None); target_id: the target the next attempt would reclaim; free_now: df free bytes now;
-    now: epoch seconds. `RUN` means only that this guard has no objection."""
+    now: epoch seconds; regrowing: the lifecycle's own regrowth signal (free space fell by REGROWTH_DROP since its previous sample, which
+    already lifts the yield backoff for that one tick). A true signal is a real wake and is never skipped, even when the net change since the
+    empty evidence is small (free space may have risen and fallen back in between). `RUN` means only that this guard has no objection."""
+    if regrowing:
+        return RUN, 'regrowing'   # any truthy value: the one tick that lifts the backoff must not be spent on a skip
     if evidence is None:
         return RUN, 'no-evidence'
     if not isinstance(evidence, dict) or not isinstance(target_id, str) or not target_id:

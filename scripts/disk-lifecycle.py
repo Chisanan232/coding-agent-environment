@@ -276,7 +276,7 @@ def parse_outcome(code, out):
     return {'result': 'TIMEOUT' if code is None else 'FAILED', 'reclaimed_kb': 0, 'reason': 'no evidence' if code is not None else 'timeout'}
 
 
-def empty_target_skip(state, home, free, now):
+def empty_target_skip(state, home, free, now, regrowing=False):
     """A reason string when another reclaim would be redundant (the last DONE attempt measured this very target empty, recently, and free
     space has not fallen since), else None. Never skips in the emergency range: near the heavy floor an attempt is always allowed."""
     if free < EMERGENCY_AT:
@@ -293,7 +293,7 @@ def empty_target_skip(state, home, free, now):
                'free_after_kb': after // 1024 if type(after) is int else None}
     stored = last.get('target')   # the target that attempt reclaimed; an older record has none and so proves nothing
     evidence = guard.evidence_from_outcome(outcome, stored) if isinstance(stored, str) else None
-    action, why = guard.decide(evidence, target_id(home), free, now)
+    action, why = guard.decide(evidence, target_id(home), free, now, regrowing=regrowing)
     return why if action == guard.SKIP else None
 
 
@@ -339,7 +339,7 @@ def tick(dry_run=False, environ=None, isolated=None):
         allowed_at, why = next_eligible(state, tier, now, regrowing)
         if now < allowed_at:
             return 0, dict(report, action='cooldown', reason=why, next_eligible_ts=int(allowed_at))
-        skip = empty_target_skip(state, home, free, now)
+        skip = empty_target_skip(state, home, free, now, regrowing)
         if skip:
             return 0, dict(report, action='skip-empty', reason=skip)   # no attempt recorded; the next tick re-checks by itself
         busy = host_busy(hooks) if free >= EMERGENCY_AT else None
