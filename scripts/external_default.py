@@ -33,6 +33,9 @@ DENY_RE = re.compile(r'(private-target|rc8-evidence|evidence|fornax-cloud-final|
 LAUNCHERS = {'env', 'time', 'command', 'nohup', 'rtk', 'exec'}
 SHELLS = {'bash', 'sh', 'zsh'}
 OWN_TARGET_RE = re.compile(r'(CARGO_TARGET_DIR|CARGO_BUILD_TARGET_DIR|--target-dir|build\.target-dir|CARGO_HOME\s*=)')
+SCRIPT_MAX = 256 * 1024
+SEGMENT_SPLIT = re.compile(r'&&|\|\||[;\n]')
+SAFE_BUILTINS = {'set', 'true', ':', 'echo'}
 ASSIGN_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=')
 
 
@@ -54,19 +57,46 @@ def script_text(argv):
         return None
     try:
         with open(argv[1], 'rb') as handle:
-            return handle.read(256 * 1024).decode('utf-8', 'replace')
+            data = handle.read(SCRIPT_MAX + 1)
     except OSError:
         return None
+    return None if len(data) > SCRIPT_MAX else data.decode('utf-8', 'replace')   # a script longer than the bound is never judged by its first part
+
+
+CD_RE = re.compile(r'(?<![\w.-])(cd|pushd)(?![\w.-])')
+CHDIR_FLAGS = ('--manifest-path', '-C')
+
+
+def _project_dirs(command):
+    """Project paths a cargo command points at through --manifest-path or -C (relative ones against the cwd), or None when one cannot be read."""
+    found = []
+    for i, word in enumerate(command):
+        for flag in CHDIR_FLAGS:
+            if word == flag:
+                if i + 1 >= len(command):
+                    return None
+                found.append(command[i + 1])
+            elif word.startswith(flag + '=') or (flag == '-C' and word.startswith('-C') and len(word) > 2):
+                found.append(word.split('=', 1)[1] if '=' in word else word[2:])
+    return [os.path.realpath(os.path.join(os.getcwd(), v)) for v in found]
 
 
 def target_is_ours(command):
     """(True, None) when the wrapper's CARGO_TARGET_DIR will be the job's target: a direct cargo command or a shell script whose own text
-    never sets a target. Else (False, why)."""
-    argv = strip_launchers(list(command))
+    never sets a target. Else (False, why). Every argv word is checked, not only the program: an assignment, `--target-dir`, `--config` or
+    `env -u/-i` anywhere in the command makes it ineligible, and every word and the script text must pass the deny list (a `--manifest-path`
+    or `-C` project, or a script that `cd`s, is judged by where it really builds)."""
+    command = list(command)
+    argv = strip_launchers(command)
     if not argv:
         return False, 'empty command'
-    if any(a == '--target-dir' or a.startswith('--target-dir=') for a in command):
-        return False, 'the command names its own --target-dir'
+    if any(OWN_TARGET_RE.search(w) for w in command) or any(w == '--config' or w.startswith('--config=') for w in command):
+        return False, 'the command sets its own Cargo target, home or config'
+    if any(DENY_RE.search(w) for w in command):
+        return False, 'a command word names a protected or private location'
+    dirs = _project_dirs(command)
+    if dirs is None or any(DENY_RE.search(d) for d in dirs):
+        return False, 'the command builds in a project directory that is unknown or protected'
     if os.path.basename(argv[0]) == 'cargo':
         return True, None
     text = script_text(argv)
@@ -74,7 +104,30 @@ def target_is_ours(command):
         return False, 'not a direct cargo command or a readable shell script'
     if OWN_TARGET_RE.search(text):
         return False, 'the script sets its own Cargo target or home'
-    return True, None
+    if DENY_RE.search(text) or CD_RE.search(text) or any(flag in text for flag in CHDIR_FLAGS):
+        return False, 'the script changes directory, names another project or mentions a protected location'
+    return script_is_cargo_only(text)
+
+
+def script_is_cargo_only(text):
+    """(True, None) only when every command of the script text is `cargo ...` (or a trivial builtin): a script that runs another script, `source`s
+    a file, pipes into or backgrounds anything, or uses command substitution could set a target this check cannot see, so it stays on the internal disk."""
+    if re.search(r'`|\$\(|<\(|(?<![&|])\|(?!\|)|(?<!&)&(?!&)', text):
+        return False, 'the script uses a pipe, substitution or background job'
+    segments = [seg.strip() for seg in SEGMENT_SPLIT.split(text)]
+    commands = 0
+    for seg in segments:
+        if not seg or seg.startswith('#'):
+            continue
+        words = strip_launchers(seg.split())
+        if not words:
+            return False, 'the script has a command this check cannot read'
+        head = os.path.basename(words[0])
+        if head == 'cargo':
+            commands += 1
+        elif head not in SAFE_BUILTINS:
+            return False, 'the script runs %s, which could set its own Cargo target' % head
+    return (True, None) if commands else (False, 'the script runs no cargo command')
 
 
 def external_target_for(original, build_root):
@@ -138,7 +191,7 @@ def plan(command, workload_class, enrolment_path, original_target, label, owner_
         return None, 'the external target resolved outside the build root'
     _call(hdd_route, ['reap', '--enrolment', enrolment_path], da)   # drops only reservations whose owning pid is gone, so a crashed job never holds the cap
     argv = ['reserve', '--enrolment', enrolment_path, '--label', label, '--target', target, '--gib',
-            '%g' % max(1.0, charge_bytes / GIB), '--owner-pid', str(owner_pid), '--proof-out', proof_path]
+            str(max(1, -(-int(charge_bytes) // GIB))), '--owner-pid', str(owner_pid), '--proof-out', proof_path]
     code, doc = _call(hdd_route, argv, da)
     if code != 0 or doc.get('verdict') != 'ALLOW':
         _unlink(proof_path)
@@ -192,33 +245,38 @@ def release_plan(p, hdd_route):
         _unlink(p.get('proof', ''))
 
 
-def descendants(root_pid, ps=None):
-    """pids below root_pid from one `ps -A -o pid=,ppid=` read (no command lines)."""
+def descendants(root_pid, ps=None, min_depth=1):
+    """pids below root_pid from one `ps -A -o pid=,ppid=` read (no command lines) that are at least min_depth levels down (1 = children)."""
     out = ps() if ps else subprocess.run(['/bin/ps', '-A', '-o', 'pid=,ppid='], capture_output=True, text=True, timeout=10).stdout
     kids = {}
     for line in out.splitlines():
         parts = line.split()
         if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
             kids.setdefault(int(parts[1]), []).append(int(parts[0]))
-    found, todo = [], [root_pid]
+    found, todo = [], [(root_pid, 0)]
     while todo:
-        for child in kids.get(todo.pop(), []):
-            if child not in found:
-                found.append(child)
-                todo.append(child)
-    return found
+        node, depth = todo.pop()
+        for child in kids.get(node, []):
+            if all(child != f for f, _ in found):
+                found.append((child, depth + 1))
+                todo.append((child, depth + 1))
+    return [pid for pid, depth in found if depth >= min_depth]
 
 
 class MountWatch:
     """While a job builds on the external volume: when the volume's UUID is no longer the enrolled one, SIGSTOP this job's own descendant
     processes (never another session's), and SIGCONT them once the same volume is back. Everything is logged to stderr. The watch only
-    pauses and resumes work heavy-run itself started; it never kills, cleans or touches the volume."""
+    pauses and resumes work heavy-run itself started; it never kills, cleans or touches the volume. It acts only once the job has started
+    (`armed()`), and only on processes two or more levels below heavy-run: the admission runner and its helpers are children of heavy-run and
+    are never signalled, so a stopped process can never hold the admission lock or the queue."""
 
-    def __init__(self, mount, uuid, root_pid, da, interval=5.0, kill=os.kill, ps=None, log=None):
+    def __init__(self, mount, uuid, root_pid, da, interval=5.0, kill=os.kill, ps=None, log=None, armed=None):
         self.mount, self.uuid, self.root, self.da = mount, uuid, root_pid, da
+        self.armed = armed or (lambda: True)
         self.interval, self.kill, self.ps = interval, kill, ps
         self.log = log or (lambda m: print('heavy-run: ' + m, file=sys.stderr))
         self.stopped, self.paused, self._halt, self._thread = [], False, threading.Event(), None
+        self._lock = threading.RLock()
         self.events = []
 
     def present(self):
@@ -226,10 +284,16 @@ class MountWatch:
         return current is not None and current.lower() == self.uuid.lower()
 
     def step(self):
+        with self._lock:
+            self._step()
+
+    def _step(self):
         here = self.present()
         if not here and not self.paused:
+            if not self.armed():
+                return          # no job has started yet: nothing of ours to pause (the volume check is repeated)
             self.stopped = []
-            for pid in descendants(self.root, self.ps):
+            for pid in descendants(self.root, self.ps, min_depth=2):
                 try:
                     self.kill(pid, signal.SIGSTOP)
                     self.stopped.append(pid)
@@ -238,6 +302,14 @@ class MountWatch:
             self.paused = True
             self.events.append('paused')
             self.log('external volume %s is not present: paused %d build process(es); they resume when the same volume returns.' % (self.mount, len(self.stopped)))
+        elif not here and self.paused:
+            for pid in descendants(self.root, self.ps, min_depth=2):   # a process started or re-parented under the job after the pause is stopped too
+                if pid not in self.stopped:
+                    try:
+                        self.kill(pid, signal.SIGSTOP)
+                        self.stopped.append(pid)
+                    except OSError:
+                        continue
         elif here and self.paused:
             for pid in self.stopped:
                 try:
@@ -263,16 +335,19 @@ class MountWatch:
         return self
 
     def stop(self):
+        """Stops the watch and continues anything it paused. A SIGKILL of heavy-run itself cannot run this: the stopped build processes then stay
+        stopped until someone continues them (documented residual; the reservation is reaped separately)."""
         self._halt.set()
         if self._thread:
             self._thread.join(self.interval + 5)
-        if self.paused:   # never leave processes of a finished heavy-run stopped
-            for pid in self.stopped:
-                try:
-                    self.kill(pid, signal.SIGCONT)
-                except OSError:
-                    pass
-            self.paused = False
+        with self._lock:
+            if self.paused:   # never leave processes of a finished heavy-run stopped
+                for pid in self.stopped:
+                    try:
+                        self.kill(pid, signal.SIGCONT)
+                    except OSError:
+                        pass
+                self.paused = False
 
 
 def honoured(p):
