@@ -335,7 +335,7 @@ FLOOR_PROFILES = {
             '8eedef5faaf8d14fd14587a58c69162197c4d3dbc9e74e49df9a90feee14eb85': 'cib-30-storeQuotaRun.mjs@1b804cc7',
             # CIB-42 real-browser producers (disposable Chrome profile, ~1 GiB of disk, one browser each): pinned by the file bytes at the
             # reviewed commits named here; a changed byte is a different file and needs its own reviewed pin.
-            '5124e48b034771a7abef60dc68e5309d78c827c7feeec907237f8bb359e59782': 'cib-42-phaseBoundaryRun.mjs@81c04f66',
+            'f4722e3ba72c5602cc140a8fb19046e9997618b365aebab70cf41ddb9a3cc439': 'cib-42-phaseBoundaryRun.mjs@d1defb31',
             '099c4d7c0dcedc884624991854558c02d4b1001d07d38146c0fa919a8832520c': 'cib-42-productPathRun.mjs@62fcca2e',
             'c311460b2bd5cfbe175728c8ca93ca5150242c78c17e0000223c2582de41c90d': 'cib-42-recoveryKillRun.mjs@2120a828',
         }},
