@@ -276,6 +276,27 @@ def parse_outcome(code, out):
     return {'result': 'TIMEOUT' if code is None else 'FAILED', 'reclaimed_kb': 0, 'reason': 'no evidence' if code is not None else 'timeout'}
 
 
+def new_wake(previous, free, now, edge):
+    """The wake to remember when a regrowth edge lands on a tick that cannot act (the host is busy), else None. `previous` is the
+    (free_bytes, ts) reference sample the edge was measured against. Without this the next tick compares against the sample this tick just
+    appended, the edge is gone, and a 24 h yield backoff then holds although the documented behaviour is to resume once the host is idle."""
+    if not edge or previous is None:
+        return None
+    return {'ts': int(now), 'peak_bytes': previous[0], 'free_bytes': free}
+
+
+def wake_valid(wake, free, now):
+    """True while a remembered wake still stands: it is well formed, no older than REGROWTH_WINDOW_S (bounded freshness, not extended by
+    repeated deferrals), not dated in the future, and free space is still at least REGROWTH_DROP below the peak it fell from. Once free space has
+    recovered above that, the wake is over for good (the caller drops it so a later slow fall cannot revive it)."""
+    if not isinstance(wake, dict) or not _finite(free) or not _finite(now) or free < 0:
+        return False
+    ts, peak = wake.get('ts'), wake.get('peak_bytes')
+    if not (_finite(ts) and ts > 0 and _finite(peak) and peak >= 0 and _finite(wake.get('free_bytes'))):
+        return False
+    return 0 <= now - ts <= REGROWTH_WINDOW_S and peak - free >= REGROWTH_DROP
+
+
 def empty_target_skip(state, home, free, now, regrowing=False):
     """A reason string when another reclaim would be redundant (the last DONE attempt measured this very target empty, recently, and free
     space has not fallen since), else None. Never skips in the emergency range: near the heavy floor an attempt is always allowed."""
@@ -336,6 +357,16 @@ def tick(dry_run=False, environ=None, isolated=None):
             state = read_state(state_dir, now)
         except StateCorrupt as exc:
             return 3, dict(report, action='state-corrupt', reason=str(exc))
+        edge = regrowing
+        wake = state.get('wake')
+        woken = wake_valid(wake, free, now)
+        if wake is not None and not woken and not dry_run:
+            state.pop('wake', None)   # expired, recovered or malformed: drop it so it cannot revive on a later slow fall
+            try:
+                write_state(state_dir, state)
+            except OSError:
+                pass
+        regrowing = edge or woken   # a remembered wake counts exactly like the edge that created it
         allowed_at, why = next_eligible(state, tier, now, regrowing)
         if now < allowed_at:
             return 0, dict(report, action='cooldown', reason=why, next_eligible_ts=int(allowed_at))
@@ -344,6 +375,12 @@ def tick(dry_run=False, environ=None, isolated=None):
             return 0, dict(report, action='skip-empty', reason=skip)   # no attempt recorded; the next tick re-checks by itself
         busy = host_busy(hooks) if free >= EMERGENCY_AT else None
         if busy:
+            if edge and not dry_run:
+                state['wake'] = new_wake(previous, free, now, edge)   # a fresh edge on a deferral is remembered, not lost
+                try:
+                    write_state(state_dir, state)
+                except OSError:
+                    pass
             return 0, dict(report, action='deferred-busy', reason=busy)   # no attempt recorded: the next tick re-checks and resumes by itself
         argv = action_argv(canonical, home, hooks)
         if dry_run:
@@ -351,6 +388,7 @@ def tick(dry_run=False, environ=None, isolated=None):
         # Record the attempt BEFORE running it: a crash, SIGKILL or failed write after the reclaim then still leaves a cooldown behind.
         pending = {'result': 'PENDING', 'reclaimed_kb': 0, 'ts': int(now), 'tier': tier, 'free_before': free}
         state['attempts'] = (state.get('attempts', []) + [pending])[-HISTORY_KEEP:]
+        state.pop('wake', None)   # the wake is consumed by this attempt, whatever it finds
         if in_worktree:
             state['warning'] = WORKTREE_WARNING
         try:
