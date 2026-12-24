@@ -93,26 +93,41 @@ def _cargo_words_ok(words):
     head = strip_launchers(words)
     if not head or os.path.basename(head[0]) != 'cargo':
         return False, 'the command is not a direct cargo invocation'
-    positional = [w for w in head[1:] if not w.startswith('-') and not w.startswith('+')]
-    if not positional or positional[0] not in CARGO_SUBCOMMANDS:
-        return False, 'the cargo subcommand is not a known built-in (it could be an alias that sets a target)'
+    rest = head[1:]
+    if rest and rest[0].startswith('+'):
+        rest = rest[1:]            # a rustup toolchain selector may precede the subcommand; no other option may
+    if not rest or rest[0] not in CARGO_SUBCOMMANDS:
+        return False, 'the cargo subcommand is not first, or not a known built-in (it could be an alias or an option that sets a target)'
+    for word in words:
+        if ASSIGN_RE.match(word) and re.match(r'(CARGO_|RUSTC|RUSTFLAGS|RUSTDOC|LD_|DYLD_)', word):
+            return False, 'the command sets a cargo or compiler environment variable'
     dirs = _project_dirs(words)
     if dirs is None or any(DENY_RE.search(d) for d in dirs):
         return False, 'the command builds in a project directory that is unknown or protected'
     return True, None
 
 
+LITERAL_WORD = re.compile(r'[A-Za-z0-9_@%+=:,./-]+')
+
+
 def _script_segments(text):
-    """(list of word lists, None) or (None, why): the shell's own quote removal (shlex), one segment per `&&`, `;`, `||` or newline. Any variable,
-    command substitution, pipe, redirection, background job, subshell or unbalanced quote refuses: the text must read exactly as cargo will see it."""
+    """(list of word lists, None) or (None, why): one segment per `&&`, `;`, `||` or newline, words read with the shell's own quote removal
+    (shlex, comments handled here, not by shlex). Anything the shell would EXPAND or reinterpret before cargo sees it refuses: a backslash
+    anywhere, `#` other than a whole-line comment, and every word that is not a plain literal (no `$`, backtick, `~`, braces, globs, `!`) after
+    quote removal; plus any pipe, redirection, background job, subshell or unbalanced quote."""
     import shlex
+    if '\\' in text:
+        return None, 'the script contains a backslash'
     segments = []
-    for line in text.replace('\\\n', ' ').splitlines():
+    for line in text.splitlines():
         if not line.strip() or line.lstrip().startswith('#'):
             continue
+        if '#' in line:
+            return None, 'the script has a comment character inside a line'
         try:
             lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
             lexer.whitespace_split = True
+            lexer.commenters = ''
             tokens = list(lexer)
         except ValueError:
             return None, 'the script has a line this check cannot read'
@@ -123,8 +138,8 @@ def _script_segments(text):
                 current = []
             elif re.fullmatch(r'[();<>|&]+', token):
                 return None, 'the script uses a pipe, redirection, background job or subshell'
-            elif '$' in token or '`' in token or token.startswith('~'):
-                return None, 'the script expands a variable or substitution'
+            elif not LITERAL_WORD.fullmatch(token):
+                return None, 'the script has a word that the shell could expand or that is not a plain literal'
             else:
                 current.append(token)
         segments.append(current)
@@ -139,6 +154,8 @@ def target_is_ours(command):
     argv = strip_launchers(command)
     if not argv:
         return False, 'empty command'
+    if any(OWN_TARGET_RE.search(w) for w in command) or any(w == '--config' or w.startswith('--config=') for w in command) or any(DENY_RE.search(w) for w in command):
+        return False, 'a command word sets its own Cargo target, build directory, home or config, or names a protected location'
     if os.path.basename(argv[0]) == 'cargo':
         return _cargo_words_ok(command)
     text = script_text(argv)
