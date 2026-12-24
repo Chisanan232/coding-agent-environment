@@ -32,10 +32,8 @@ BUILD_SUBDIR = 'ncc-build-outputs'
 DENY_RE = re.compile(r'(private-target|rc8-evidence|evidence|fornax-cloud-final|secret|credential|keychain|\.ssh|\.gnupg|\.env\b|website|/Library/)', re.I)
 LAUNCHERS = {'env', 'time', 'command', 'nohup', 'rtk', 'exec'}
 SHELLS = {'bash', 'sh', 'zsh'}
-OWN_TARGET_RE = re.compile(r'(CARGO_TARGET_DIR|CARGO_BUILD_TARGET_DIR|--target-dir|build\.target-dir|CARGO_HOME\s*=)')
+OWN_TARGET_RE = re.compile(r'(CARGO_TARGET_DIR|CARGO_BUILD_TARGET_DIR|CARGO_BUILD_BUILD_DIR|--target-dir|build\.target-dir|build-dir|build\.build-dir|CARGO_HOME)')
 SCRIPT_MAX = 256 * 1024
-SEGMENT_SPLIT = re.compile(r'&&|\|\||[;\n]')
-SAFE_BUILTINS = {'set', 'true', ':', 'echo'}
 ASSIGN_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=')
 
 
@@ -63,71 +61,99 @@ def script_text(argv):
     return None if len(data) > SCRIPT_MAX else data.decode('utf-8', 'replace')   # a script longer than the bound is never judged by its first part
 
 
-CD_RE = re.compile(r'(?<![\w.-])(cd|pushd)(?![\w.-])')
 CHDIR_FLAGS = ('--manifest-path', '-C')
+# Built-in cargo subcommands (and `cargo-nextest`, the one external subcommand the owner's builds use). A name outside this set could be a
+# project alias that expands to --target-dir, so it is not routed; cargo itself refuses an alias that shadows a built-in.
+CARGO_SUBCOMMANDS = {'build', 'b', 'check', 'c', 'test', 't', 'clippy', 'doc', 'd', 'bench', 'run', 'r', 'nextest', 'fetch', 'metadata', 'tree', 'fmt'}
+SEPARATORS = {'&&', ';', '||'}
 
 
-def _project_dirs(command):
+def _project_dirs(words):
     """Project paths a cargo command points at through --manifest-path or -C (relative ones against the cwd), or None when one cannot be read."""
     found = []
-    for i, word in enumerate(command):
+    for i, word in enumerate(words):
         for flag in CHDIR_FLAGS:
             if word == flag:
-                if i + 1 >= len(command):
+                if i + 1 >= len(words):
                     return None
-                found.append(command[i + 1])
+                found.append(words[i + 1])
             elif word.startswith(flag + '=') or (flag == '-C' and word.startswith('-C') and len(word) > 2):
                 found.append(word.split('=', 1)[1] if '=' in word else word[2:])
     return [os.path.realpath(os.path.join(os.getcwd(), v)) for v in found]
 
 
+def _cargo_words_ok(words):
+    """(True, None) when ONE command's final words (quotes already removed) are a plain built-in cargo invocation whose target is the wrapper's."""
+    if not words:
+        return False, 'an empty command'
+    if any(OWN_TARGET_RE.search(w) for w in words) or any(w == '--config' or w.startswith('--config=') for w in words):
+        return False, 'the command sets its own Cargo target, build directory, home or config'
+    if any(DENY_RE.search(w) for w in words):
+        return False, 'a command word names a protected or private location'
+    head = strip_launchers(words)
+    if not head or os.path.basename(head[0]) != 'cargo':
+        return False, 'the command is not a direct cargo invocation'
+    positional = [w for w in head[1:] if not w.startswith('-') and not w.startswith('+')]
+    if not positional or positional[0] not in CARGO_SUBCOMMANDS:
+        return False, 'the cargo subcommand is not a known built-in (it could be an alias that sets a target)'
+    dirs = _project_dirs(words)
+    if dirs is None or any(DENY_RE.search(d) for d in dirs):
+        return False, 'the command builds in a project directory that is unknown or protected'
+    return True, None
+
+
+def _script_segments(text):
+    """(list of word lists, None) or (None, why): the shell's own quote removal (shlex), one segment per `&&`, `;`, `||` or newline. Any variable,
+    command substitution, pipe, redirection, background job, subshell or unbalanced quote refuses: the text must read exactly as cargo will see it."""
+    import shlex
+    segments = []
+    for line in text.replace('\\\n', ' ').splitlines():
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        try:
+            lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+            lexer.whitespace_split = True
+            tokens = list(lexer)
+        except ValueError:
+            return None, 'the script has a line this check cannot read'
+        current = []
+        for token in tokens:
+            if token in SEPARATORS:
+                segments.append(current)
+                current = []
+            elif re.fullmatch(r'[();<>|&]+', token):
+                return None, 'the script uses a pipe, redirection, background job or subshell'
+            elif '$' in token or '`' in token or token.startswith('~'):
+                return None, 'the script expands a variable or substitution'
+            else:
+                current.append(token)
+        segments.append(current)
+    segments = [seg for seg in segments if seg]
+    return (segments, None) if segments else (None, 'the script runs nothing')
+
+
 def target_is_ours(command):
-    """(True, None) when the wrapper's CARGO_TARGET_DIR will be the job's target: a direct cargo command or a shell script whose own text
-    never sets a target. Else (False, why). Every argv word is checked, not only the program: an assignment, `--target-dir`, `--config` or
-    `env -u/-i` anywhere in the command makes it ineligible, and every word and the script text must pass the deny list (a `--manifest-path`
-    or `-C` project, or a script that `cd`s, is judged by where it really builds)."""
+    """(True, None) when the wrapper's CARGO_TARGET_DIR will be the job's target: a direct built-in cargo command, or a shell script in which
+    EVERY command (after the shell's own quote removal) is such a command. Else (False, why). Nothing is executed or followed."""
     command = list(command)
     argv = strip_launchers(command)
     if not argv:
         return False, 'empty command'
-    if any(OWN_TARGET_RE.search(w) for w in command) or any(w == '--config' or w.startswith('--config=') for w in command):
-        return False, 'the command sets its own Cargo target, home or config'
-    if any(DENY_RE.search(w) for w in command):
-        return False, 'a command word names a protected or private location'
-    dirs = _project_dirs(command)
-    if dirs is None or any(DENY_RE.search(d) for d in dirs):
-        return False, 'the command builds in a project directory that is unknown or protected'
     if os.path.basename(argv[0]) == 'cargo':
-        return True, None
+        return _cargo_words_ok(command)
     text = script_text(argv)
     if text is None:
         return False, 'not a direct cargo command or a readable shell script'
-    if OWN_TARGET_RE.search(text):
-        return False, 'the script sets its own Cargo target or home'
-    if DENY_RE.search(text) or CD_RE.search(text) or any(flag in text for flag in CHDIR_FLAGS):
-        return False, 'the script changes directory, names another project or mentions a protected location'
-    return script_is_cargo_only(text)
-
-
-def script_is_cargo_only(text):
-    """(True, None) only when every command of the script text is `cargo ...` (or a trivial builtin): a script that runs another script, `source`s
-    a file, pipes into or backgrounds anything, or uses command substitution could set a target this check cannot see, so it stays on the internal disk."""
-    if re.search(r'`|\$\(|<\(|(?<![&|])\|(?!\|)|(?<!&)&(?!&)', text):
-        return False, 'the script uses a pipe, substitution or background job'
-    segments = [seg.strip() for seg in SEGMENT_SPLIT.split(text)]
-    commands = 0
-    for seg in segments:
-        if not seg or seg.startswith('#'):
-            continue
-        words = strip_launchers(seg.split())
-        if not words:
-            return False, 'the script has a command this check cannot read'
-        head = os.path.basename(words[0])
-        if head == 'cargo':
-            commands += 1
-        elif head not in SAFE_BUILTINS:
-            return False, 'the script runs %s, which could set its own Cargo target' % head
-    return (True, None) if commands else (False, 'the script runs no cargo command')
+    if DENY_RE.search(text):
+        return False, 'the script mentions a protected or private location'
+    segments, why = _script_segments(text)
+    if why:
+        return False, why
+    for words in segments:
+        ok, why = _cargo_words_ok(words)
+        if not ok:
+            return False, 'in the script: ' + why
+    return True, None
 
 
 def external_target_for(original, build_root):
