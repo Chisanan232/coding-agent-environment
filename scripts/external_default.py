@@ -28,6 +28,7 @@ OFF_ENV = 'CAE_EXTERNAL_TARGET'           # "off" disables the default routing f
 ENROLMENT_ENV = 'CAE_EXTERNAL_ENROLMENT'  # test / diagnostic override of the enrolment path
 OFFERED_RESIDUAL_GIB = {'build-crate': 2, 'build-workspace': 6}   # must equal EXTERNAL_RESIDUAL_GIB in disk-admission.py (a test pins it)
 BUILD_SUBDIR = 'ncc-build-outputs'
+VOLUME_ABSENT = 'volume-absent: '      # reason prefix: the enrolled volume is missing or is a different volume (the job waits; it never rebuilds on the SSD)
 # Never mirrored: private/protected targets, QA or AASM evidence, anything that names a secret store, the website, or app data.
 DENY_RE = re.compile(r'(private-target|rc8-evidence|evidence|fornax-cloud-final|secret|credential|keychain|\.ssh|\.gnupg|\.env\b|website|/Library/)', re.I)
 LAUNCHERS = {'env', 'time', 'command', 'nohup', 'rtk', 'exec'}
@@ -219,7 +220,7 @@ def plan(command, workload_class, enrolment_path, original_target, label, owner_
     mount = os.path.realpath(enrol['mount'])
     current = da.external_uuid_of(mount)
     if current is None or current.lower() != enrol['uuid'].lower():
-        return None, 'enrolled volume is not mounted or its UUID changed'
+        return None, VOLUME_ABSENT + 'enrolled volume is not mounted or its UUID changed'
     if os.path.realpath(original_target).startswith(mount.rstrip('/') + '/'):
         return None, 'the target is already on the external volume'
     build_root = os.path.join(mount, BUILD_SUBDIR)
@@ -241,7 +242,40 @@ def plan(command, workload_class, enrolment_path, original_target, label, owner_
         return None, 'external reservation %s: %s' % (doc.get('verdict', 'REFUSE'), doc.get('reason', 'unknown'))
     return {'target': target, 'proof': proof_path, 'enrolment': enrolment_path, 'label': label, 'owner_pid': owner_pid,
             'mount': mount, 'uuid': enrol['uuid'], 'da': da, 'original': os.path.realpath(original_target), 'class': workload_class,
-            'residual_bytes': OFFERED_RESIDUAL_GIB[workload_class] * GIB}, None
+            'residual_bytes': OFFERED_RESIDUAL_GIB[workload_class] * GIB,
+            'internal_bytes': internal_charge(workload_class, charge_bytes, da)}, None
+
+
+def internal_charge(workload_class, declared_bytes, da):
+    """Internal-disk charge for a routed job: the class residual, plus any part of an explicit estimate ABOVE the class default. Only the class-default
+    share of the estimate is treated as target output that moves to the volume; an explicit larger estimate is never silently reduced (the extra
+    stays charged to the internal disk, which is the conservative reading of it)."""
+    default = int(da.WORKLOAD_CLASSES[workload_class]['disk_gib']) * GIB
+    return OFFERED_RESIDUAL_GIB[workload_class] * GIB + max(0, int(declared_bytes) - default)
+
+
+def volume_present(plan_, da):
+    current = da.external_uuid_of(plan_['mount'])
+    return current is not None and current.lower() == plan_['uuid'].lower()
+
+
+def begin(command, workload_class, enrolment_path, original_target, label, owner_pid, charge_bytes, da, env=None, host=None, hdd_route=None,
+          wait_s=3600, poll_s=15, notify=None, sleep=time.sleep, clock=time.monotonic):
+    """(plan, None) | (None, why) | (None, 'pending-timeout: ...'). Like plan(), except that an eligible job on an enrolled host whose volume is
+    absent or is a different volume WAITS (bounded by wait_s, polling poll_s) instead of falling back: nothing is reserved while it waits, and a timeout
+    returns pending-timeout so the caller reports that the command was NOT started. Every other refusal returns at once (legacy path)."""
+    notify = notify or (lambda m: print('heavy-run: ' + m, file=sys.stderr))
+    deadline, last = clock() + wait_s, None
+    while True:
+        p, why = plan(command, workload_class, enrolment_path, original_target, label, owner_pid, charge_bytes, da, env=env, host=host, hdd_route=hdd_route)
+        if p is not None or not str(why).startswith(VOLUME_ABSENT):
+            return p, why
+        if clock() >= deadline:
+            return None, 'pending-timeout: ' + why
+        if last is None or clock() - last >= 300:
+            notify('PENDING: %s; waiting for the enrolled volume (at most %d s), not rebuilding on the internal disk.' % (why[len(VOLUME_ABSENT):], wait_s))
+            last = clock()
+        sleep(poll_s)
 
 
 def _proof_path():

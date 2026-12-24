@@ -528,20 +528,24 @@ def default_external(args, env):
         if args.workload_class not in ext.OFFERED_RESIDUAL_GIB:
             return None
         original = da._cargo_target_dir(env, da.account_home(), os.getcwd(), args.command)
-        plan, why = ext.plan(args.command, args.workload_class, enrolment, original, args.label, os.getpid(), args.bytes, da, env=env, hdd_route=hdd)
+        plan, why = ext.begin(args.command, args.workload_class, enrolment, original, args.label, os.getpid(), args.bytes, da, env=env, hdd_route=hdd,
+                              wait_s=args.max_wait_s, poll_s=POLL_S)
     except Exception as exc:  # noqa: BLE001 - routing is an optimisation: any failure is the legacy path, never a failed job
         print(f"heavy-run: external routing skipped ({exc.__class__.__name__}); using the internal disk.", file=sys.stderr)
+        return None
+    if plan is None and str(why).startswith("pending-timeout"):
+        args.external_pending = why
         return None
     if plan is None:
         if not str(why).startswith("external routing is M3"):   # other hosts keep their legacy stderr unchanged
             print(f"heavy-run: external routing not used: {why}; using the internal disk.", file=sys.stderr)
         return None
     saved = {"bytes": args.bytes, "target": env.get("CARGO_TARGET_DIR"), "build_target": env.get("CARGO_BUILD_TARGET_DIR")}
-    args.bytes = plan["residual_bytes"]
+    args.bytes = plan["internal_bytes"]
     args.external_proof, args.external_enrolment = plan["proof"], plan["enrolment"]
     env["CARGO_TARGET_DIR"] = plan["target"]
     env.pop("CARGO_BUILD_TARGET_DIR", None)
-    print(f"heavy-run: external routing: Cargo target {plan['target']} on the enrolled volume; internal charge {plan['residual_bytes'] // 2**30} GiB.", file=sys.stderr)
+    print(f"heavy-run: external routing: Cargo target {plan['target']} on the enrolled volume; internal charge {plan['internal_bytes'] // 2**30} GiB.", file=sys.stderr)
     return {"plan": plan, "libs": (ext, hdd), "da": da, "saved": saved}
 
 
@@ -568,11 +572,22 @@ def admitted_external(args, env, route):
     try:
         rc = admitted(args, env)
         if getattr(args, "prestart_failure", False):
-            print("heavy-run: the external declaration was refused before the command started; retrying once on the internal disk.", file=sys.stderr)
             watch.stop()
             ext.release_plan(plan, hdd)
-            restore_legacy(args, env, route)
             args.prestart_failure = False
+            if not ext.volume_present(plan, route["da"]):
+                # The enrolled volume is missing or is a different volume: wait for it (bounded) and try the external route again; never rebuild on
+                # the internal disk and never start part of the job.
+                print("heavy-run: the external declaration was refused and the enrolled volume is not present; pending (not rebuilding internally).",
+                      file=sys.stderr)
+                again = default_external(args, env)
+                if again is None:
+                    print(f"heavy-run: external volume still absent; the command was NOT started ({getattr(args, 'external_pending', 'no route')}).", file=sys.stderr)
+                    return TIMEOUT_EXIT
+                return admitted_external(args, env, again)
+            print("heavy-run: the external declaration was refused (volume present: a floor, cap or evidence refusal); retrying once on the internal disk.",
+                  file=sys.stderr)
+            restore_legacy(args, env, route)
             return admitted(args, env)
         if rc == 0 and not ext.honoured(plan):
             print(f"heavy-run: WARNING the command succeeded but wrote nothing under {plan['target']}; it may set its own Cargo target, so its "
@@ -748,6 +763,10 @@ def main(argv=None, env=None):
         print("heavy-run: WARNING no --class: the runner records an unknown workload and charges the host's whole resource budget.",
               file=sys.stderr)
     route = default_external(args, env)
+    if getattr(args, "external_pending", None):
+        print(f"heavy-run: {args.external_pending}; the enrolled external volume is absent, so the command was NOT started "
+              "(no internal rebuild). Re-run when the volume is mounted, or set CAE_EXTERNAL_TARGET=off to build on the internal disk.", file=sys.stderr)
+        return TIMEOUT_EXIT
     if route:
         return admitted_external(args, env, route)
     return admitted(args, env)
