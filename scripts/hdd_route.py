@@ -58,10 +58,12 @@ def _lock_file(resdir, timeout_s=10.0):
     while True:
         try:
             fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB); return lk
-        except OSError:
+        except BlockingIOError:                       # contention only: any other OSError is not "busy" and propagates as unusable
             if time.monotonic() >= end:
                 lk.close(); raise LockTimeout('reservation lock busy')
             time.sleep(0.05)
+        except OSError:
+            lk.close(); raise
 
 def route(job, snap, resdir, policy=None, now=None):
     """Decide and reserve under one exclusive flock, so racing jobs are serialised and the cap and floor are exact (no timestamp ranking)."""
