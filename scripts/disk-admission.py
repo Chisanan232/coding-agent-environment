@@ -331,7 +331,14 @@ FLOOR_PROFILES = {
         'host': 'MacBookPro15,1 (Intel i7-8850H, 16 GiB), founder development host',
         'floors_gib': {'python-gate': 25, 'chrome-bench-isolated': 40},
         # class -> {launcher script sha256: identifier}; the pin is of the file's bytes, not of its path (docs/RESOURCE-ADMISSION.md)
-        'launchers': {'chrome-bench-isolated': {'8eedef5faaf8d14fd14587a58c69162197c4d3dbc9e74e49df9a90feee14eb85': 'cib-30-storeQuotaRun.mjs@1b804cc7'}},
+        'launchers': {'chrome-bench-isolated': {
+            '8eedef5faaf8d14fd14587a58c69162197c4d3dbc9e74e49df9a90feee14eb85': 'cib-30-storeQuotaRun.mjs@1b804cc7',
+            # CIB-42 real-browser producers (disposable Chrome profile, ~1 GiB of disk, one browser each): pinned by the file bytes at the
+            # reviewed commits named here; a changed byte is a different file and needs its own reviewed pin.
+            '5124e48b034771a7abef60dc68e5309d78c827c7feeec907237f8bb359e59782': 'cib-42-phaseBoundaryRun.mjs@81c04f66',
+            '099c4d7c0dcedc884624991854558c02d4b1001d07d38146c0fa919a8832520c': 'cib-42-productPathRun.mjs@62fcca2e',
+            'c311460b2bd5cfbe175728c8ca93ca5150242c78c17e0000223c2582de41c90d': 'cib-42-recoveryKillRun.mjs@2120a828',
+        }},
     },
 }
 # Classes whose only purpose is a reduced floor: a declaration whose argv does not prove it is REFUSED instead of silently charged 100 GiB.
