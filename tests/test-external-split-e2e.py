@@ -283,4 +283,17 @@ class LockHardening(Writer):
             code, doc = self.cli('release', '--enrolment', str(self.enrol), '--label', 'ext-q', '--owner-pid', str(os.getpid()))
         self.assertEqual((code, doc['reason']), (2, 'not-the-owner')); self.assertTrue(dead.exists())
 
+class LockErrors(Writer):
+    def test_a_non_contention_flock_error_is_unusable_not_busy(self):
+        import fcntl, errno
+        def boom(fd, op): raise OSError(errno.ENOLCK, 'no locks')
+        with unittest.mock.patch.object(fcntl, 'flock', boom):
+            (code, doc), _ = self.reserve('a'); self.assertEqual((code, doc['reason']), (2, 'reservation-lock-unusable'))
+        self.assertEqual(R.held(self.res)['jobs'], 0)
+    def test_real_contention_still_times_out_as_busy(self):
+        import fcntl
+        with open(Path(self.res) / '.lock', 'a') as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            with self.assertRaises(R.LockTimeout): R._lock_file(self.res, timeout_s=0.2)
+
 if __name__ == '__main__': unittest.main(verbosity=0)
