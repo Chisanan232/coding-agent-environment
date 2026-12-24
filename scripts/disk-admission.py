@@ -53,6 +53,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -773,7 +774,7 @@ MAX_MEM_BYTES = 2 ** 44      # 16 TiB: far above any real host, small enough to 
 MAX_CPU_SLOTS = 1024
 MAX_EXCL_KEYS = 8
 MAX_EXCL_KEY_LEN = 512
-WORKLOAD_FIELDS = ('class', 'mem_bytes', 'cpu_slots', 'test_threads', 'excl_keys', 'created', 'owner', 'floor_proof')
+WORKLOAD_FIELDS = ('class', 'mem_bytes', 'cpu_slots', 'test_threads', 'excl_keys', 'created', 'owner', 'floor_proof', 'ext_target', 'ext_uuid')
 DECLARED_FIELDS = ('class', 'mem_bytes', 'cpu_slots', 'test_threads')   # compared at claim; the rest is provenance
 MIB = 1024 ** 2
 
@@ -1001,8 +1002,221 @@ def _maintenance_clash(key_ids, record):
     return bool({token for key in record.get('excl_keys') or [] for token in excl_identity(key)} & key_ids)
 
 
+# Opt-in split accounting (CANDIDATE): a job whose Cargo target lives on a VERIFIED external volume is charged to the internal disk only its
+# residual (rustc temp files, logs, caches), never less than EXTERNAL_RESIDUAL_FLOOR, and never discounted by a path alone. Everything
+# downstream (floor, lane-3 and lane-4 margins, tier cap) still sees the reserved bytes, so it composes with the unchanged rules. The
+# default is the legacy meaning: with external=None nothing below runs. Anything unknown, stale or mismatched is REFUSED; there is no fallback.
+EXTERNAL_RESIDUAL_GIB = {'build-crate': 2, 'build-workspace': 6}
+EXTERNAL_RESIDUAL_FLOOR = 1 * GIB
+EXTERNAL_PROOF_MAX_AGE_S = 60
+EXTERNAL_FLOOR = 100 * GIB
+EXTERNAL_MAX_JOBS = 2
+
+
+EXT_UUID_RE = re.compile(r'[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}')
+
+
+def external_uuid_of(mount):
+    """Stable volume UUID of `mount` via diskutil (read-only), or None. Tests replace this."""
+    import plistlib
+    import subprocess
+    try:
+        out = subprocess.run(['/usr/sbin/diskutil', 'info', '-plist', mount], capture_output=True, timeout=10, check=True).stdout
+        value = plistlib.loads(out).get('VolumeUUID')
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return value if isinstance(value, str) and EXT_UUID_RE.fullmatch(value) else None
+
+
+def external_dev_of(path):
+    """st_dev of the nearest existing ancestor of `path` (the target need not exist yet), or None."""
+    probe = path
+    while probe and not os.path.lexists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            return None
+        probe = parent
+    try:
+        return os.stat(probe).st_dev
+    except OSError:
+        return None
+
+
+def _under(path, root):
+    return path == root or path.startswith(root.rstrip('/') + '/')
+
+
+def verify_external_target(proof, enrolment, job_target, now_ts, internal_dev, uuid_fn=None, dev_fn=None, label=None, free_fn=None, res_fn=None):
+    """(external dict for external_residual, ext fields, None) or (None, None, why). The proof is checked against evidence read NOW, never
+    against itself: the job's own resolved Cargo target must be the proof's target (a conflicting --target-dir, CARGO_TARGET_DIR or config
+    value refuses), the target must lie under the enrolled mount, the mount's CURRENT volume UUID must equal the enrolled UUID, and the
+    CURRENT device of the target's nearest existing ancestor must equal the enrolled mount's current device and differ from the internal one.
+    Capacity and reservations are MEASURED here, never taken from the proof: free space from the volume now, and this job's own charge plus every
+    other hold from the enrolled reservation directory, whose entry for `label` must bind exactly this target. The proof document contributes only
+    its target, volume UUID and timestamp."""
+    uuid_fn = uuid_fn or external_uuid_of
+    dev_fn = dev_fn or external_dev_of
+    if not isinstance(enrolment, dict) or not isinstance(enrolment.get('mount'), str) or not os.path.isabs(enrolment['mount']):
+        return None, None, 'volume is not enrolled'
+    uuid = enrolment.get('uuid')
+    if not (isinstance(uuid, str) and EXT_UUID_RE.fullmatch(uuid)):
+        return None, None, 'enrolment has no volume UUID'
+    target = proof.get('target')
+    if not (isinstance(target, str) and os.path.isabs(target)) or os.path.realpath(target) != target:
+        return None, None, 'proof names no canonical absolute target'
+    if job_target != target:
+        return None, None, 'the job builds into %s, not the proven target' % job_target
+    mount = os.path.realpath(enrolment['mount'])
+    if not _under(target, mount) or target == mount:
+        return None, None, 'target is not inside the enrolled volume'
+    if proof.get('uuid') != uuid:
+        return None, None, 'proof volume UUID differs from the enrolment'
+    current_uuid = uuid_fn(mount)
+    if current_uuid is None:
+        return None, None, 'enrolled volume is not mounted (no current UUID)'
+    if current_uuid.lower() != uuid.lower():
+        return None, None, 'volume UUID changed since enrolment'
+    mount_dev, target_dev = dev_fn(mount), dev_fn(target)
+    if mount_dev is None or target_dev is None or mount_dev != target_dev:
+        return None, None, 'target is not on the enrolled volume now'
+    resdir = enrolment.get('reservations')
+    if not (isinstance(resdir, str) and os.path.isabs(resdir)) or not _under(os.path.realpath(resdir), mount) or os.path.realpath(resdir) == mount:
+        return None, None, 'enrolment names no reservation directory inside the volume'
+    if not (isinstance(label, str) and LABEL_RE.fullmatch(label)):
+        return None, None, 'no valid job label to bind the external reservation to'
+    own, held_bytes, held_jobs, why = (res_fn or external_reservations_of)(os.path.realpath(resdir), label, target)
+    if why:
+        return None, None, why
+    free = (free_fn or external_capacity_of)(target)
+    if type(free) is not int or free < 0:
+        return None, None, 'external free space could not be measured'
+    external = dict(mounted=True, dev=target_dev, expect_dev=mount_dev, internal_dev=internal_dev, ts=proof.get('ts'),
+                    free_bytes=free, charge_bytes=own, held_bytes=held_bytes, held_jobs=held_jobs)
+    return external, {'ext_target': target, 'ext_uuid': uuid.upper()}, None
+
+
+EXT_FILE_MAX_BYTES = 4096
+
+
+def _no_repeated_keys(pairs):
+    keys = [key for key, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError('repeated key')
+    return dict(pairs)
+
+
+def read_small_json_file(path):
+    """(object, None) from a small regular JSON file owned by this user, else (None, why). Every check is made on the OPENED descriptor, so the
+    file that is validated is the file that is read: opened with O_NOFOLLOW (a symlink refuses) and O_NONBLOCK (a FIFO cannot hang the open),
+    then fstat for regular-file status, owner and size, then at most EXT_FILE_MAX_BYTES + 1 bytes are read, so a file that grows or is swapped
+    after the open cannot exceed the bound. A repeated JSON key refuses."""
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0))
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > EXT_FILE_MAX_BYTES:
+            return None, 'must be a small regular file owned by this user'
+        data = b''
+        while len(data) <= EXT_FILE_MAX_BYTES:
+            chunk = os.read(fd, EXT_FILE_MAX_BYTES + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > EXT_FILE_MAX_BYTES:
+            return None, 'must be a small regular file owned by this user'
+        record = json.loads(data.decode('utf-8'), object_pairs_hook=_no_repeated_keys)
+    except (OSError, ValueError, RecursionError):
+        return None, 'is unreadable or not unambiguous JSON'
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return (record, None) if isinstance(record, dict) else (None, 'is not a JSON object')
+
+
+def load_external_proof(path):
+    """(proof dict, None) from `path` (see read_small_json_file), else (None, why)."""
+    record, why = read_small_json_file(path)
+    return (record, None) if why is None else (None, 'proof file ' + why)
+
+
+def external_capacity_of(path):
+    """Free bytes NOW on the volume holding `path` (its nearest existing ancestor), or None. The authoritative measurement; tests replace it."""
+    probe = path
+    while probe and not os.path.lexists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            return None
+        probe = parent
+    try:
+        info = os.statvfs(probe)
+    except OSError:
+        return None
+    return info.f_bavail * info.f_frsize
+
+
+def external_reservations_of(resdir, label, target):
+    """(own_charge_bytes, others_bytes, others_jobs, None) read NOW from the external reservation directory, else (None, 0, 0, why). This job's
+    own reservation (`<label>.res`) must exist and name exactly this target; every other `.res` file is counted. Any unreadable, malformed or
+    foreign-owned reservation refuses (fail closed), never counts as zero."""
+    try:
+        names = sorted(os.listdir(resdir))
+    except OSError:
+        return None, 0, 0, 'external reservation directory is unreadable'
+    own, others_bytes, others_jobs = None, 0, 0
+    for name in names:
+        if not name.endswith('.res'):
+            continue
+        record, why = read_small_json_file(os.path.join(resdir, name))
+        gib = record.get('gib') if record else None
+        try:
+            charge = math.ceil(gib * GIB) if type(gib) in (int, float) and math.isfinite(gib) and gib > 0 else None   # round UP: never under-count a hold
+        except (OverflowError, ValueError):
+            charge = None
+        if why or charge is None or not isinstance(record.get('id'), str):
+            return None, 0, 0, 'external reservation %s is not a readable reservation' % name
+        if record['id'] + '.res' != name:
+            return None, 0, 0, 'external reservation %s does not match its own id' % name
+        if record['id'] == label:
+            if record.get('target') != target:
+                return None, 0, 0, 'the external reservation of %s binds another target' % label
+            own = charge
+        else:
+            others_bytes += charge
+            others_jobs += 1
+    if own is None:
+        return None, 0, 0, 'no external reservation exists for %s' % label
+    return own, others_bytes, others_jobs, None
+
+
+def external_residual(name, external, now_ts):
+    """(residual_bytes, None) when `external` proves a usable external target for class `name`, else (None, why). Pure.
+    external: {mounted, dev, expect_dev, internal_dev, free_bytes, ts, charge_bytes, held_bytes, held_jobs}."""
+    if name not in EXTERNAL_RESIDUAL_GIB:
+        return None, 'external target is not offered for class %s' % name
+    if not isinstance(external, dict) or not external.get('mounted'):
+        return None, 'external volume is not mounted'
+    dev = external.get('dev')
+    if type(dev) is not int or dev != external.get('expect_dev'):
+        return None, 'external volume identity does not match its enrolment'
+    if dev == external.get('internal_dev'):
+        return None, 'external target is on the internal device'
+    ts = external.get('ts')
+    if (type(ts) not in (int, float) or not math.isfinite(ts) or type(now_ts) not in (int, float) or not math.isfinite(now_ts)
+            or abs(now_ts - ts) > EXTERNAL_PROOF_MAX_AGE_S):
+        return None, 'external volume proof is stale or not a finite time'
+    free, charge = external.get('free_bytes'), external.get('charge_bytes')
+    held, jobs = external.get('held_bytes'), external.get('held_jobs')
+    if not all(type(v) is int and v >= 0 for v in (free, charge, held, jobs)) or charge <= 0:
+        return None, 'external space is unknown'
+    if jobs + 1 > EXTERNAL_MAX_JOBS:
+        return None, 'external contention cap: %d of %d jobs' % (jobs, EXTERNAL_MAX_JOBS)
+    if free - held - charge < EXTERNAL_FLOOR:
+        return None, 'external floor: %.1f GiB free, %.1f held, %.1f requested' % (free / GIB, held / GIB, charge / GIB)
+    return max(EXTERNAL_RESIDUAL_GIB[name] * GIB, EXTERNAL_RESIDUAL_FLOOR), None
+
+
 def resolve_workload(name, mem_gib, cpus, nbytes, env=None, home=None, cwd=None, session_id=None, ticket=None, now=None, argv=None,
-                     cargo_target=True):
+                     cargo_target=True, external=None):
     """(fields, error). fields is {} when nothing was declared (the legacy meaning), else the optional record fields.
 
     Unknown class names fail closed. --mem-gib, --cpus and --bytes may raise an estimate and never lower it below the class
@@ -1025,9 +1239,15 @@ def resolve_workload(name, mem_gib, cpus, nbytes, env=None, home=None, cwd=None,
     if spec:
         default_cpus = spec['jobs']
         default_mem = (spec['mem_base_mib'] + spec['mem_per_job_mib'] * spec['jobs']) * MIB
-        if nbytes is not None and nbytes < spec['disk_gib'] * GIB:
+        min_bytes = spec['disk_gib'] * GIB
+        if external is not None:
+            residual, why = external_residual(name, external, (now or datetime.now(timezone.utc)).timestamp())
+            if why:
+                return None, 'invalid-request: external target refused: ' + why
+            min_bytes = residual
+        if nbytes is not None and nbytes < min_bytes:
             return None, 'invalid-request: --bytes is below the %s default of %d GiB (an estimate can be raised, never lowered)' % (
-                name, spec['disk_gib'])
+                name, min_bytes // GIB if min_bytes >= GIB else 0)
     mem_bytes = int(mem_gib * GIB) if mem_gib is not None else None
     if default_mem is not None and mem_bytes is not None and mem_bytes < default_mem:
         return None, 'invalid-request: --mem-gib is below the %s default of %.2f GiB (an estimate can be raised, never lowered)' % (
@@ -1085,6 +1305,10 @@ def _valid_declared(record):
     owner = record.get('owner')
     return (('class' not in record or (isinstance(record['class'], str) and CLASS_RE.fullmatch(record['class']) is not None))
             and ('floor_proof' not in record or (isinstance(record['floor_proof'], str) and CLASS_RE.fullmatch(record['floor_proof']) is not None))
+            and ('ext_target' not in record or (isinstance(record['ext_target'], str) and os.path.isabs(record['ext_target']) and len(record['ext_target']) <= 1024
+                                                and not any(ord(c) < 32 or ord(c) == 127 for c in record['ext_target'])))
+            and ('ext_uuid' not in record or (isinstance(record['ext_uuid'], str) and EXT_UUID_RE.fullmatch(record['ext_uuid']) is not None))
+            and ('ext_target' in record) == ('ext_uuid' in record)
             and number('mem_bytes', MAX_MEM_BYTES) and number('cpu_slots', MAX_CPU_SLOTS) and number('test_threads', MAX_CPU_SLOTS)
             and number('granted_jobs', MAX_CPU_SLOTS)
             and ('excl_keys' not in record or (isinstance(record['excl_keys'], list) and len(record['excl_keys']) <= MAX_EXCL_KEYS
@@ -1106,7 +1330,10 @@ def _valid_time_text(text):
 
 
 def _declared(record):
-    return tuple(record.get(key) for key in DECLARED_FIELDS)
+    """Compared at claim and part of the queue fingerprint. A legacy record keeps the exact four-field tuple (so entries queued before an
+    upgrade still verify); an external-target record appends its target and volume UUID, so a claim for another target or volume differs."""
+    base = tuple(record.get(key) for key in DECLARED_FIELDS)
+    return base + (record['ext_target'], record['ext_uuid']) if 'ext_target' in record else base
 
 
 def _declared_fields(record):
@@ -4663,6 +4890,11 @@ def _add_workload_args(parser):
                         ', '.join(sorted(WORKLOAD_CLASSES)))
     parser.add_argument('--mem-gib', type=float, dest='mem_gib', help='declared memory estimate; may raise the class default, never lower it')
     parser.add_argument('--cpus', type=int, dest='cpus', help='declared CPU slots; may raise the class default, never lower it')
+    parser.add_argument('--external-enrolment', dest='external_enrolment', metavar='FILE',
+                        help='opt-in: the volume enrolment (mount path and stable volume UUID) the proof is checked against, read fresh')
+    parser.add_argument('--external-proof', dest='external_proof', metavar='FILE',
+                        help='opt-in: a JSON proof file written by the external-target route (mount identity, free space, charge). With it the '
+                             'internal disk is charged the class residual instead of the class default; refused when stale or mismatched')
     parser.add_argument('--no-cargo-target', action='store_true', dest='no_cargo_target',
                         help='the job runs no Cargo build (a pure-Python gate): the class takes no Cargo-target exclusion. Memory, CPU and disk '
                              'are still charged; never declare it for a job that can invoke cargo')
@@ -4670,8 +4902,26 @@ def _add_workload_args(parser):
 
 def _declared_from_args(args, nbytes, session_id=None, ticket=None, argv=None):
     """(fields, error) for the CLI: resolves the declared class and estimates without executing anything."""
-    return resolve_workload(args.workload_class, args.mem_gib, args.cpus, nbytes, session_id=session_id, ticket=ticket, argv=argv,
-                            cargo_target=not getattr(args, 'no_cargo_target', False))
+    external, ext_fields = None, {}
+    proof = getattr(args, 'external_proof', None)
+    enrol_path = getattr(args, 'external_enrolment', None)
+    if proof or enrol_path:
+        if not (proof and enrol_path):
+            return None, 'invalid-request: external target refused: --external-proof and --external-enrolment go together'
+        proof_doc, why = load_external_proof(proof)
+        enrolment, why2 = load_external_proof(enrol_path)
+        if why or why2:
+            return None, 'invalid-request: external target refused: ' + (why or why2)
+        job_target = _cargo_target_dir(os.environ, account_home(), os.getcwd(), argv)
+        external, ext_fields, why = verify_external_target(proof_doc, enrolment, job_target, datetime.now(timezone.utc).timestamp(),
+                                                           external_dev_of('/System/Volumes/Data'), label=getattr(args, 'label', None))
+        if why:
+            return None, 'invalid-request: external target refused: ' + why
+    fields, error = resolve_workload(args.workload_class, args.mem_gib, args.cpus, nbytes, session_id=session_id, ticket=ticket, argv=argv,
+                                     cargo_target=not getattr(args, 'no_cargo_target', False), external=external)
+    if fields is not None and ext_fields and not error:
+        fields = dict(fields, **ext_fields)
+    return fields, error
 
 
 def build_parser():
