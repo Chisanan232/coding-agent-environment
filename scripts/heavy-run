@@ -37,6 +37,8 @@ import time
 RUNNER = os.path.join(os.path.dirname(os.path.realpath(__file__)), "disk-admission.py")
 RECOVERY_LIB = os.path.join(os.path.dirname(RUNNER), "admission-recovery.py")
 FOOTPRINT_LIB = os.path.join(os.path.dirname(RUNNER), "footprint-probe.py")
+EXTERNAL_LIB = os.path.join(os.path.dirname(RUNNER), "external_default.py")
+HDD_ROUTE_LIB = os.path.join(os.path.dirname(RUNNER), "hdd_route.py")
 NO_FOOTPRINT_ENV = "HEAVY_RUN_NO_FOOTPRINT"   # "1" turns the end-of-job footprint measurement off
 HOLDER_ENV = "CAE_ADMISSION_HOLDER"          # "<label>:<pid>", exported by the runner's run / queue claim
 REFUSED_EXIT = 77
@@ -339,6 +341,7 @@ def admitted(args, env, sleep=time.sleep, clock=time.monotonic):
     session = f"heavy-run-{os.getpid()}-{int(time.time())}"
     scratch = tempfile.mkdtemp(prefix="heavy-run-")
     proof = os.path.join(scratch, "started")
+    args.started_proof = proof
     # The job writes the proof then execs the command (same pid): the lane is held by the command itself, and "it ran" is
     # distinguishable from "the runner refused" even when the command's own exit code happens to be 77.
     job = ["/bin/sh", "-c", 'touch "$1" && shift && exec "$@"', "heavy-run", proof, *args.command]
@@ -359,6 +362,7 @@ def admitted(args, env, sleep=time.sleep, clock=time.monotonic):
             record_footprint(args, env, job, t0, t1)
             return exit_code(rc)
         if rc != REFUSED_EXIT:
+            args.prestart_failure = True
             print(f"heavy-run: the admission runner failed (exit {rc}) before starting the command; refusing (fail closed).", file=sys.stderr)
             return rc
         print("heavy-run: no heavy lane for this job right now; queueing for one.", file=sys.stderr)
@@ -379,6 +383,7 @@ def _queued(args, declare, run_extra, job, proof, session, env, sleep, clock):
         # The capability goes on the first enqueue only: a replacement inherits it, and a re-queue must not depend on a flag the
         # runner (probed once, at start) might no longer accept after a checkout change during a long wait.
         extra = ["--requeue-of", requeue_of] if requeue_of else (["--requeue-capable"] if capable else [])
+        refresh_external(args, declare)
         rc, out = _capture(runner_cmd("queue", "enqueue", *declare, "--ticket", ticket, "--repo", args.repo, "--worktree", worktree,
                                       "--harness", args.harness, "--session-id", session, "--again", *extra, "--waiter-pid",
                                       str(os.getpid()), "--wait-s", str(max(wait_s, 60)), "--", *job), env)
@@ -388,6 +393,8 @@ def _queued(args, declare, run_extra, job, proof, session, env, sleep, clock):
 
     qid, why, _ = enqueue(args.max_wait_s)
     if not qid:
+        if "external target refused" in str(why):
+            args.prestart_failure = True
         print(f"heavy-run: could not queue the job: {why}", file=sys.stderr)
         return REFUSED_EXIT
     claimed, deadline, next_notice, registered, requeues = False, clock() + args.max_wait_s, 0.0, None, 0
@@ -421,6 +428,7 @@ def _queued(args, declare, run_extra, job, proof, session, env, sleep, clock):
             entry = info
             state = entry.get("state")
             if state == "GRANTED":
+                refresh_external(args, declare)
                 t0 = time.time()
                 rc = subprocess.call(runner_cmd("run", *declare, *run_extra, "--queue-id", qid, "--", *job), env=env)
                 t1 = time.time()
@@ -493,6 +501,101 @@ def class_disk_floor(name):
         return int(module.WORKLOAD_CLASSES[name]["disk_gib"]) * 2**30
     except Exception:
         return 0
+
+
+def refresh_external(args, declare):
+    """Default external routing only: re-issue the proof (a fresh timestamp) before a declare that may follow a long queue wait, and point the
+    declaration at it in place. A refresh that fails leaves the old proof, which the unchanged verification then refuses (never downgraded)."""
+    route = getattr(args, "external_route", None)
+    if not route:
+        return
+    ext, hdd = route["libs"]
+    if ext.refresh_plan(route["plan"], hdd):
+        declare[declare.index("--external-proof") + 1] = route["plan"]["proof"]
+        args.external_proof = route["plan"]["proof"]
+
+
+def default_external(args, env):
+    """Default dual-disk routing for a normal eligible build (SPE-217). Returns the route (and edits args/env) or None, in which case the job
+    runs exactly as before. Never raises; every skip prints one reason."""
+    if args.external_proof or args.external_enrolment or args.no_cargo_target or not args.workload_class:
+        return None
+    enrolment = env.get("CAE_EXTERNAL_ENROLMENT") or os.path.expanduser("~/.config/coding-agent-environment/local/external-enrolment.json")
+    if not (os.path.exists(enrolment) and os.path.exists(EXTERNAL_LIB) and os.path.exists(HDD_ROUTE_LIB)):
+        return None   # not enrolled on this host (or an older checkout without the route): the unchanged legacy path, silently
+    try:
+        ext, hdd, da = _load_lib(EXTERNAL_LIB, "external_default_hr"), _load_lib(HDD_ROUTE_LIB, "hdd_route_hr"), _load_lib(RUNNER, "disk_admission_hr")
+        if args.workload_class not in ext.OFFERED_RESIDUAL_GIB:
+            return None
+        original = da._cargo_target_dir(env, da.account_home(), os.getcwd(), args.command)
+        plan, why = ext.begin(args.command, args.workload_class, enrolment, original, args.label, os.getpid(), args.bytes, da, env=env, hdd_route=hdd,
+                              wait_s=args.max_wait_s, poll_s=POLL_S)
+    except Exception as exc:  # noqa: BLE001 - routing is an optimisation: any failure is the legacy path, never a failed job
+        print(f"heavy-run: external routing skipped ({exc.__class__.__name__}); using the internal disk.", file=sys.stderr)
+        return None
+    if plan is None and str(why).startswith("pending-timeout"):
+        args.external_pending = why
+        return None
+    if plan is None:
+        if not str(why).startswith("external routing is M3"):   # other hosts keep their legacy stderr unchanged
+            print(f"heavy-run: external routing not used: {why}; using the internal disk.", file=sys.stderr)
+        return None
+    saved = {"bytes": args.bytes, "target": env.get("CARGO_TARGET_DIR"), "build_target": env.get("CARGO_BUILD_TARGET_DIR")}
+    args.bytes = plan["internal_bytes"]
+    args.external_proof, args.external_enrolment = plan["proof"], plan["enrolment"]
+    env["CARGO_TARGET_DIR"] = plan["target"]
+    env.pop("CARGO_BUILD_TARGET_DIR", None)
+    print(f"heavy-run: external routing: Cargo target {plan['target']} on the enrolled volume; internal charge {plan['internal_bytes'] // 2**30} GiB.", file=sys.stderr)
+    return {"plan": plan, "libs": (ext, hdd), "da": da, "saved": saved}
+
+
+def restore_legacy(args, env, route):
+    """Undo default_external for this job: the full internal charge, the original target resolution, no external declaration."""
+    saved = route["saved"]
+    args.bytes, args.external_proof, args.external_enrolment = saved["bytes"], "", ""
+    for name, value in (("CARGO_TARGET_DIR", saved["target"]), ("CARGO_BUILD_TARGET_DIR", saved["build_target"])):
+        if value is None:
+            env.pop(name, None)
+        else:
+            env[name] = value
+    args.external_route = None
+
+
+def admitted_external(args, env, route):
+    """Run `admitted` with the route held: reservation released on every exit, the volume watched while the job runs (pause on loss, resume on
+    return), a pre-start external refusal retried once on the legacy path, and a build that did not use the planned target reported."""
+    ext, hdd = route["libs"]
+    plan = route["plan"]
+    args.external_route = route
+    watch = ext.MountWatch(plan["mount"], plan["uuid"], os.getpid(), route["da"],
+                           armed=lambda: os.path.exists(getattr(args, "started_proof", "") or "")).start()
+    try:
+        rc = admitted(args, env)
+        if getattr(args, "prestart_failure", False):
+            watch.stop()
+            ext.release_plan(plan, hdd)
+            args.prestart_failure = False
+            if not ext.volume_present(plan, route["da"]):
+                # The enrolled volume is missing or is a different volume: wait for it (bounded) and try the external route again; never rebuild on
+                # the internal disk and never start part of the job.
+                print("heavy-run: the external declaration was refused and the enrolled volume is not present; pending (not rebuilding internally).",
+                      file=sys.stderr)
+                again = default_external(args, env)
+                if again is None:
+                    print(f"heavy-run: external volume still absent; the command was NOT started ({getattr(args, 'external_pending', 'no route')}).", file=sys.stderr)
+                    return TIMEOUT_EXIT
+                return admitted_external(args, env, again)
+            print("heavy-run: the external declaration was refused (volume present: a floor, cap or evidence refusal); retrying once on the internal disk.",
+                  file=sys.stderr)
+            restore_legacy(args, env, route)
+            return admitted(args, env)
+        if rc == 0 and not ext.honoured(plan):
+            print(f"heavy-run: WARNING the command succeeded but wrote nothing under {plan['target']}; it may set its own Cargo target, so its "
+                  "output could sit on the internal disk beyond the residual charge.", file=sys.stderr)
+        return rc
+    finally:
+        watch.stop()
+        ext.release_plan(plan, hdd)
 
 
 def classify_auto(command):
@@ -659,6 +762,13 @@ def main(argv=None, env=None):
     if not args.workload_class:
         print("heavy-run: WARNING no --class: the runner records an unknown workload and charges the host's whole resource budget.",
               file=sys.stderr)
+    route = default_external(args, env)
+    if getattr(args, "external_pending", None):
+        print(f"heavy-run: {args.external_pending}; the enrolled external volume is absent, so the command was NOT started "
+              "(no internal rebuild). Re-run when the volume is mounted, or set CAE_EXTERNAL_TARGET=off to build on the internal disk.", file=sys.stderr)
+        return TIMEOUT_EXIT
+    if route:
+        return admitted_external(args, env, route)
     return admitted(args, env)
 
 

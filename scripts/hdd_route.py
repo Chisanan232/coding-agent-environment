@@ -182,6 +182,9 @@ def main(argv=None, da=None, out=None):
     r.add_argument('--gib', type=float, required=True); r.add_argument('--owner-pid', type=int, required=True); r.add_argument('--proof-out', required=True)
     d = sub.add_parser('release', allow_abbrev=False); d.add_argument('--enrolment', required=True); d.add_argument('--label', required=True); d.add_argument('--owner-pid', type=int, required=True)
     q = sub.add_parser('reap', allow_abbrev=False); q.add_argument('--enrolment', required=True)
+    f = sub.add_parser('refresh', allow_abbrev=False)
+    f.add_argument('--enrolment', required=True); f.add_argument('--label', required=True); f.add_argument('--target', required=True)
+    f.add_argument('--owner-pid', type=int, required=True); f.add_argument('--proof-out', required=True)
     args = ap.parse_args(argv); da = da or _load_da()
     def say(code, **kw): out.write(json.dumps(kw, sort_keys=True) + '\n'); return code
     enrol, why = _enrolment(da, args.enrolment)
@@ -204,6 +207,18 @@ def main(argv=None, da=None, out=None):
             if doc.get('pid') != args.owner_pid and _alive(doc.get('pid')): return say(2, verdict='REFUSE', reason='not-the-owner')
             release(path)
         return say(0, verdict='OK', released=args.label)
+    if args.cmd == 'refresh':
+        # A new proof (new timestamp) for the caller's OWN live reservation only, so a job that waited in the queue still verifies at declare.
+        path = os.path.join(enrol['resdir'], args.label + '.res'); doc, w = da.read_small_json_file(path)
+        if w or doc.get('id') != args.label or doc.get('pid') != args.owner_pid or doc.get('target') != args.target or not _alive(args.owner_pid):
+            return say(2, verdict='REFUSE', reason='no-own-reservation')
+        cur = da.external_uuid_of(enrol['mount'])
+        if cur is None or cur.lower() != enrol['uuid'].lower(): return say(2, verdict='REFUSE', reason='volume-not-mounted-or-changed')
+        try:
+            fd = os.open(args.proof_out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'w') as f2: json.dump({'target': args.target, 'uuid': enrol['uuid'], 'ts': time.time()}, f2)
+        except OSError: return say(2, verdict='REFUSE', reason='proof-not-written')
+        return say(0, verdict='OK', reason='refreshed', proof=args.proof_out)
     # reserve
     if not (args.gib == args.gib and 0 < args.gib < 10**6) or args.owner_pid <= 0 or not _alive(args.owner_pid): return say(2, verdict='REFUSE', reason='invalid-gib-or-owner')
     target = args.target

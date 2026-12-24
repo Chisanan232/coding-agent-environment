@@ -12,7 +12,7 @@ Heavy builds are also admitted by the shared heavy-job queue (scripts/disk-admis
 ADR 0017, SPE-174): class build-workspace, one lane reservation per build, released when
 cargo exits. A build already running under a lane (CAE_ADMISSION_HOLDER names this process
 or an ancestor) is not charged again; `--light` is never charged. Exit codes: 75 free-space
-refusal, 76 over artifact budget, 77 refused by the queue (distinct from cargo's own).
+refusal, 76 over artifact budget, 77 refused by the queue (distinct from cargo's own), 78 the enrolled external volume is absent (cargo NOT started, nothing rebuilt internally).
 A build whose backfilled grant is revoked at claim or lapses unclaimed (SPE-176) is re-queued
 at its original FIFO position and keeps waiting, at most REQUEUE_MAX times.
 """
@@ -47,6 +47,11 @@ ADMISSION_BYTES = 40 * 2**30
 RECOVERY_LIB = os.path.join(os.path.dirname(RUNNER), "admission-recovery.py")
 HOLDER_ENV = "CAE_ADMISSION_HOLDER"          # "<label>:<pid>", exported by the runner's run / queue claim
 REFUSED_EXIT = 77                            # the runner's refusal code
+EXTERNAL_PENDING_EXIT = 78                   # the enrolled external volume is absent: cargo was NOT started (distinct from the runner's 77)
+EXTERNAL_LIB = os.path.join(os.path.dirname(RUNNER), "external_default.py")
+HDD_ROUTE_LIB = os.path.join(os.path.dirname(RUNNER), "hdd_route.py")
+EXTERNAL_ENROLMENT = os.path.expanduser("~/.config/coding-agent-environment/local/external-enrolment.json")
+_EXTERNAL = {"route": None}                   # the active default-routing plan of this invocation (SPE-217)
 
 
 def _wait_s() -> int:
@@ -207,28 +212,108 @@ def _scoped_supported(env):
         return False
 
 
+def _load_lib(path: str, name: str):
+    spec = spec_from_file_location(name, path)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def external_route(args, env, label):
+    """Shared default external routing (scripts/external_default.py, the same adapter heavy-run uses). Returns (route, pending): route is the plan
+    (or None for the unchanged internal path); pending is a text when the enrolled volume is absent and the wait ran out, in which case the build is
+    NOT started and nothing is rebuilt on the internal disk. Not enrolled, LA_CARGO_EXTERNAL=off, another host class, an ineligible command or any
+    error all mean the unchanged internal path."""
+    enrolment = os.environ.get("CAE_EXTERNAL_ENROLMENT") or EXTERNAL_ENROLMENT
+    if os.environ.get("LA_CARGO_EXTERNAL", "").lower() in ("off", "0", "false", "no"):
+        return None, None
+    if not (os.path.exists(enrolment) and os.path.exists(EXTERNAL_LIB) and os.path.exists(HDD_ROUTE_LIB)):
+        return None, None
+    try:
+        ext, hdd, da = _load_lib(EXTERNAL_LIB, "external_default_la"), _load_lib(HDD_ROUTE_LIB, "hdd_route_la"), _load_lib(RUNNER, "disk_admission_la")
+        plan, why = ext.begin(["cargo", *args], ADMISSION_CLASS, enrolment, TARGET, label, os.getpid(), ADMISSION_BYTES, da, env=env, hdd_route=hdd,
+                              wait_s=_wait_s(), poll_s=POLL_S, notify=lambda m: print("la-cargo: " + m, file=sys.stderr))
+    except Exception as exc:  # noqa: BLE001 - routing is an optimisation: any failure is the unchanged internal path
+        print(f"la-cargo: external routing skipped ({exc.__class__.__name__}); using the internal disk.", file=sys.stderr)
+        return None, None
+    if plan is None and str(why).startswith("pending-timeout"):
+        return None, why
+    if plan is None:
+        if not str(why).startswith("external routing is M3"):
+            print(f"la-cargo: external routing not used: {why}; using the internal disk.", file=sys.stderr)
+        return None, None
+    return {"plan": plan, "ext": ext, "hdd": hdd, "da": da}, None
+
+
+def refresh_external(declare) -> None:
+    """Re-issue the proof (a fresh timestamp) from the same live reservation before an enqueue or a claim that may follow a long wait."""
+    route = _EXTERNAL["route"]
+    if route and route["ext"].refresh_plan(route["plan"], route["hdd"]):
+        declare[declare.index("--external-proof") + 1] = route["plan"]["proof"]
+
+
 def admitted_build(args, env, sleep=time.sleep, clock=time.monotonic) -> int:
     """Run cargo as the lane holder: reserve directly when a lane is free, else queue and wait for the grant. Called with the
     heavy lock held, so at most one Local Agent build is queued or running at a time. The lane is released when cargo exits."""
     label = f"la-cargo-{os.getpid()}"
     session = f"la-cargo-{os.getpid()}-{int(time.time())}"
+    route, pending = external_route(args, env, label)
+    if pending:
+        log(f"PENDING external volume absent: {pending}")
+        print(f"la-cargo: {pending}; the enrolled external volume is absent, so cargo was NOT started (no internal rebuild). Re-run when it is mounted, "
+              "or set LA_CARGO_EXTERNAL=off to build on the internal disk.", file=sys.stderr)
+        return EXTERNAL_PENDING_EXIT
     scratch = tempfile.mkdtemp(prefix="la-cargo-")
     proof = os.path.join(scratch, "started")
     # The job writes the proof then execs cargo (same pid), so the runner's reservation is held by cargo itself and "cargo ran"
     # is distinguishable from "the runner refused" even when cargo's own exit code happens to be 77.
     job = ["/bin/sh", "-c", 'touch "$1" && shift && exec "$@"', "la-cargo", proof, "cargo", *args]
     declare = ["--label", label, "--bytes", str(ADMISSION_BYTES), "--class", ADMISSION_CLASS]
+    watch = None
+    if route:
+        plan = route["plan"]
+        env["CARGO_TARGET_DIR"] = plan["target"]
+        declare = ["--label", label, "--bytes", str(plan["internal_bytes"]), "--class", ADMISSION_CLASS,
+                   "--external-proof", plan["proof"], "--external-enrolment", plan["enrolment"]]
+        _EXTERNAL["route"] = route
+        watch = route["ext"].MountWatch(plan["mount"], plan["uuid"], os.getpid(), route["da"], armed=lambda: os.path.exists(proof)).start()
+        log(f"EXTERNAL target={plan['target']} internal_charge={plan['internal_bytes'] // 2**30}GiB")
+        print(f"la-cargo: external routing: Cargo target {plan['target']} on the enrolled volume; internal charge {plan['internal_bytes'] // 2**30} GiB.", file=sys.stderr)
     try:
         rc = subprocess.call(runner_cmd("run", *declare, "--", *job), env=env)
         if os.path.exists(proof):
             _release(["release", "--label", label], env)
             return rc
         if rc != REFUSED_EXIT:
+            if route:
+                # a pre-start external refusal: wait for an absent volume (never rebuild internally); with the volume present retry once internally
+                watch.stop()
+                route["ext"].release_plan(route["plan"], route["hdd"])
+                _EXTERNAL["route"] = None
+                if not route["ext"].volume_present(route["plan"], route["da"]):
+                    print("la-cargo: the external declaration was refused and the enrolled volume is absent; cargo was NOT started (pending, no internal rebuild).", file=sys.stderr)
+                    return EXTERNAL_PENDING_EXIT
+                print("la-cargo: the external declaration was refused (volume present); retrying once on the internal disk.", file=sys.stderr)
+                route, watch = None, None
+                env["CARGO_TARGET_DIR"] = TARGET
+                declare = ["--label", label, "--bytes", str(ADMISSION_BYTES), "--class", ADMISSION_CLASS]
+                rc = subprocess.call(runner_cmd("run", *declare, "--", *job), env=env)
+                if os.path.exists(proof):
+                    _release(["release", "--label", label], env)
+                    return rc
+                if rc == REFUSED_EXIT:
+                    print("la-cargo: no heavy lane free right now; queueing for one.", file=sys.stderr)
+                    return _queued_build(declare, job, proof, session, env, sleep, clock)
             print(f"la-cargo: the admission runner failed (exit {rc}) before starting cargo; refusing (fail closed).", file=sys.stderr)
             return rc
         print("la-cargo: no heavy lane free right now; queueing for one.", file=sys.stderr)
         return _queued_build(declare, job, proof, session, env, sleep, clock)
     finally:
+        if watch:
+            watch.stop()
+        if route:
+            route["ext"].release_plan(route["plan"], route["hdd"])
+            _EXTERNAL["route"] = None
         shutil.rmtree(scratch, ignore_errors=True)
 
 
@@ -252,6 +337,7 @@ def _queued_build(declare, job, proof, session, env, sleep, clock) -> int:
         # The capability goes on the first enqueue only: a replacement inherits it, and a re-queue must not depend on a flag the
         # runner (probed once, at start) might no longer accept after a checkout change during a long wait.
         extra = ["--requeue-of", requeue_of] if requeue_of else (["--requeue-capable"] if capable else [])
+        refresh_external(declare)
         rc, out = _capture(runner_cmd("queue", "enqueue", *declare, "--ticket", ticket, "--repo", "local-agent", "--worktree",
                                       worktree, "--harness", harness, "--session-id", session, "--again", *extra, "--waiter-pid",
                                       str(os.getpid()), "--wait-s", str(max(wait_s, 60)), "--", *job), env)
@@ -294,6 +380,7 @@ def _queued_build(declare, job, proof, session, env, sleep, clock) -> int:
             entry = info
             state = entry.get("state")
             if state == "GRANTED":
+                refresh_external(declare)
                 rc = subprocess.call(runner_cmd("run", *declare, "--queue-id", qid, "--", *job), env=env)
                 if os.path.exists(proof):
                     claimed = True
