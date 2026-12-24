@@ -11,6 +11,33 @@ import json, os, sys, time
 GIB = 2**30
 DEFAULT = {'ext_floor_gib': 100, 'ext_cap_jobs': 2, 'residual_gib': {'build-crate': 2, 'build-workspace': 6}}
 
+MAX_FILE_BYTES = 4096
+
+def read_small_json(path):
+    """(object, None) or (None, why): the descriptor pattern of disk-admission.read_small_json_file. O_NOFOLLOW (a symlink refuses), O_NONBLOCK (a FIFO,
+    device or socket can never block the open), fstat on the OPENED descriptor for regular file, owner and size, and at most MAX_FILE_BYTES + 1 bytes
+    read. Anything else, including malformed or non-object JSON, is a refusal, never a hang and never zero."""
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0))
+        import stat as _stat
+        info = os.fstat(fd)
+        if not _stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > MAX_FILE_BYTES: return None, 'not a small regular file owned by this user'
+        data = b''
+        while len(data) <= MAX_FILE_BYTES:
+            chunk = os.read(fd, MAX_FILE_BYTES + 1 - len(data))
+            if not chunk: break
+            data += chunk
+        if len(data) > MAX_FILE_BYTES: return None, 'not a small regular file owned by this user'
+        def no_dupes(pairs):
+            if len({k for k, _ in pairs}) != len(pairs): raise ValueError('repeated key')
+            return dict(pairs)
+        doc = json.loads(data.decode('utf-8'), object_pairs_hook=no_dupes)
+    except (OSError, ValueError, RecursionError): return None, 'unreadable or not unambiguous JSON'
+    finally:
+        if fd is not None: os.close(fd)
+    return (doc, None) if isinstance(doc, dict) else (None, 'not a JSON object')
+
 def decide(job, snap, held, policy=None, now=None):
     """Pure. job: {id, cls, ext_charge_gib, target_rel}; snap: {mounted, dev, expect_dev, internal_dev, free_gib, ts}; held: {'jobs': n, 'gib': x}."""
     p = dict(DEFAULT, **(policy or {})); now = time.time() if now is None else now
@@ -33,13 +60,14 @@ def reserve(dirpath, job_id, gib, target=None, pid=None):
 
 def held(dirpath):
     j = g = 0
-    for n in (os.listdir(dirpath) if os.path.isdir(dirpath) else []):
+    try: names = os.listdir(dirpath) if os.path.isdir(dirpath) else []
+    except OSError: return {'jobs': 10**6, 'gib': 10**6}
+    for n in names:
         if n.endswith('.res'):
-            try:
-                with open(os.path.join(dirpath, n)) as f: d = json.load(f)
-                gib = d['gib']
-                if type(gib) not in (int, float) or not gib == gib or gib in (float('inf'), float('-inf')) or gib <= 0: raise ValueError('gib')
-            except Exception: return {'jobs': 10**6, 'gib': 10**6}  # unreadable or malformed reservation: fail closed
+            d, why = read_small_json(os.path.join(dirpath, n))
+            gib = d.get('gib') if d else None
+            if why or type(gib) not in (int, float) or not gib == gib or gib in (float('inf'), float('-inf')) or gib <= 0:
+                return {'jobs': 10**6, 'gib': 10**6}   # unreadable, non-regular or malformed reservation: fail closed
             j += 1; g += gib
     return {'jobs': j, 'gib': g}
 
@@ -50,11 +78,19 @@ class LockTimeout(Exception):
     pass
 
 def _lock_file(resdir, timeout_s=10.0):
-    """Open and exclusively flock `<resdir>/.lock`, retrying non-blocking for at most timeout_s; raises LockTimeout. Caller closes the file."""
-    import fcntl
+    """Open and exclusively flock `<resdir>/.lock`, retrying non-blocking for at most timeout_s; raises LockTimeout on contention only. The deadline
+    starts BEFORE the open, the open can never block (O_NONBLOCK; a FIFO with no reader fails at once), and the opened descriptor must be a regular
+    file owned by this user. Every open or fstat error propagates as OSError (unusable); it is never read as contention. Caller closes the file."""
+    import fcntl, stat as _stat
+    end = time.monotonic() + timeout_s
     os.makedirs(resdir, exist_ok=True)
-    # O_NOFOLLOW: a symlinked `.lock` refuses instead of being followed to (or created at) another path.
-    lk = os.fdopen(os.open(os.path.join(resdir, '.lock'), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600), 'a'); end = time.monotonic() + timeout_s
+    fd = os.open(os.path.join(resdir, '.lock'), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not _stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid(): raise OSError('lock file is not a regular file owned by this user')
+    except BaseException:
+        os.close(fd); raise
+    lk = os.fdopen(fd, 'a')
     while True:
         try:
             fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB); return lk
@@ -106,10 +142,10 @@ def reap(dirpath, alive=None):
             if not n.endswith('.res'): continue
             p = os.path.join(dirpath, n)
             try:
-                with open(p) as f: d = json.load(f)
-                if not isinstance(d, dict) or d.get('id') is None or alive(d.get('pid')): continue
-                with open(p) as f: again = json.load(f)          # re-read just before removing: the same dead owner, not a fresh reservation
-                if again != d: continue
+                d, why = read_small_json(p)
+                if why or d.get('id') is None or alive(d.get('pid')): continue
+                again, why2 = read_small_json(p)          # re-read just before removing: the same dead owner, not a fresh reservation
+                if why2 or again != d: continue
                 os.unlink(p); gone.append(d['id'])
             except Exception: continue
     return gone
