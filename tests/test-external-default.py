@@ -47,6 +47,25 @@ class Eligibility(unittest.TestCase):
         d = tempfile.mkdtemp(dir=BASE); f = os.path.join(d, 's.sh'); open(f, 'w').write('cargo build\n'); self.assertTrue(E.target_is_ours(['bash', f])[0])
         g = os.path.join(d, 't.sh'); open(g, 'w').write('export CARGO_TARGET_DIR=/q\ncargo build\n'); self.assertFalse(E.target_is_ours(['bash', g])[0])
         self.assertFalse(E.target_is_ours(['bash', os.path.join(d, 'missing.sh')])[0])
+    def test_argv_overrides_and_every_word_checked(self):
+        for c in (['CARGO_TARGET_DIR=/x', 'cargo', 'build'], ['env', 'CARGO_BUILD_TARGET_DIR=/x', 'cargo', 'build'], ['cargo', '--config', 'build.target-dir="/x"', 'build'],
+                  ['cargo', '--config=build.target-dir="/x"', 'build'], ['env', '-u', 'HOME', 'cargo', 'build'], ['env', '-i', 'cargo', 'build'],
+                  ['cargo', 'build', '--manifest-path', '/a/private-target-x/Cargo.toml'], ['cargo', 'build', '--manifest-path=/a/secrets/Cargo.toml'],
+                  ['cargo', '-C', '/a/website', 'build'], ['cargo', 'build', '-C'], ['cargo', 'build', '-p', 'evidence-tool'], ['cargo', 'build', 'CARGO_HOME=/x']):
+            self.assertFalse(E.target_is_ours(c)[0], c)
+        self.assertTrue(E.target_is_ours(['cargo', 'build', '--manifest-path', 'Cargo.toml'])[0])
+    def test_script_text_deny_and_cd(self):
+        for text in ('cd /x && cargo build', 'pushd sub; cargo build', 'cargo build --manifest-path a/Cargo.toml', 'cargo build # uses evidence dir', 'cargo build && cat ~/.ssh/x'):
+            self.assertFalse(E.target_is_ours(['bash', '-c', text])[0], text)
+        self.assertTrue(E.target_is_ours(['bash', '-c', 'cargo build && cargo test'])[0])
+    def test_nested_and_complex_scripts_are_not_ours(self):
+        for text in ('./build-all.sh', 'source env.sh; cargo build', 'cargo build | tee x', 'cargo build &', 'make', 'cargo build && ./post.sh', 'x=$(cargo build)', '`cargo build`'):
+            self.assertFalse(E.target_is_ours(['bash', '-c', text])[0], text)
+        for text in ('cargo build && cargo test', 'set -e\ncargo build\n# note\ncargo test', 'cargo build || true'):
+            self.assertTrue(E.target_is_ours(['bash', '-c', text])[0], text)
+    def test_script_over_the_read_bound_is_not_judged_by_its_head(self):
+        d = tempfile.mkdtemp(dir=BASE); f = os.path.join(d, 'big.sh'); open(f, 'w').write('cargo build\n' + '# pad\n' * 60000 + 'export CARGO_TARGET_DIR=/x\n')
+        self.assertGreater(os.path.getsize(f), E.SCRIPT_MAX); self.assertFalse(E.target_is_ours(['bash', f])[0])
     def test_deny_list(self):
         e = Env('deny')
         for bad in ('private-target-x/target', 'a/.rc8-evidence/t/target', 'local-agent-evidence-HORO-2403/target', 'fornax-cloud-final-b37403d1/target', 'secrets/t', 'website/t', 'p/.ssh/t'):
@@ -108,21 +127,32 @@ class Lifecycle(unittest.TestCase):
 
 class Watch(unittest.TestCase):
     def mk(self, e):
-        calls = []; ps = lambda: '10 1\n11 10\n12 11\n13 1\n'
+        calls = []; ps = lambda: '10 1\n11 10\n12 11\n14 12\n13 1\n'
         w = E.MountWatch(e.mount, UUID, 10, e.da, kill=lambda pid, sig: calls.append((pid, sig)), ps=ps, log=lambda m: calls.append(m)); return w, calls
     def test_descendants_only(self):
         self.assertEqual(sorted(E.descendants(10, lambda: '10 1\n11 10\n12 11\n13 1\nx y\n')), [11, 12])
+        self.assertEqual(sorted(E.descendants(10, lambda: '10 1\n11 10\n12 11\n13 1\n', min_depth=2)), [12])
     def test_pause_on_loss_and_resume_on_return_touches_only_own_tree(self):
         e = Env('watch'); w, calls = self.mk(e); w.step(); self.assertEqual([c for c in calls if isinstance(c, tuple)], [])
         e.da.state['present'] = False; w.step(); w.step()
-        stops = [c for c in calls if isinstance(c, tuple)]; self.assertEqual(sorted(stops), [(11, signal.SIGSTOP), (12, signal.SIGSTOP)]); self.assertTrue(w.paused)
+        stops = [c for c in calls if isinstance(c, tuple)]; self.assertEqual(sorted(stops), [(12, signal.SIGSTOP), (14, signal.SIGSTOP)]); self.assertTrue(w.paused)
         e.da.state['present'] = True; w.step()
-        conts = [c for c in calls if isinstance(c, tuple)][2:]; self.assertEqual(sorted(conts), [(11, signal.SIGCONT), (12, signal.SIGCONT)]); self.assertFalse(w.paused); self.assertEqual(w.events, ['paused', 'resumed'])
+        conts = [c for c in calls if isinstance(c, tuple)][2:]; self.assertEqual(sorted(conts), [(12, signal.SIGCONT), (14, signal.SIGCONT)]); self.assertFalse(w.paused); self.assertEqual(w.events, ['paused', 'resumed'])
+    def test_never_signals_the_runner_or_acts_before_the_job_started(self):
+        e = Env('watcharm'); w, calls = self.mk(e); started = []; w.armed = lambda: bool(started); e.da.state['present'] = False
+        w.step(); self.assertFalse(w.paused); self.assertEqual([c for c in calls if isinstance(c, tuple)], [])
+        started.append(1); w.step(); self.assertNotIn(11, [c[0] for c in calls if isinstance(c, tuple)])
+    def test_process_started_after_the_pause_is_stopped_too(self):
+        e = Env('watchrescan'); trees = ['10 1\n11 10\n12 11\n', '10 1\n11 10\n12 11\n15 12\n']; calls = []
+        w = E.MountWatch(e.mount, UUID, 10, e.da, kill=lambda pid, sig: calls.append((pid, sig)), ps=lambda: trees[0], log=lambda m: None)
+        e.da.state['present'] = False; w.step(); trees[0] = trees[1]; w.step(); w.step()
+        self.assertEqual(sorted(c for c in calls if c[1] == signal.SIGSTOP), [(12, signal.SIGSTOP), (15, signal.SIGSTOP)]); e.da.state['present'] = True; w.step()
+        self.assertIn((15, signal.SIGCONT), calls)
     def test_wrong_uuid_counts_as_loss(self):
         e = Env('watchuuid'); w, calls = self.mk(e); e.da.external_uuid_of = lambda m: '11111111-1111-1111-1111-111111111111'; w.step(); self.assertTrue(w.paused)
     def test_stop_resumes_anything_left_paused(self):
         e = Env('watchstop'); w, calls = self.mk(e); e.da.state['present'] = False; w.step(); w.stop()
-        self.assertFalse(w.paused); self.assertIn((11, signal.SIGCONT), [c for c in calls if isinstance(c, tuple)])
+        self.assertFalse(w.paused); self.assertIn((12, signal.SIGCONT), [c for c in calls if isinstance(c, tuple)])
     def test_kill_error_is_tolerated(self):
         e = Env('watcherr'); w, calls = self.mk(e); w.kill = lambda pid, sig: (_ for _ in ()).throw(ProcessLookupError()); e.da.state['present'] = False; w.step(); self.assertTrue(w.paused)
 
