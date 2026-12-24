@@ -347,6 +347,8 @@ def admitted(args, env, sleep=time.sleep, clock=time.monotonic):
         declare += ["--class", args.workload_class]
     if args.no_cargo_target:
         declare += ["--no-cargo-target"]
+    if args.external_proof or args.external_enrolment:
+        declare += ["--external-proof", args.external_proof, "--external-enrolment", args.external_enrolment]
     run_extra = ["--ttl-s", str(args.ttl_s)]
     try:
         t0 = time.time()
@@ -516,6 +518,9 @@ def parse(argv):
                         "same directory exclude each other, jobs on different directories do not")
     parser.add_argument("--no-cargo-target", action="store_true", help="the job runs no Cargo build (a pure-Python gate): no Cargo-target "
                         "exclusion; memory, CPU and disk are still charged")
+    parser.add_argument("--external-proof", default="", help="opt-in: proof file from the external-target route; with --external-enrolment it lets the "
+                        "internal disk be charged the class residual instead of the class default (refused, never downgraded, when it does not verify)")
+    parser.add_argument("--external-enrolment", default="", help="opt-in: the external volume enrolment (mount path, stable UUID) the proof is checked against")
     parser.add_argument("--ticket", default="")
     parser.add_argument("--repo", default="heavy-run")
     parser.add_argument("--harness", choices=("claude", "codex"), default=os.environ.get("HEAVY_RUN_HARNESS", "claude"))
@@ -632,7 +637,7 @@ def main(argv=None, env=None):
         else:
             args.workload_class = verdict["class"]
             floor = class_disk_floor(args.workload_class)
-            if floor and args.bytes < floor:
+            if floor and args.bytes < floor and not (args.external_proof and args.external_enrolment):
                 print(f"heavy-run: --bytes {args.bytes} raised to the {args.workload_class} default {floor} (an estimate can be raised, never lowered).",
                       file=sys.stderr)
                 args.bytes = floor
