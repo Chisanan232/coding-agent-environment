@@ -920,7 +920,7 @@ MAINTENANCE_ALLOWLIST = {
     # deadline. The script pins the sha256 of the cargo-deps-reclaim.py it runs, so this one pin covers both files.
     'reclaim-shared-deps': {
         'argv': ['/usr/bin/python3', '-I', str(_MAINTENANCE_DIR / 'reclaim-shared-deps.py')],
-        'sha256': '52389a6b8a68b1215dda02fcdd3604cc003132df335e411895955ae19a26fc9c',
+        'sha256': '9e9d7334f383167804ad1179a9dc50b4050f1d6b092e01651bfe9dbc432c2328',
         'target': '.cargo/shared-target',
         'not_after': '2026-12-27T00:00:00Z',
         'max_ttl_s': 3600,

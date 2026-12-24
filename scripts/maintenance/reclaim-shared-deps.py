@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""One-shot, founder-authorized (owner directive 2026-12-24 (NCC P0 resource unblocking), 40 GiB total, independent of the earlier 77 GiB, 100 GiB P0 and
+"""Bounded, cumulative, owner-authorized (owner directive 2026-12-24 (NCC P0 resource unblocking), 40 GiB total, independent of the earlier 77 GiB, 100 GiB P0 and
 "Option A" of comment 32228 authorizations, which keep their own ledgers and are never read here) bounded reclaim of dependency artifacts in
 ~/.cargo/shared-target/debug/deps. Runs as the allowlisted `maintenance` class of scripts/disk-admission.py (SPE-217). It is NOT a
-recurring deletion policy: the allowlist entry expires, and a second run needs a new reviewed entry.
+recurring deletion policy: the allowlist entry expires, runs are charged against the cumulative cap, and anything beyond the cap or the deadline needs a new reviewed entry.
 
 Scope, all hard-coded (the allowlisted argv carries no arguments): at most 40 GiB (hard-link-deduplicated estimate), only files of
 groups classified `no-recorded-root` by scripts/cargo-deps-reclaim.py (the group's own .d was read in full and records no source
