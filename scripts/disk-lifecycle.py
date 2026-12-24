@@ -289,7 +289,7 @@ def new_wake(previous, free, now, edge):
 def wake_valid(wake, free, now):
     """True while a remembered wake still stands on its own terms: well formed, a real edge (non-negative original free space that fell at least
     REGROWTH_DROP below the peak), no older than REGROWTH_WINDOW_S (bounded freshness, not extended by repeated deferrals), not dated in the
-    future, and free space is still at least REGROWTH_DROP below that peak. Recovery seen in between is a separate check (recovered_since)."""
+    future, and free space is still at least REGROWTH_DROP below that peak. Recovery seen in between is a separate check (wake_history)."""
     if not isinstance(wake, dict) or not _finite(free) or not _finite(now) or free < 0:
         return False
     ts, peak, original = wake.get('ts'), wake.get('peak_bytes'), wake.get('free_bytes')
@@ -300,49 +300,30 @@ def wake_valid(wake, free, now):
     return 0 <= now - ts <= REGROWTH_WINDOW_S and peak - free >= REGROWTH_DROP
 
 
-def recovered_since(wake, samples):
-    """True when any df sample taken after the wake's own tick shows free space back within REGROWTH_DROP of the peak it fell from. Read from the
-    samples (appended on every tick, healthy ones included) so that a wake which could not be cleared on disk still cannot be replayed."""
-    ts, peak = wake['ts'], wake['peak_bytes']
-    return any(sample_ts > ts and peak - sample_free < REGROWTH_DROP for sample_ts, sample_free in samples)
-
-
-def history_complete(wake, samples):
-    """True when the readable sample history provably covers everything since the wake was stored: the sample the wake's own tick appended (same
-    second, before the wake was saved) is still in it. samples.jsonl is append-only, so if that sample is readable every later one is too. A rotation
-    to samples.jsonl.1, a history longer than the window read, or an unreadable file leaves it missing, and then recovery cannot be ruled out."""
-    return any(sample_ts == wake['ts'] for sample_ts, _ in samples)
-
-
-def read_samples_since(state_dir, since_ts):
-    """[(ts, free_bytes)] of the well-formed samples at or after `since_ts` in the last 16 KiB of samples.jsonl. Never raises; an unreadable file
-    gives [], which history_complete treats as incomplete."""
+def read_sample_rows(state_dir, guard):
+    """The ordered rows (scripts/lifecycle-empty-target.py parse_sample_lines) of the last 16 KiB of samples.jsonl. A row that cannot be parsed stays in
+    place as None, so a lost row is never mistaken for no row. Never raises; an unreadable file gives [], which wake_history treats as incomplete."""
     try:
         with open(os.path.join(state_dir, 'samples.jsonl'), 'rb') as handle:
             handle.seek(0, os.SEEK_END)
             handle.seek(max(0, handle.tell() - 16384))
-            lines = handle.read().decode('utf-8', 'replace').splitlines()
+            text = handle.read().decode('utf-8', 'replace')
     except OSError:
         return []
-    found = []
-    for line in lines:
-        try:
-            record = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(record, dict) and _finite(record.get('ts')) and _finite(record.get('free_bytes')) and record['ts'] >= since_ts:
-            found.append((record['ts'], record['free_bytes']))
-    return found
+    return guard.parse_sample_lines(text.splitlines())
 
 
 def wake_standing(state_dir, wake, free, now):
-    """The wake counts now: valid on its own terms, the sample history since it was stored is complete, and no sample in it shows a recovery. When
-    the history is incomplete (rotated, unreadable, too old to read) the wake is NOT honoured: recovery cannot be ruled out, so the conservative
-    answer is the pre-wake behaviour. A fresh deferral is unaffected, because its own sample was appended in the same tick."""
+    """The wake counts now: valid on its own terms, and the ordered sample history since it was stored (guard.wake_history: the wake's own row found
+    exactly once, every later row readable and in order, none showing a recovery) still stands. Anything unclear is NOT honoured: recovery cannot be
+    ruled out, so the answer is the pre-wake behaviour. That includes the pure rules being unavailable. A fresh deferral is unaffected, because its
+    own row was appended in the same tick and nothing follows it."""
     if not wake_valid(wake, free, now):
         return False
-    samples = read_samples_since(state_dir, wake['ts'])
-    return history_complete(wake, samples) and not recovered_since(wake, samples)
+    guard = load_empty_target_guard()
+    if guard is None:
+        return False
+    return guard.wake_history(wake, read_sample_rows(state_dir, guard), REGROWTH_DROP) == guard.HISTORY_STANDING
 
 
 def settle_wake(state_dir, free, now):

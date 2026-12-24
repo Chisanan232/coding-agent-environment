@@ -4,8 +4,9 @@
 q002330 and q002331 each took a maintenance admission, found ~/.cargo/shared-target/debug/incremental empty (du_before_kb 0, 0 KB
 reclaimed) and left free space unchanged. The existing yield backoff needs two small DONE attempts in a row before it holds, so an empty
 target costs two admissions before anything changes. This module decides, from the last reclaim evidence alone, whether one more attempt
-is redundant. It has no I/O, no clock, no imports beyond `math`, `calendar` and `time` (for string parsing only). scripts/disk-lifecycle.py calls
-it from `empty_target_skip` before a tick spends an admission; nothing else uses it.
+is redundant. It has no I/O, no clock, no imports beyond `json`, `math`, `calendar` and `time` (for string parsing only). scripts/disk-lifecycle.py
+calls it from `empty_target_skip` before a tick spends an admission, and for the regrowth-wake history rules (`parse_sample_lines`, `wake_history`)
+at the end of this file; nothing else uses it.
 
 Scope, deliberately narrow:
   * it can only answer 'skip' for one case: the last attempt on the SAME target measured it empty, recently, and free space has not
@@ -15,6 +16,7 @@ Scope, deliberately narrow:
   * anything missing, malformed, stale, from the future or unmeasured answers 'run' (fail toward the existing behaviour).
 """
 import calendar
+import json
 import math
 import time
 
@@ -95,3 +97,75 @@ def decide(evidence, target_id, free_now, now, max_age_s=EMPTY_EVIDENCE_MAX_AGE_
     if free_now <= free_after * 1024 - drop:
         return RUN, 'regrowth'   # a fall of exactly `drop` already counts; only a smaller fall (or a rise) can skip
     return SKIP, 'confirmed-empty'
+
+
+# --- Regrowth-wake history (pure: sample lines in, verdict out) ----------------------------------------------------------------------
+# A wake is remembered when a regrowth edge lands on a tick that cannot act. It must stop counting once free space recovered, and it must never
+# count on history that cannot be read with certainty. The rules below read the append-only samples as ORDERED ROWS (file order is the only
+# trustworthy order inside one second) and answer conservatively: anything unclear is HISTORY_INCOMPLETE, and the caller then does not honour
+# the wake, which is exactly the behaviour before the wake existed.
+HISTORY_STANDING = 'standing'
+HISTORY_RECOVERED = 'recovered'
+HISTORY_INCOMPLETE = 'incomplete'
+
+
+def _unambiguous_object(pairs):
+    """json object_pairs_hook: a repeated key (at any depth) makes the row ambiguous. json.loads would silently keep the LAST value, so a row could say
+    ts=190 GiB first and 119 GiB last and be read as 119; refusing the whole row is the only reading that cannot be steered."""
+    record = {}
+    for key, value in pairs:
+        if key in record:
+            raise ValueError('duplicate key')
+        record[key] = value
+    return record
+
+
+def parse_sample_lines(lines):
+    """[(ts, free_bytes) | None] in file order. A blank line is skipped; every other line that is not a well-formed, unambiguous sample (not JSON, not
+    an object, a repeated key anywhere in it, a missing, boolean, non-finite or negative field, a nesting too deep to parse, or not text) becomes None
+    and is NEVER dropped, so a lost or ambiguous row stays visible to wake_history instead of looking like no row at all."""
+    rows = []
+    for line in lines:
+        if not isinstance(line, str):
+            rows.append(None); continue
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            record = json.loads(text, object_pairs_hook=_unambiguous_object)
+        except (ValueError, RecursionError):
+            rows.append(None); continue
+        ok = isinstance(record, dict) and _finite_number(record.get('ts')) and _finite_number(record.get('free_bytes')) and record['free_bytes'] >= 0
+        rows.append((record['ts'], record['free_bytes']) if ok else None)
+    return rows
+
+
+def wake_history(wake, rows, drop):
+    """HISTORY_STANDING, HISTORY_RECOVERED or HISTORY_INCOMPLETE for `wake` ({ts, peak_bytes, free_bytes}) against `rows` (parse_sample_lines output).
+
+    The wake's own row is the one sample with the wake's second AND the wake's free value: a different row that merely shares the second is not it.
+    No such row, or more than one (a duplicate cannot be told apart), is INCOMPLETE. Only rows AFTER the own row in file order count, whatever
+    their timestamp second. After it: a row that is not a well-formed sample, or one dated before the wake (time went backwards, so the order
+    cannot be trusted), is INCOMPLETE; a row within `drop` of the peak is a RECOVERY (exactly `drop` below the peak is not). RECOVERED wins over
+    INCOMPLETE because a seen recovery is a fact; STANDING needs a unique own row and every later row readable, ordered and unrecovered."""
+    if not isinstance(wake, dict) or not isinstance(rows, (list, tuple)) or not _finite_number(drop):
+        return HISTORY_INCOMPLETE
+    ts, peak, own_free = wake.get('ts'), wake.get('peak_bytes'), wake.get('free_bytes')
+    if not (_finite_number(ts) and _finite_number(peak) and _finite_number(own_free)):
+        return HISTORY_INCOMPLETE
+
+    def sample(row):
+        ok = isinstance(row, (tuple, list)) and len(row) == 2 and _finite_number(row[0]) and _finite_number(row[1]) and row[1] >= 0
+        return (row[0], row[1]) if ok else None
+
+    own = [i for i, row in enumerate(rows) if sample(row) == (ts, own_free)]
+    if len(own) != 1:
+        return HISTORY_INCOMPLETE
+    recovered = incomplete = False
+    for row in rows[own[0] + 1:]:
+        row = sample(row)
+        if row is None or row[0] < ts:
+            incomplete = True
+        elif peak - row[1] < drop:
+            recovered = True
+    return HISTORY_RECOVERED if recovered else HISTORY_INCOMPLETE if incomplete else HISTORY_STANDING

@@ -477,23 +477,31 @@ class WakeFunctions(unittest.TestCase):
         self.assertIsNone(lc.new_wake((self.PEAK, self.TS - 900), -1, self.TS, True))
         self.assertIsNotNone(lc.new_wake((self.PEAK, self.TS - 900), self.PEAK - lc.REGROWTH_DROP, self.TS, True))
 
+    def verdict(self, *rows, w=None):
+        guard = lc.load_empty_target_guard()
+        return guard.wake_history(self.wake() if w is None else w, list(rows), lc.REGROWTH_DROP), guard
+
     def test_recovery_is_read_from_the_samples_after_the_wake(self):
-        w = self.wake()
-        later = self.TS + 900
-        self.assertFalse(lc.recovered_since(w, []))
-        self.assertFalse(lc.recovered_since(w, [(self.TS, self.FREE), (later, self.FREE + 1)]))
-        self.assertTrue(lc.recovered_since(w, [(later, self.PEAK)]))                                    # back at the peak
-        self.assertTrue(lc.recovered_since(w, [(later, self.PEAK - lc.REGROWTH_DROP + 1)]))             # within the drop of the peak
-        self.assertFalse(lc.recovered_since(w, [(later, self.PEAK - lc.REGROWTH_DROP)]))                # exactly the drop is not recovered
-        self.assertFalse(lc.recovered_since(w, [(self.TS - 900, self.PEAK)]))                           # samples before the wake say nothing
-        self.assertFalse(lc.recovered_since(w, [(self.TS, self.PEAK)]))                                 # the wake's own tick is not a recovery
+        own, later = (self.TS, self.FREE), self.TS + 900
+        v, g = self.verdict(own)
+        self.assertEqual(v, g.HISTORY_STANDING)
+        self.assertEqual(self.verdict(own, (later, self.FREE + 1))[0], g.HISTORY_STANDING)
+        self.assertEqual(self.verdict(own, (later, self.PEAK))[0], g.HISTORY_RECOVERED)                      # back at the peak
+        self.assertEqual(self.verdict(own, (later, self.PEAK - lc.REGROWTH_DROP + 1))[0], g.HISTORY_RECOVERED)  # within the drop of the peak
+        self.assertEqual(self.verdict(own, (later, self.PEAK - lc.REGROWTH_DROP))[0], g.HISTORY_STANDING)    # exactly the drop is not recovered
+        self.assertEqual(self.verdict((self.TS - 900, self.PEAK), own)[0], g.HISTORY_STANDING)               # samples before the wake say nothing
+        self.assertEqual(self.verdict((self.TS - 900, self.PEAK))[0], g.HISTORY_INCOMPLETE)                  # no own row: recovery cannot be ruled out
+        self.assertEqual(self.verdict(own, (self.TS, self.PEAK))[0], g.HISTORY_RECOVERED)                    # a same-second recovery AFTER the own row counts
 
     def test_history_is_complete_only_when_the_wakes_own_sample_is_readable(self):
-        w = self.wake()
-        self.assertTrue(lc.history_complete(w, [(self.TS, self.FREE), (self.TS + 900, self.PEAK - 1)]))
-        self.assertFalse(lc.history_complete(w, []))                                                  # unreadable or empty history
-        self.assertFalse(lc.history_complete(w, [(self.TS + 900, self.FREE)]))                        # rotated away: only later samples remain
-        self.assertFalse(lc.history_complete(w, [(self.TS - 900, self.PEAK)]))                        # only earlier samples
+        own = (self.TS, self.FREE)
+        v, g = self.verdict(own, (self.TS + 900, self.PEAK - 1))
+        self.assertNotEqual(v, g.HISTORY_INCOMPLETE)
+        self.assertEqual(self.verdict()[0], g.HISTORY_INCOMPLETE)                                             # unreadable or empty history
+        self.assertEqual(self.verdict((self.TS + 900, self.FREE))[0], g.HISTORY_INCOMPLETE)                   # rotated away: only later samples remain
+        self.assertEqual(self.verdict((self.TS - 900, self.PEAK))[0], g.HISTORY_INCOMPLETE)                   # only earlier samples
+        self.assertEqual(self.verdict((self.TS, self.PEAK))[0], g.HISTORY_INCOMPLETE)                         # a same-second row that is not the own row
+        self.assertEqual(self.verdict(own, None)[0], g.HISTORY_INCOMPLETE)                                    # an unreadable row after it
 
     def test_malformed_wakes_are_never_valid(self):
         for bad in (None, 'x', 5, [], {}, self.wake(ts='a'), self.wake(ts=True), self.wake(peak_bytes=None), self.wake(peak_bytes=-1),
