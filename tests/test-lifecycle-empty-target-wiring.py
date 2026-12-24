@@ -116,6 +116,75 @@ class SkipOnlyWhenConfirmedEmpty(Wiring):
         self.assertIsNone(lc.empty_target_skip(state, self.home, 130 * GIB, T0 + 4 * 3600))
 
 
+class RegrowthWake(Wiring):
+    """A real regrowth wake (free space fell 15 GiB since the previous sample) survives tiny or empty DONE attempts and is not repeated."""
+    NOW = T0 + 4 * 3600
+
+    def seed(self, attempts, samples):
+        state_dir = os.path.join(self.home, '.cache/coding-agent-environment/lifecycle')
+        os.makedirs(state_dir, mode=0o700, exist_ok=False)
+        lc.write_state(state_dir, {'attempts': attempts})
+        for sample in samples:
+            lc.append_sample(state_dir, sample)
+
+    def empty_done(self, ts, free_after_gib=121):
+        return {'result': 'DONE', 'reason': 'deleted', 'reclaimed_kb': 0, 'du_before_kb': 0, 'finished': stamp(ts + 10), 'ts': ts,
+                'tier': 'priority', 'free_before': int(free_after_gib * GIB), 'free_after': int(free_after_gib * GIB),
+                'target': lc.target_id(self.home)}
+
+    @staticmethod
+    def sample(ts, gib):
+        return {'ts': ts, 'free_bytes': int(gib * GIB), 'tier': lc.tier_of(int(gib * GIB))}
+
+    def test_a_121_gib_empty_done_then_140_to_120_runs(self):
+        self.seed([self.empty_done(T0)], [self.sample(self.NOW - 900, 140)])
+        code, rec = self.tick(120, now=self.NOW)
+        self.assertEqual((code, rec['action']), (0, 'ran'))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_two_small_dones_the_regrowth_tick_runs_and_the_next_tick_does_not_repeat(self):
+        self.seed([self.empty_done(T0 - 4 * 3600), self.empty_done(T0)], [self.sample(self.NOW - 900, 140)])
+        self.assertEqual(self.tick(120, now=self.NOW)[1]['action'], 'ran')   # the backoff is lifted and the guard stands down
+        self.assertEqual(self.tick(120, now=self.NOW + 900)[1]['action'], 'cooldown')   # the attempt it just made starts the normal cooldown
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_wake_that_finds_the_target_empty_again_is_not_repeated(self):
+        self.outcome = self.empty_outcome(self.NOW + 10)
+        self.seed([self.empty_done(T0)], [self.sample(self.NOW - 900, 140)])
+        self.assertEqual(self.tick(120, now=self.NOW)[1]['action'], 'ran')
+        later = self.NOW + 3 * 3600 + 60                       # the 3 h cooldown has passed; the previous sample is 120, so no new edge
+        for step in range(4):
+            code, rec = self.tick(120, now=later + step * 900)
+            # two small DONEs in a row: the existing 24 h yield backoff holds, which is the same protection by the older rule
+            self.assertEqual((rec['action'], rec['reason']), ('cooldown', 'backoff'), step)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_after_a_large_reclaim_a_wake_that_finds_it_empty_is_then_skipped_by_the_guard(self):
+        big = dict(self.empty_done(T0), reclaimed_kb=23_242_644, du_before_kb=28_898_908)
+        self.outcome = self.empty_outcome(self.NOW + 10)
+        self.seed([big], [self.sample(self.NOW - 900, 140)])   # the wake is the first small DONE, so the yield backoff stays off
+        self.assertEqual(self.tick(120, now=self.NOW)[1]['action'], 'ran')
+        later = self.NOW + 3 * 3600 + 60
+        for step in range(4):
+            self.assertEqual(self.tick(120, now=later + step * 900)[1]['action'], 'skip-empty', step)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_an_unchanged_empty_target_is_never_woken(self):
+        self.seed([self.empty_done(T0)], [self.sample(self.NOW - 900 * (3 - i), 121) for i in range(3)])
+        for step in range(5):
+            self.assertEqual(self.tick(121, now=self.NOW + step * 900)[1]['action'], 'skip-empty', step)
+        self.assertEqual(self.calls, [])
+
+    def test_the_normal_cooldown_still_applies_to_a_regrowth_wake(self):
+        self.seed([self.empty_done(self.NOW - 3600)], [self.sample(self.NOW - 900, 140)])
+        self.assertEqual(self.tick(120, now=self.NOW)[1]['action'], 'cooldown')
+        self.assertEqual(self.calls, [])
+
+    def test_near_the_floor_with_the_signal_still_runs(self):
+        self.seed([self.empty_done(T0, 111)], [self.sample(self.NOW - 900, 140)])
+        self.assertEqual(self.tick(110, now=self.NOW)[1]['action'], 'ran')
+
+
 class OutcomeParsing(unittest.TestCase):
     def test_keeps_a_valid_du_and_finished_and_drops_odd_ones(self):
         good = lc.parse_outcome(0, json.dumps({'result': 'DONE', 'du_before_kb': 0, 'finished': '2026-12-23T22:11:46Z'}))

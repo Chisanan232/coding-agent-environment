@@ -69,6 +69,31 @@ class LaterNewData(unittest.TestCase):
         self.assertEqual(et.decide(evidence(du_before_kb=28_898_908), TARGET, FREE_NOW, T0 + 60), (et.RUN, 'not-empty'))
 
 
+class RegrowthSignal(unittest.TestCase):
+    """The lifecycle's own regrowth signal (a fall of 15 GiB since its previous sample) is a real wake: the guard must never skip it."""
+
+    def test_the_121_gib_empty_done_then_140_to_120_sequence_runs_only_with_the_signal(self):
+        ev = et.evidence_from_outcome(outcome(free_after_kb=121 * 1024 * 1024), TARGET)
+        free_now = 120 * GIB                                   # net fall since the evidence is only 1 GiB, below the 2 GiB drop
+        self.assertEqual(et.decide(ev, TARGET, free_now, T0 + 4 * 3600), (et.SKIP, 'confirmed-empty'))
+        self.assertEqual(et.decide(ev, TARGET, free_now, T0 + 4 * 3600, regrowing=True), (et.RUN, 'regrowing'))
+
+    def test_a_true_signal_runs_even_when_everything_else_says_skip(self):
+        self.assertEqual(et.decide(evidence(), TARGET, FREE_NOW, T0 + 60), (et.SKIP, 'confirmed-empty'))
+        self.assertEqual(et.decide(evidence(), TARGET, FREE_NOW, T0 + 60, regrowing=True), (et.RUN, 'regrowing'))
+        self.assertEqual(et.decide(None, TARGET, FREE_NOW, T0 + 60, regrowing=True), (et.RUN, 'regrowing'))
+
+    def test_only_a_true_signal_stands_the_guard_down(self):
+        for off in (False, 0, None):
+            self.assertEqual(et.decide(evidence(), TARGET, FREE_NOW, T0 + 60, regrowing=off), (et.SKIP, 'confirmed-empty'), off)
+        for on in (True, 1, 'yes'):
+            self.assertEqual(et.decide(evidence(), TARGET, FREE_NOW, T0 + 60, regrowing=on), (et.RUN, 'regrowing'), on)
+
+    def test_an_unchanged_empty_target_still_skips_on_every_tick_without_the_signal(self):
+        for step in range(8):
+            self.assertEqual(et.decide(evidence(), TARGET, FREE_NOW, T0 + 4 * 3600 + step * 900, regrowing=False)[0], et.SKIP, step)
+
+
 class StaleOrMissingMeasurements(unittest.TestCase):
     def test_no_evidence_runs(self):
         self.assertEqual(et.decide(None, TARGET, FREE_NOW, T0), (et.RUN, 'no-evidence'))
