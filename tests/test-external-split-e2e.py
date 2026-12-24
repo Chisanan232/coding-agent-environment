@@ -192,8 +192,8 @@ class Writer(Base):
         self.assertEqual(json.loads((Path(self.res) / 'ext-a.res').read_text())['target'], self.target('a'))
         a = self.args('a', proof=proof); f, e = da._declared_from_args(a, 2 * GIB, argv=self.argv('a')); self.assertIsNone(e, e)
         self.assertEqual(f['ext_target'], self.target('a'))
-        code, doc = self.cli('release', '--enrolment', str(self.enrol), '--label', 'ext-a', '--proof', proof); self.assertEqual((code, doc['verdict']), (0, 'OK'))
-        self.assertFalse((Path(self.res) / 'ext-a.res').exists()); self.assertFalse(os.path.exists(proof))
+        code, doc = self.cli('release', '--enrolment', str(self.enrol), '--label', 'ext-a', '--owner-pid', str(os.getpid())); self.assertEqual((code, doc['verdict']), (0, 'OK'))
+        self.assertFalse((Path(self.res) / 'ext-a.res').exists()); self.assertTrue(os.path.exists(proof))   # the caller owns its proof file
         self.assertIn('no external reservation exists', da._declared_from_args(self.args('a', proof=self.proof('a', hold=False)), 2 * GIB, argv=self.argv('a'))[1])
     def test_without_the_writer_admission_refuses(self):
         proof = self.proof('a', hold=False); self.assertIn('no external reservation exists', da._declared_from_args(self.args('a', proof=proof), 2 * GIB, argv=self.argv('a'))[1])
@@ -214,7 +214,7 @@ class Writer(Base):
         (code, doc), _ = self.reserve('a', proof=str(existing)); self.assertEqual((code, doc['reason']), (2, 'proof-not-written')); self.assertEqual(R.held(self.res)['jobs'], 0)
     def test_release_only_touches_own_reservation_and_reap_only_dead(self):
         self.assertEqual(self.reserve('a')[0][0], 0)
-        self.assertEqual(self.cli('release', '--enrolment', str(self.enrol), '--label', 'ext-zzz')[0], 2); self.assertTrue((Path(self.res) / 'ext-a.res').exists())
+        self.assertEqual(self.cli('release', '--enrolment', str(self.enrol), '--label', 'ext-zzz', '--owner-pid', str(os.getpid()))[0], 2); self.assertTrue((Path(self.res) / 'ext-a.res').exists())
         dead = Path(self.res) / 'ext-dead.res'; dead.write_text(json.dumps(dict(id='ext-dead', gib=5, pid=2 ** 22 - 9, ts=1, target=self.target('d'))))
         code, doc = self.cli('reap', '--enrolment', str(self.enrol)); self.assertEqual(doc['reaped'], ['ext-dead']); self.assertTrue((Path(self.res) / 'ext-a.res').exists())
     def test_huge_or_fractional_charges_in_a_hold_are_handled(self):
@@ -229,5 +229,36 @@ class Writer(Base):
     def test_held_rejects_malformed_numbers(self):
         for body in ('{"gib": "5"}', '{"gib": NaN}', '[1]', '{"gib": -3}'):
             (Path(self.res) / 'm.res').write_text(body); self.assertEqual(R.held(self.res)['jobs'], 10 ** 6, body); (Path(self.res) / 'm.res').unlink()
+
+class ReleaseSafety(Writer):
+    def test_release_never_deletes_a_caller_named_file(self):
+        victim = Path(self.temp.name) / 'victim.txt'; victim.write_text('keep'); self.assertEqual(self.reserve('a')[0][0], 0)
+        with self.assertRaises(SystemExit): self.cli('release', '--enrolment', str(self.enrol), '--label', 'ext-a', '--owner-pid', str(os.getpid()), '--proof', str(victim))
+        self.assertEqual(victim.read_text(), 'keep')
+    def test_release_requires_the_owner_while_the_owner_lives(self):
+        other = subprocess.Popen(['/bin/sleep', '60']); self.holders.append(other)
+        (code, doc), _ = self.reserve('a', pid=other.pid); self.assertEqual(code, 0)
+        self.assertEqual(self.cli('release', '--enrolment', str(self.enrol), '--label', 'ext-a', '--owner-pid', str(os.getpid()))[1]['reason'], 'not-the-owner')
+        self.assertTrue((Path(self.res) / 'ext-a.res').exists())
+        self.assertEqual(self.cli('release', '--enrolment', str(self.enrol), '--label', 'ext-a', '--owner-pid', str(other.pid))[0], 0)
+    def test_release_after_the_owner_is_gone_is_allowed_to_anyone(self):
+        dead = Path(self.res) / 'ext-x.res'; dead.write_text(json.dumps(dict(id='ext-x', gib=5, pid=2 ** 22 - 11, ts=1, target=self.target('x'))))
+        self.assertEqual(self.cli('release', '--enrolment', str(self.enrol), '--label', 'ext-x', '--owner-pid', str(os.getpid()))[0], 0); self.assertFalse(dead.exists())
+    def test_reap_survives_a_bad_file_and_rereads_before_removing(self):
+        (Path(self.res) / 'bad.res').write_text('[1]'); (Path(self.res) / 'worse.res').write_text('{bad')
+        dead = Path(self.res) / 'ext-y.res'; dead.write_text(json.dumps(dict(id='ext-y', gib=5, pid=2 ** 22 - 13, ts=1, target=self.target('y'))))
+        self.assertEqual(R.reap(self.res), ['ext-y']); self.assertTrue((Path(self.res) / 'bad.res').exists())
+        racing = Path(self.res) / 'ext-z.res'; racing.write_text(json.dumps(dict(id='ext-z', gib=5, pid=2 ** 22 - 15, ts=1, target='t')))
+        calls = []
+        def alive(pid):
+            if not calls: racing.write_text(json.dumps(dict(id='ext-z', gib=7, pid=os.getpid(), ts=2, target='t')))   # a fresh reservation lands after the first read
+            calls.append(pid); return False
+        self.assertEqual(R.reap(self.res, alive=alive), []); self.assertTrue(racing.exists())
+    def test_a_busy_lock_queues_instead_of_hanging(self):
+        import fcntl
+        with open(Path(self.res) / '.lock', 'a') as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            with unittest.mock.patch.object(R, '_lock_file', side_effect=R.LockTimeout('busy')):
+                (code, doc), _ = self.reserve('a'); self.assertEqual((code, doc['reason']), (3, 'reservation-lock-busy'))
 
 if __name__ == '__main__': unittest.main(verbosity=0)
