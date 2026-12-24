@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""One-shot, founder-authorized (HORO-2679 remediation approval 2026-12-14, 77 GiB total, independent of the earlier 100 GiB P0 directive and
-"Option A" of comment 32228, which keep their own ledgers and are never read here) bounded reclaim of dependency artifacts in
+"""One-shot, founder-authorized (owner directive 2026-12-24 (NCC P0 resource unblocking), 40 GiB total, independent of the earlier 77 GiB, 100 GiB P0 and
+"Option A" of comment 32228 authorizations, which keep their own ledgers and are never read here) bounded reclaim of dependency artifacts in
 ~/.cargo/shared-target/debug/deps. Runs as the allowlisted `maintenance` class of scripts/disk-admission.py (SPE-217). It is NOT a
 recurring deletion policy: the allowlist entry expires, and a second run needs a new reviewed entry.
 
-Scope, all hard-coded (the allowlisted argv carries no arguments): at most 77 GiB (hard-link-deduplicated estimate), only files of
+Scope, all hard-coded (the allowlisted argv carries no arguments): at most 40 GiB (hard-link-deduplicated estimate), only files of
 groups classified `no-recorded-root` by scripts/cargo-deps-reclaim.py (the group's own .d was read in full and records no source
 root), only rlib/rmeta/o/rcgu.o files (never .d files, executables, shared libraries, release artifacts or anything outside
 debug/deps), only files not modified for 72 hours, never a target whose path names a protected target, never while a Cargo build holds
 its lock or any process has a path under debug/deps open (checked before classification and again before deletion). The deletion itself
 is cargo-deps-reclaim.py `apply`, whose sha256 is pinned below: the allowlist pins only this script, so this script pins what it runs.
-The 77 GiB is one cumulative authorization, not a per-run limit, and not renewed by this script: a durable ledger
+The 40 GiB is one cumulative authorization, not a per-run limit, and not renewed by this script: a durable ledger
 (deps-budget-<authorization id>.json, same directory) holds total_bytes and an append-only list of charges. Before any deletion an execute
 run durably records (flock, atomic rename, fsync of file and directory) a `reserved` charge of min(plan, remaining) and caps the deletion to
 it; afterwards it finalizes that charge to max(estimate, measured free-space delta) (never below the bytes it removed). A run that dies
@@ -18,7 +18,7 @@ leaves its charge `reserved`, still counted in full, so no interruption can rese
 ledger starts empty. Its authorization record (deps-consumed-<id>.json: the authorization id and the start time, which this script never edits
 and which must exist or the ledger cannot be created) is written once by the owner session when the grant is recorded; evidence stamped before
 that start belongs to an earlier authorization and does not block the first ledger. A run refuses when under 1 GiB remains or the plan is under 1 GiB (before reserving).
-A further reclaim beyond the 77 GiB total needs a new authorization id, which changes this script and so its pin.
+A further reclaim beyond the 40 GiB total needs a new authorization id, which changes this script and so its pin.
 Always writes an evidence JSON; refuses (deletes nothing) on any doubt.
 
 Run with `--dry-run` (not allowlisted, so it cannot run through the maintenance class) to classify and report without deleting.
@@ -44,7 +44,7 @@ LSOF = '/usr/sbin/lsof'
 EXIT = {'DONE': 0, 'REFUSED': 2, 'FAILED': 5, 'INTERRUPTED': 6}
 GIB = 2 ** 30
 
-CAP_GIB = 77.0                    # founder-authorized total (HORO-2679, 2026-12-14 remediation approval), independent of the 100 GiB and Option A ledgers
+CAP_GIB = 40.0                    # owner-authorized total (2026-12-24 P0 directive, scoped to verified inactive regenerable debug/deps), independent of the 77 GiB, 100 GiB and Option A ledgers
 MIN_AGE_HOURS = 72.0
 BATCH_GIB = 2.0
 MIN_PRODUCTIVE_GIB = 1.0          # an execute run whose plan is smaller refuses without reserving anything
@@ -59,7 +59,7 @@ CLASSIFY_BUDGET_S = 1500          # whole job must fit the allowlist max_ttl_s o
 CLASSIFY_STEP_S = 300
 APPLY_BUDGET_S = 900
 VERDICT = 'no-recorded-root'
-AUTHORIZATION_ID = 'horo2679-founder-77gib-2026-12-14'
+AUTHORIZATION_ID = 'horo2679-owner-40gib-2026-12-24'
 PROTECTED_NAMES = ('private-target-H-bdcca94a7',)
 # The deletion machinery this script runs. Any edit to it needs this pin, and therefore the allowlist pin, to be reviewed again.
 MACHINERY = 'cargo-deps-reclaim.py'

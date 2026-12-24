@@ -916,13 +916,13 @@ MAINTENANCE_ALLOWLIST = {
         'max_ttl_s': 3600,
     },
     # One-shot, founder-authorized bounded reclaim of shared-target debug/deps: first Option A (HORO-2679 comment 32228), then the 2026-12-11 P0
-    # directive (100 GiB), now the 2026-12-14 approval (77 GiB total, new cumulative ledger). Not a recurring policy: it ends with the
+    # directive (100 GiB), the 2026-12-14 approval (77 GiB), now the 2026-12-24 owner directive (40 GiB total, new cumulative ledger). Not a recurring policy: it ends with the
     # deadline. The script pins the sha256 of the cargo-deps-reclaim.py it runs, so this one pin covers both files.
     'reclaim-shared-deps': {
         'argv': ['/usr/bin/python3', '-I', str(_MAINTENANCE_DIR / 'reclaim-shared-deps.py')],
-        'sha256': '5b6a46df6d7c064fe4be6e2c87c3c19775e7a0d5ae78f8b9c11b89a4228dc62e',
+        'sha256': '52389a6b8a68b1215dda02fcdd3604cc003132df335e411895955ae19a26fc9c',
         'target': '.cargo/shared-target',
-        'not_after': '2026-12-23T00:00:00Z',
+        'not_after': '2026-12-27T00:00:00Z',
         'max_ttl_s': 3600,
     },
 }
