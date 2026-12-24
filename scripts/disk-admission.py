@@ -1161,16 +1161,20 @@ def external_reservations_of(resdir, label, target):
             continue
         record, why = read_small_json_file(os.path.join(resdir, name))
         gib = record.get('gib') if record else None
-        if why or type(gib) not in (int, float) or not math.isfinite(gib) or gib <= 0 or not isinstance(record.get('id'), str):
+        try:
+            charge = math.ceil(gib * GIB) if type(gib) in (int, float) and math.isfinite(gib) and gib > 0 else None   # round UP: never under-count a hold
+        except (OverflowError, ValueError):
+            charge = None
+        if why or charge is None or not isinstance(record.get('id'), str):
             return None, 0, 0, 'external reservation %s is not a readable reservation' % name
         if record['id'] + '.res' != name:
             return None, 0, 0, 'external reservation %s does not match its own id' % name
         if record['id'] == label:
             if record.get('target') != target:
                 return None, 0, 0, 'the external reservation of %s binds another target' % label
-            own = int(gib * GIB)
+            own = charge
         else:
-            others_bytes += int(gib * GIB)
+            others_bytes += charge
             others_jobs += 1
     if own is None:
         return None, 0, 0, 'no external reservation exists for %s' % label

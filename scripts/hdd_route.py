@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Per-job external-target route (CANDIDATE, scratch, NOT installed, no grant authority, does not change any live gate).
+"""Per-job external-target route (opt-in, NOT installed, no grant authority, does not change any live gate). It is the SUPPORTED WRITER of the
+external reservation that scripts/disk-admission.py reads and binds to the job (`hdd_route.py reserve ... ; heavy-run --external-proof ... ; hdd_route.py release`).
 
 route(job) either returns a plan that builds into a verified external volume or REFUSES. There is no internal fallback: every failure path
 returns REFUSE with a reason and leaves nothing reserved. The internal SSD is still charged by the unchanged live admission (heavy-run);
@@ -24,10 +25,10 @@ def decide(job, snap, held, policy=None, now=None):
     if free - held['gib'] - job['ext_charge_gib'] < p['ext_floor_gib']: return ('REFUSE', 'external-floor')
     return ('ALLOW', 'ok')
 
-def reserve(dirpath, job_id, gib, target=None):
+def reserve(dirpath, job_id, gib, target=None, pid=None):
     os.makedirs(dirpath, exist_ok=True); path = os.path.join(dirpath, job_id + '.res')
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)  # raises if the same job id already holds one
-    with os.fdopen(fd, 'w') as f: json.dump({'id': job_id, 'gib': gib, 'pid': os.getpid(), 'ts': time.time(), 'target': target}, f)
+    with os.fdopen(fd, 'w') as f: json.dump({'id': job_id, 'gib': gib, 'pid': pid if pid is not None else os.getpid(), 'ts': time.time(), 'target': target}, f)
     return path
 
 def held(dirpath):
@@ -36,8 +37,10 @@ def held(dirpath):
         if n.endswith('.res'):
             try:
                 with open(os.path.join(dirpath, n)) as f: d = json.load(f)
-            except Exception: return {'jobs': 10**6, 'gib': 10**6}  # unreadable reservation: fail closed
-            j += 1; g += d['gib']
+                gib = d['gib']
+                if type(gib) not in (int, float) or not gib == gib or gib in (float('inf'), float('-inf')) or gib <= 0: raise ValueError('gib')
+            except Exception: return {'jobs': 10**6, 'gib': 10**6}  # unreadable or malformed reservation: fail closed
+            j += 1; g += gib
     return {'jobs': j, 'gib': g}
 
 def release(path):
@@ -51,7 +54,7 @@ def route(job, snap, resdir, policy=None, now=None):
         fcntl.flock(lk, fcntl.LOCK_EX)
         v, why = decide(job, snap, held(resdir), policy, now)
         if v != 'ALLOW': return {'verdict': v, 'reason': why, 'target': None, 'reservation': None}
-        try: res = reserve(resdir, job['id'], job['ext_charge_gib'], os.path.join(snap['mountpoint'], job['target_rel']))
+        try: res = reserve(resdir, job['id'], job['ext_charge_gib'], os.path.join(snap['mountpoint'], job['target_rel']), job.get('owner_pid'))
         except FileExistsError: return {'verdict': 'REFUSE', 'reason': 'duplicate-job-id', 'target': None, 'reservation': None}
     return {'verdict': 'ALLOW', 'reason': 'ok', 'target': os.path.join(snap['mountpoint'], job['target_rel']), 'reservation': res}
 
@@ -91,3 +94,64 @@ def _alive(pid):
     except ProcessLookupError: return False
     except PermissionError: return True
     return True
+
+
+def _load_da():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('disk_admission', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'disk-admission.py'))
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module); return module
+
+def _enrolment(da, path):
+    doc, why = da.read_small_json_file(path)
+    if why: return None, 'enrolment ' + why
+    mount, res, uuid = doc.get('mount'), doc.get('reservations'), doc.get('uuid')
+    if not (isinstance(mount, str) and isinstance(res, str) and isinstance(uuid, str) and os.path.isabs(mount) and os.path.isabs(res)): return None, 'enrolment is incomplete'
+    mount, res = os.path.realpath(mount), os.path.realpath(res)
+    if not (res.startswith(mount.rstrip('/') + '/')): return None, 'enrolment reservation directory is not inside the volume'
+    return dict(mount=mount, resdir=res, uuid=uuid), None
+
+def main(argv=None, da=None, out=None):
+    """CLI: reserve | release | reap. Prints one JSON line. Exit 0 ALLOW/ok, 3 QUEUE (cap reached, retry later), 2 REFUSE."""
+    import argparse
+    out = out or sys.stdout
+    ap = argparse.ArgumentParser(prog='hdd_route.py', allow_abbrev=False); sub = ap.add_subparsers(dest='cmd', required=True)
+    r = sub.add_parser('reserve', allow_abbrev=False)
+    r.add_argument('--enrolment', required=True); r.add_argument('--label', required=True); r.add_argument('--target', required=True)
+    r.add_argument('--gib', type=float, required=True); r.add_argument('--owner-pid', type=int, required=True); r.add_argument('--proof-out', required=True)
+    d = sub.add_parser('release', allow_abbrev=False); d.add_argument('--enrolment', required=True); d.add_argument('--label', required=True); d.add_argument('--proof')
+    q = sub.add_parser('reap', allow_abbrev=False); q.add_argument('--enrolment', required=True)
+    args = ap.parse_args(argv); da = da or _load_da()
+    def say(code, **kw): out.write(json.dumps(kw, sort_keys=True) + '\n'); return code
+    enrol, why = _enrolment(da, args.enrolment)
+    if why: return say(2, verdict='REFUSE', reason=why)
+    if args.cmd == 'reap': return say(0, verdict='OK', reaped=reap(enrol['resdir']))
+    if not da.LABEL_RE.fullmatch(args.label): return say(2, verdict='REFUSE', reason='invalid-label')
+    if args.cmd == 'release':
+        path = os.path.join(enrol['resdir'], args.label + '.res'); doc, w = da.read_small_json_file(path)
+        if w or doc.get('id') != args.label: return say(2, verdict='REFUSE', reason='no-own-reservation')
+        release(path)
+        if args.proof and os.path.isfile(args.proof) and not os.path.islink(args.proof): os.unlink(args.proof)
+        return say(0, verdict='OK', released=args.label)
+    # reserve
+    if not (args.gib == args.gib and 0 < args.gib < 10**6) or args.owner_pid <= 0 or not _alive(args.owner_pid): return say(2, verdict='REFUSE', reason='invalid-gib-or-owner')
+    target = args.target
+    if not os.path.isabs(target) or os.path.realpath(target) != target: return say(2, verdict='REFUSE', reason='target-not-canonical')
+    cur = da.external_uuid_of(enrol['mount'])
+    if cur is None or cur.lower() != enrol['uuid'].lower(): return say(2, verdict='REFUSE', reason='volume-not-mounted-or-changed')
+    free = da.external_capacity_of(target)
+    snap = dict(mounted=True, dev=da.external_dev_of(target), expect_dev=da.external_dev_of(enrol['mount']), internal_dev=da.external_dev_of('/System/Volumes/Data'),
+                free_gib=None if free is None else free / GIB, ts=time.time(), mountpoint=enrol['mount'])
+    job = dict(id=args.label, cls='external', ext_charge_gib=args.gib, target_rel=os.path.relpath(target, enrol['mount']), owner_pid=args.owner_pid)
+    res = route(job, snap, enrol['resdir'])
+    if res['verdict'] != 'ALLOW' or res['target'] != target: 
+        if res['verdict'] == 'ALLOW': release(res['reservation'])
+        return say(3 if res['verdict'] == 'QUEUE' else 2, verdict=res['verdict'] if res['target'] in (None, target) else 'REFUSE', reason=res['reason'] if res['target'] in (None, target) else 'target-mismatch')
+    try:
+        fd = os.open(args.proof_out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w') as f: json.dump({'target': target, 'uuid': enrol['uuid'], 'ts': time.time()}, f)
+    except OSError:
+        release(res['reservation']); return say(2, verdict='REFUSE', reason='proof-not-written')
+    return say(0, verdict='ALLOW', reason='ok', target=target, reservation=res['reservation'], proof=args.proof_out)
+
+if __name__ == '__main__':
+    sys.exit(main())
