@@ -53,7 +53,8 @@ def _lock_file(resdir, timeout_s=10.0):
     """Open and exclusively flock `<resdir>/.lock`, retrying non-blocking for at most timeout_s; raises LockTimeout. Caller closes the file."""
     import fcntl
     os.makedirs(resdir, exist_ok=True)
-    lk = open(os.path.join(resdir, '.lock'), 'a'); end = time.monotonic() + timeout_s
+    # O_NOFOLLOW: a symlinked `.lock` refuses instead of being followed to (or created at) another path.
+    lk = os.fdopen(os.open(os.path.join(resdir, '.lock'), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600), 'a'); end = time.monotonic() + timeout_s
     while True:
         try:
             fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB); return lk
@@ -66,6 +67,7 @@ def route(job, snap, resdir, policy=None, now=None):
     """Decide and reserve under one exclusive flock, so racing jobs are serialised and the cap and floor are exact (no timestamp ranking)."""
     try: lk = _lock_file(resdir)
     except LockTimeout: return {'verdict': 'QUEUE', 'reason': 'reservation-lock-busy', 'target': None, 'reservation': None}
+    except OSError: return {'verdict': 'REFUSE', 'reason': 'reservation-lock-unusable', 'target': None, 'reservation': None}
     with lk:
         v, why = decide(job, snap, held(resdir), policy, now)
         if v != 'ALLOW': return {'verdict': v, 'reason': why, 'target': None, 'reservation': None}
@@ -146,7 +148,10 @@ def main(argv=None, da=None, out=None):
     def say(code, **kw): out.write(json.dumps(kw, sort_keys=True) + '\n'); return code
     enrol, why = _enrolment(da, args.enrolment)
     if why: return say(2, verdict='REFUSE', reason=why)
-    if args.cmd == 'reap': return say(0, verdict='OK', reaped=reap(enrol['resdir']))
+    if args.cmd == 'reap':
+        try: return say(0, verdict='OK', reaped=reap(enrol['resdir']))
+        except LockTimeout: return say(3, verdict='QUEUE', reason='reservation-lock-busy')
+        except OSError: return say(2, verdict='REFUSE', reason='reservation-lock-unusable')
     if not da.LABEL_RE.fullmatch(args.label): return say(2, verdict='REFUSE', reason='invalid-label')
     if args.cmd == 'release':
         path = os.path.join(enrol['resdir'], args.label + '.res'); doc, w = da.read_small_json_file(path)
@@ -154,7 +159,12 @@ def main(argv=None, da=None, out=None):
         if doc.get('pid') != args.owner_pid and _alive(doc.get('pid')): return say(2, verdict='REFUSE', reason='not-the-owner')   # only the owner, or anyone once the owner is gone
         try: lk = _lock_file(enrol['resdir'])
         except LockTimeout: return say(3, verdict='QUEUE', reason='reservation-lock-busy')
-        with lk: release(path)
+        except OSError: return say(2, verdict='REFUSE', reason='reservation-lock-unusable')
+        with lk:
+            doc, w = da.read_small_json_file(path)      # re-read under the lock: the hold may have been reaped and re-reserved since the first read
+            if w or doc.get('id') != args.label: return say(2, verdict='REFUSE', reason='no-own-reservation')
+            if doc.get('pid') != args.owner_pid and _alive(doc.get('pid')): return say(2, verdict='REFUSE', reason='not-the-owner')
+            release(path)
         return say(0, verdict='OK', released=args.label)
     # reserve
     if not (args.gib == args.gib and 0 < args.gib < 10**6) or args.owner_pid <= 0 or not _alive(args.owner_pid): return say(2, verdict='REFUSE', reason='invalid-gib-or-owner')
