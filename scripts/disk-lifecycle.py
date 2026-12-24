@@ -279,22 +279,74 @@ def parse_outcome(code, out):
 def new_wake(previous, free, now, edge):
     """The wake to remember when a regrowth edge lands on a tick that cannot act (the host is busy), else None. `previous` is the
     (free_bytes, ts) reference sample the edge was measured against. Without this the next tick compares against the sample this tick just
-    appended, the edge is gone, and a 24 h yield backoff then holds although the documented behaviour is to resume once the host is idle."""
-    if not edge or previous is None:
+    appended, the edge is gone, and a 24 h yield backoff then holds although the documented behaviour is to resume once the host is idle.
+    An inconsistent edge (negative free space, or a fall below REGROWTH_DROP) is never remembered."""
+    if not edge or previous is None or not _finite(free) or free < 0 or not _finite(previous[0]) or previous[0] - free < REGROWTH_DROP:
         return None
     return {'ts': int(now), 'peak_bytes': previous[0], 'free_bytes': free}
 
 
 def wake_valid(wake, free, now):
-    """True while a remembered wake still stands: it is well formed, no older than REGROWTH_WINDOW_S (bounded freshness, not extended by
-    repeated deferrals), not dated in the future, and free space is still at least REGROWTH_DROP below the peak it fell from. Once free space has
-    recovered above that, the wake is over for good (the caller drops it so a later slow fall cannot revive it)."""
+    """True while a remembered wake still stands on its own terms: well formed, a real edge (non-negative original free space that fell at least
+    REGROWTH_DROP below the peak), no older than REGROWTH_WINDOW_S (bounded freshness, not extended by repeated deferrals), not dated in the
+    future, and free space is still at least REGROWTH_DROP below that peak. Recovery seen in between is a separate check (recovered_since)."""
     if not isinstance(wake, dict) or not _finite(free) or not _finite(now) or free < 0:
         return False
-    ts, peak = wake.get('ts'), wake.get('peak_bytes')
-    if not (_finite(ts) and ts > 0 and _finite(peak) and peak >= 0 and _finite(wake.get('free_bytes'))):
+    ts, peak, original = wake.get('ts'), wake.get('peak_bytes'), wake.get('free_bytes')
+    if not (_finite(ts) and ts > 0 and _finite(peak) and peak >= 0 and _finite(original) and original >= 0):
         return False
+    if peak - original < REGROWTH_DROP:
+        return False   # an impossible stored edge: it never fell far enough to be one
     return 0 <= now - ts <= REGROWTH_WINDOW_S and peak - free >= REGROWTH_DROP
+
+
+def recovered_since(wake, samples):
+    """True when any df sample taken after the wake's own tick shows free space back within REGROWTH_DROP of the peak it fell from. Read from the
+    samples (appended on every tick, healthy ones included) so that a wake which could not be cleared on disk still cannot be replayed."""
+    ts, peak = wake['ts'], wake['peak_bytes']
+    return any(sample_ts > ts and peak - sample_free < REGROWTH_DROP for sample_ts, sample_free in samples)
+
+
+def read_samples_since(state_dir, since_ts):
+    """[(ts, free_bytes)] of the well-formed samples newer than `since_ts` in the last 16 KiB of samples.jsonl. Never raises."""
+    try:
+        with open(os.path.join(state_dir, 'samples.jsonl'), 'rb') as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 16384))
+            lines = handle.read().decode('utf-8', 'replace').splitlines()
+    except OSError:
+        return []
+    found = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(record, dict) and _finite(record.get('ts')) and _finite(record.get('free_bytes')) and record['ts'] > since_ts:
+            found.append((record['ts'], record['free_bytes']))
+    return found
+
+
+def wake_standing(state_dir, wake, free, now):
+    """The wake counts now: valid on its own terms and no recovery sample since it was stored."""
+    return wake_valid(wake, free, now) and not recovered_since(wake, read_samples_since(state_dir, wake['ts']))
+
+
+def settle_wake(state_dir, free, now):
+    """Best effort, for ticks that never act (ok and watch tiers): drop a stored wake that has expired, recovered or is malformed. Correctness does
+    not depend on this write succeeding, because recovery is also read from the samples."""
+    try:
+        state = read_state(state_dir, now)
+    except (StateCorrupt, OSError):
+        return
+    wake = state.get('wake')
+    if wake is None or wake_standing(state_dir, wake, free, now):
+        return
+    state.pop('wake', None)
+    try:
+        write_state(state_dir, state)
+    except OSError:
+        pass
 
 
 def empty_target_skip(state, home, free, now, regrowing=False):
@@ -350,6 +402,8 @@ def tick(dry_run=False, environ=None, isolated=None):
         if not dry_run:
             append_sample(state_dir, {'ts': int(now), 'free_bytes': free, 'tier': tier})
         if tier in ('ok', 'watch'):
+            if not dry_run:
+                settle_wake(state_dir, free, now)   # a recovery seen on a healthy tick ends the wake before any later fall can reuse it
             if in_worktree and not dry_run:
                 note_warning(state_dir, now)
             return 0, report
@@ -359,7 +413,7 @@ def tick(dry_run=False, environ=None, isolated=None):
             return 3, dict(report, action='state-corrupt', reason=str(exc))
         edge = regrowing
         wake = state.get('wake')
-        woken = wake_valid(wake, free, now)
+        woken = wake_standing(state_dir, wake, free, now)
         if wake is not None and not woken and not dry_run:
             state.pop('wake', None)   # expired, recovered or malformed: drop it so it cannot revive on a later slow fall
             try:
@@ -375,12 +429,14 @@ def tick(dry_run=False, environ=None, isolated=None):
             return 0, dict(report, action='skip-empty', reason=skip)   # no attempt recorded; the next tick re-checks by itself
         busy = host_busy(hooks) if free >= EMERGENCY_AT else None
         if busy:
-            if edge and not dry_run:
-                state['wake'] = new_wake(previous, free, now, edge)   # a fresh edge on a deferral is remembered, not lost
+            fresh = new_wake(previous, free, now, edge) if not dry_run else None
+            if fresh is not None:
+                state['wake'] = fresh   # a fresh edge on a deferral is remembered, not lost
                 try:
                     write_state(state_dir, state)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    # Not swallowed: the edge is lost, so say so and exit 5 (nothing was run; the exit code is the existing state-write failure).
+                    return 5, dict(report, action='deferred-busy', reason=busy, warning='wake-not-saved: %s' % type(exc).__name__)
             return 0, dict(report, action='deferred-busy', reason=busy)   # no attempt recorded: the next tick re-checks and resumes by itself
         argv = action_argv(canonical, home, hooks)
         if dry_run:
