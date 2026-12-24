@@ -261,4 +261,26 @@ class ReleaseSafety(Writer):
             with unittest.mock.patch.object(R, '_lock_file', side_effect=R.LockTimeout('busy')):
                 (code, doc), _ = self.reserve('a'); self.assertEqual((code, doc['reason']), (3, 'reservation-lock-busy'))
 
+class LockHardening(Writer):
+    def test_a_symlinked_lock_file_refuses(self):
+        target = Path(self.temp.name) / 'elsewhere.lock'; os.symlink(target, Path(self.res) / '.lock')
+        (code, doc), _ = self.reserve('a')
+        self.assertEqual((code, doc['reason']), (2, 'reservation-lock-unusable')); self.assertFalse(target.exists()); self.assertEqual(R.held(self.res)['jobs'], 0)
+        self.assertEqual(self.cli('reap', '--enrolment', str(self.enrol))[0], 2)
+    def test_reap_reports_a_busy_lock_as_queue(self):
+        with unittest.mock.patch.object(R, '_lock_file', side_effect=R.LockTimeout('busy')):
+            code, doc = self.cli('reap', '--enrolment', str(self.enrol)); self.assertEqual((code, doc['reason']), (3, 'reservation-lock-busy'))
+    def test_release_rechecks_the_owner_under_the_lock(self):
+        dead = Path(self.res) / 'ext-q.res'; dead.write_text(json.dumps(dict(id='ext-q', gib=5, pid=2 ** 22 - 17, ts=1, target=self.target('q'))))
+        real = R._lock_file
+        def swap(resdir, timeout_s=10.0):
+            lk = real(resdir, timeout_s); dead.write_text(json.dumps(dict(id='ext-q', gib=5, pid=os.getpid() + 0, ts=2, target=self.target('q'))))   # re-reserved by a live owner after the first read
+            return lk
+        other = subprocess.Popen(['/bin/sleep', '60']); self.holders.append(other)
+        def swap2(resdir, timeout_s=10.0):
+            lk = real(resdir, timeout_s); dead.write_text(json.dumps(dict(id='ext-q', gib=5, pid=other.pid, ts=2, target=self.target('q')))); return lk
+        with unittest.mock.patch.object(R, '_lock_file', swap2):
+            code, doc = self.cli('release', '--enrolment', str(self.enrol), '--label', 'ext-q', '--owner-pid', str(os.getpid()))
+        self.assertEqual((code, doc['reason']), (2, 'not-the-owner')); self.assertTrue(dead.exists())
+
 if __name__ == '__main__': unittest.main(verbosity=0)
