@@ -198,6 +198,25 @@ class Observer(unittest.TestCase):
         os.chmod(corrupt, 0o600)
         self.assertEqual(self.observe(directory, 3 * DAY), {'id': 'horo2679-standing-2026-12', 'state': 'expiring', 'unreadable': 2})
 
+    def test_a_marker_with_an_unorderable_started_is_counted_and_never_breaks_the_comparison(self):
+        for bad in (123, ['x'], {'a': 1}, True, 'yesterday', '2026-12-20'):
+            directory = fresh(); write_marker(directory)                                              # the readable, expiring marker
+            write_marker(directory, dict(STANDING, authorization_id='weird', started=bad))              # truthy but not an orderable timestamp
+            got = self.observe(directory, 3 * DAY)
+            self.assertEqual(got, {'id': 'horo2679-standing-2026-12', 'state': 'expiring', 'unreadable': 1}, bad)
+            self.assertTrue(so.valid_fingerprint({'reclaim': got}))
+
+    def test_a_directory_whose_only_marker_has_an_unorderable_started_gives_none_with_a_count(self):
+        directory = fresh(); write_marker(directory, dict(STANDING, started=777))
+        self.assertEqual(self.observe(directory, 3 * DAY), {'id': '', 'state': 'none', 'unreadable': 1})
+
+    def test_a_full_run_still_reports_the_readable_markers_expiry_beside_an_unorderable_one(self):
+        h = Harness(self, ahead=3 * DAY)
+        write_marker(h.directory, dict(STANDING, authorization_id='weird', started=['x']))
+        first = h.run()
+        self.assertIn(EXPIRING, first); self.assertIn('reclaim marker file(s) unreadable (1)', first)
+        self.assertEqual((h.run(), h.run()), ('NO_CHANGE', 'NO_CHANGE'))
+
     def test_only_unreadable_markers_give_none_with_a_count(self):
         directory = fresh(); path = os.path.join(directory, 'target-reclaim-consumed-X.json')
         with open(path, 'w') as f: f.write('[]')
