@@ -121,7 +121,7 @@ class Lifecycle(Case):
         a = self.args(); rc, calls, err = self.run_ext(a, [dict(rc=64, pre=True), dict(rc=64, pre=True)]); self.assertEqual(rc, 64); self.assertEqual(len(calls), 2)
     def test_unchanged_warm_target_is_a_neutral_note_not_output_and_not_the_warning(self):
         a = self.args(); route, _ = self.run_default(a); target = route['plan']['target']; os.makedirs(os.path.join(target, 'debug', 'deps'))
-        route['plan']['baseline'] = E.signature(target); calls = []
+        route['plan']['baseline'], route['plan']['baseline_complete'] = E.signature(target); calls = []
         def fake(args, env): args.prestart_failure = False; return 0
         err = io.StringIO()
         with unittest.mock.patch.object(hr, 'admitted', fake), contextlib.redirect_stderr(err):

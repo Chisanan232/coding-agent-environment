@@ -1,6 +1,6 @@
 """Default external routing (SPE-217): eligibility, reservation lifecycle through the supported writer, proof refresh, mount-loss pause and
 resume, rollback switches. Fresh directories under tempfile; nothing is removed by this test (each run's directory is kept for inspection)."""
-import importlib.util, io, json, os, signal, sys, tempfile, types, unittest
+import importlib.util, io, json, os, signal, sys, tempfile, time, types, unittest, unittest.mock
 H = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, H + '/scripts')
 import external_default as E
 import hdd_route as R
@@ -153,21 +153,21 @@ class DecisionLog(unittest.TestCase):
     def test_routed_job_is_recorded_without_command_or_path(self):
         e, log, p, why = self.run_begin('dlr', command=('cargo', 'build', '-p', 'uniquepkgname'))
         self.assertIsNotNone(p, why); rows = self.lines(log); self.assertEqual(len(rows), 1)
-        self.assertEqual((rows[0]['routed'], rows[0]['reason'], rows[0]['label'], rows[0]['class']), (True, None, 'job-dlr', 'build-crate'))
-        text = open(log).read(); self.assertNotIn('uniquepkgname', text); self.assertNotIn(e.root, text); self.assertEqual(len(rows[0]['target_sha']), 16)
+        self.assertEqual((rows[0]['routed'], rows[0]['reason_code'], rows[0]['label_id'], rows[0]['class']), (True, None, E.opaque_id('job-dlr'), 'build-crate')); self.assertNotIn('label', rows[0]); self.assertNotIn('reason', rows[0])
+        text = open(log).read(); self.assertNotIn('uniquepkgname', text); self.assertNotIn(e.root, text); self.assertEqual(len(rows[0]['target_id']), 16)
         self.assertEqual(os.stat(log).st_mode & 0o777, 0o600); E.release_plan(p, R)
     def test_ineligible_job_records_the_reason(self):
         e, log, p, why = self.run_begin('dli', command=('python3', 'check.py'))
-        self.assertIsNone(p); rows = self.lines(log); self.assertEqual(len(rows), 1); self.assertFalse(rows[0]['routed']); self.assertEqual(rows[0]['reason'], why)
+        self.assertIsNone(p); rows = self.lines(log); self.assertEqual(len(rows), 1); self.assertFalse(rows[0]['routed']); self.assertEqual(rows[0]['reason_code'], 'ineligible-command'); self.assertNotIn(why, open(log).read())
     def test_protected_target_records_the_reason(self):
         e = Env('dlp'); log = os.path.join(e.root, 'd.jsonl'); orig = os.path.join(e.root, 'private-target-x', 'target')
         p, why = E.begin(['cargo', 'build'], 'build-crate', e.enrol, orig, 'j', os.getpid(), 10 * G, e.da, env={E.DECISIONS_ENV: log}, host=('darwin', 'arm64'), hdd_route=R, wait_s=0)
-        self.assertIsNone(p); self.assertIn('protected', self.lines(log)[0]['reason'])
+        self.assertIsNone(p); self.assertEqual(self.lines(log)[0]['reason_code'], 'protected-target')
     def test_absent_volume_timeout_is_recorded_once(self):
         e = Env('dla'); e.da.external_uuid_of = lambda path: None; log = os.path.join(e.root, 'd.jsonl')
         p, why = E.begin(['cargo', 'build'], 'build-crate', e.enrol, e.orig, 'j', os.getpid(), 10 * G, e.da, env={E.DECISIONS_ENV: log}, host=('darwin', 'arm64'), hdd_route=R,
                          wait_s=0, poll_s=1, notify=lambda m: None)
-        self.assertTrue(why.startswith('pending-timeout')); rows = self.lines(log); self.assertEqual(len(rows), 1); self.assertTrue(rows[0]['reason'].startswith('pending-timeout'))
+        self.assertTrue(why.startswith('pending-timeout')); rows = self.lines(log); self.assertEqual(len(rows), 1); self.assertEqual(rows[0]['reason_code'], 'pending-timeout')
     def test_unwritable_or_symlinked_log_never_raises_or_follows(self):
         e = Env('dlu'); target = os.path.join(e.root, 'victim'); open(target, 'w').write('keep'); link = os.path.join(e.root, 'link.jsonl'); os.symlink(target, link)
         E.record_decision('j', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: link}); self.assertEqual(open(target).read(), 'keep')
@@ -183,7 +183,31 @@ class DecisionLog(unittest.TestCase):
         try:
             for i in range(200): E.record_decision('job%d' % i, 'build-crate', False, 'r' * 50, e.orig, env)
         finally: E.DECISIONS_MAX_BYTES = old
-        size = os.path.getsize(log); self.assertLess(size, 2000 + 400); self.assertGreater(size, 0); self.assertTrue(all(json.loads(l) for l in open(log)))
+        size = os.path.getsize(log); self.assertLessEqual(size, 2000); self.assertGreater(size, 0); self.assertTrue(all(json.loads(l) for l in open(log)))
+    def test_the_serialised_line_never_pushes_the_log_over_the_cap(self):
+        e = Env('dlc'); log = os.path.join(e.root, 'd.jsonl'); open(log, 'wb').write(b'x' * (E.DECISIONS_MAX_BYTES - 1))   # one byte below the cap
+        E.record_decision('job', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: log}); self.assertEqual(os.path.getsize(log), E.DECISIONS_MAX_BYTES - 1)
+        open(log, 'wb').write(b'x' * (E.DECISIONS_MAX_BYTES - 10**4)); E.record_decision('job', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: log})
+        self.assertGreater(os.path.getsize(log), E.DECISIONS_MAX_BYTES - 10**4); self.assertLessEqual(os.path.getsize(log), E.DECISIONS_MAX_BYTES)
+    def test_a_writer_that_cannot_take_the_lock_skips_and_never_waits(self):
+        import fcntl
+        e = Env('dll'); log = os.path.join(e.root, 'd.jsonl'); holder = os.open(log, os.O_WRONLY | os.O_CREAT, 0o600); fcntl.flock(holder, fcntl.LOCK_EX)
+        try:
+            started = time.time(); E.record_decision('job', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: log}); self.assertLess(time.time() - started, 2)
+        finally: os.close(holder)
+        self.assertEqual(os.path.getsize(log), 0)
+    def test_records_carry_only_codes_and_opaque_ids_never_raw_caller_strings(self):
+        e = Env('dlo'); log = os.path.join(e.root, 'd.jsonl'); env = {E.DECISIONS_ENV: log}
+        E.record_decision('label with /Users/someone/secret path', 'weird-class', False, 'no usable enrolment (/Users/someone/enrol.json)', '/Users/someone/proj/target', env)
+        E.record_decision('x', 'build-crate', False, 'something never seen before /Users/x', e.orig, env)
+        rows = self.lines(log); text = open(log).read(); self.assertNotIn('someone', text); self.assertNotIn('/Users', text)
+        self.assertEqual((rows[0]['class'], rows[0]['reason_code']), ('other', 'enrolment-unusable')); self.assertEqual(rows[1]['reason_code'], 'other')
+        self.assertTrue(all(len(r['label_id']) == 16 and (r['target_id'] is None or len(r['target_id']) == 16) for r in rows))
+        self.assertTrue(all(set(r) == {'kind', 'label_id', 'class', 'routed', 'reason_code', 'target_id', 'ts'} for r in rows))
+    def test_every_known_reason_maps_to_a_stable_code(self):
+        for why, code in (('external routing is M3 (darwin arm64) only', 'not-m3'), ('class x is not offered', 'class-not-offered'), ('volume-absent: gone', 'volume-absent'),
+                          ('external reservation REFUSE: floor', 'reservation-refused'), ('the script contains a backslash', 'ineligible-command'), ('enrolment is disabled', 'enrolment-disabled')):
+            self.assertEqual(E.reason_code(why), code, why)
     def test_log_is_bounded(self):
         e = Env('dlb'); log = os.path.join(e.root, 'd.jsonl'); open(log, 'w').write('x' * E.DECISIONS_MAX_BYTES)
         E.record_decision('j', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: log}); self.assertEqual(os.path.getsize(log), E.DECISIONS_MAX_BYTES)
@@ -200,10 +224,10 @@ class Observation(unittest.TestCase):
         self.assertEqual(E.observation(q), 'unknown'); self.assertFalse(E.honoured(q))
     def test_a_write_after_the_baseline_is_observed(self):
         e, q, deps = self.warm('obs2'); open(os.path.join(deps, 'libnew.rlib'), 'w').close(); st = os.stat(deps); os.utime(deps, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
-        self.assertEqual(E.observation(q), 'observed'); self.assertTrue(E.honoured(q))
+        self.assertEqual(E.observation(q), 'changed'); self.assertTrue(E.honoured(q))
     def test_output_into_an_empty_target_is_observed_and_nothing_is_none(self):
-        e = Env('obs3'); p, _ = e.plan(); self.assertEqual(p['baseline'], {}); self.assertEqual(E.observation(p), 'none')
-        os.makedirs(os.path.join(p['target'], 'debug')); self.assertEqual(E.observation(p), 'observed')
+        e = Env('obs3'); p, _ = e.plan(); self.assertEqual((p['baseline'], p['baseline_complete']), ({}, True)); self.assertEqual(E.observation(p), 'none')
+        os.makedirs(os.path.join(p['target'], 'debug')); self.assertEqual(E.observation(p), 'changed')
     def test_cargo_lock_files_alone_are_not_output(self):
         e, q, deps = self.warm('obs4'); open(os.path.join(q['target'], 'debug', '.cargo-lock'), 'w').close(); open(os.path.join(q['target'], '.cargo-lock'), 'w').close()
         self.assertEqual(E.observation(q), 'unknown')
@@ -211,13 +235,54 @@ class Observation(unittest.TestCase):
         e, q, deps = self.warm('obs5'); q.pop('baseline'); self.assertEqual(E.observation(q), 'unknown')
     def test_signature_is_shallow_and_bounded(self):
         e, q, deps = self.warm('obs6'); os.makedirs(os.path.join(deps, 'deep', 'er'))
-        sig = E.signature(q['target']); self.assertTrue(all(k.count('/') <= 1 for k in sig), sig)
+        sig, complete = E.signature(q['target']); self.assertTrue(complete); self.assertTrue(all(k.count('/') <= 1 for k in sig), sig)
         big = os.path.join(e.root, 'big'); os.makedirs(os.path.join(big, 'debug'))
         for i in range(E._SIG_MAX + 50): os.makedirs(os.path.join(big, 'debug', 'd%d' % i))
-        self.assertLessEqual(len(E.signature(big)), E._SIG_MAX)
+        sig_big, complete_big = E.signature(big); self.assertLessEqual(len(sig_big), E._SIG_MAX); self.assertFalse(complete_big)
+    def test_an_unreadable_baseline_is_unknown_never_changed(self):
+        e, q, deps = self.warm('obs8'); real = os.scandir
+        def fail_once(path):
+            raise PermissionError(13, 'denied')
+        with unittest.mock.patch.object(E.os, 'scandir', fail_once):
+            sig, complete = E.signature(q['target']); self.assertFalse(complete)
+        q['baseline'], q['baseline_complete'] = sig, complete                       # an incomplete baseline, then a perfectly readable target
+        self.assertEqual(E.observation(q), 'unknown'); self.assertFalse(E.honoured(q))
+        q['baseline'], q['baseline_complete'] = {}, False; self.assertEqual(E.observation(q), 'unknown')   # not even an empty-looking baseline counts when it was incomplete
+    def test_an_unreadable_current_sample_is_unknown(self):
+        e, q, deps = self.warm('obs9')
+        with unittest.mock.patch.object(E.os, 'scandir', side_effect=PermissionError(13, 'denied')):
+            self.assertEqual(E.observation(q), 'unknown')
+    def test_a_removal_only_delta_is_unknown(self):
+        e, q, deps = self.warm('obs10'); open(os.path.join(q['target'], 'stray.txt'), 'w').close()
+        q['baseline'], q['baseline_complete'] = E.signature(q['target'])
+        os.remove(os.path.join(q['target'], 'stray.txt')); os.rmdir(os.path.join(q['target'], 'debug', '.fingerprint'))      # entries gone; nothing new, nothing changed
+        self.assertEqual(E.observation(q), 'unknown'); self.assertFalse(E.honoured(q))
+    def test_a_removal_inside_a_tracked_subdirectory_is_a_known_limit_it_moves_that_mtime(self):
+        e, q, deps = self.warm('obs10b'); os.remove(os.path.join(deps, 'libold.rlib')); st = os.stat(deps); os.utime(deps, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+        self.assertEqual(E.observation(q), 'changed')   # documented: a shallow signature cannot tell an addition from a removal inside deps/, .fingerprint/ or incremental/
+    def test_only_a_new_or_changed_current_entry_is_positive(self):
+        e, q, deps = self.warm('obs11'); os.makedirs(os.path.join(q['target'], 'release')); self.assertEqual(E.observation(q), 'changed')
+    def test_a_missing_target_is_a_complete_empty_sample(self):
+        self.assertEqual(E.signature(os.path.join(tempfile.mkdtemp(prefix='sigmissing-', dir=BASE), 'nope')), ({}, True))
+    def test_enumeration_stops_at_the_bound_instead_of_scanning_everything(self):
+        e, q, deps = self.warm('obs12'); big = os.path.join(e.root, 'big2'); os.makedirs(os.path.join(big, 'debug'))
+        for i in range(E._SIG_MAX * 2): os.makedirs(os.path.join(big, 'debug', 'd%d' % i))
+        seen = []; real = os.scandir
+        class Counting:
+            def __init__(self, it): self.it = it
+            def __enter__(self): self.cm = self.it.__enter__(); return self
+            def __exit__(self, *a): return self.it.__exit__(*a)
+            def __iter__(self): return self
+            def __next__(self): entry = next(self.cm); seen.append(entry.name); return entry
+        with unittest.mock.patch.object(E.os, 'scandir', lambda path: Counting(real(path))):
+            sig, complete = E.signature(big)
+        self.assertFalse(complete); self.assertLessEqual(len(sig), E._SIG_MAX); self.assertLessEqual(len(seen), E._SIG_MAX + 2)   # stopped; did not read all 1024 children
+    def test_a_truncated_sample_on_either_side_is_unknown(self):
+        e, q, deps = self.warm('obs13'); os.makedirs(os.path.join(q['target'], 'release'))
+        q['baseline_complete'] = False; self.assertEqual(E.observation(q), 'unknown')
     def test_output_record_holds_only_the_observation(self):
         e, q, deps = self.warm('obs7'); log = os.path.join(e.root, 'o.jsonl'); E.record_output(q, 'unknown', {E.DECISIONS_ENV: log})
-        row = json.loads(open(log).read()); self.assertEqual((row['kind'], row['observation'], row['label']), ('output', 'unknown', 'job1')); self.assertNotIn(e.root, open(log).read())
+        row = json.loads(open(log).read()); self.assertEqual((row['kind'], row['observation'], row['label_id']), ('output', 'unknown', E.opaque_id('job1'))); self.assertNotIn('job1', open(log).read()); self.assertNotIn(e.root, open(log).read())
 
 class Watch(unittest.TestCase):
     def mk(self, e):
