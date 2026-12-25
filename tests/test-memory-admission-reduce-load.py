@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Reduce-load diagnostic of the memory gate (SPE-217): executable names and resident sizes from the one `ps` read the gate already does, never
-arguments, paths or user data; limited visibility is reported as limited, never as low usage; the verdict, reasons and state are unchanged by it.
+arguments, paths or user identities (names are host-derived executable basenames); limited visibility is reported as limited, never as low usage; the verdict, reasons and state are unchanged by it.
 Pure fixtures: no process is read, signalled or started, and nothing is written or deleted."""
 import importlib.util
 import os
