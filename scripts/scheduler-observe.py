@@ -48,7 +48,7 @@ MAX_JSON_BYTES = 4 << 20
 DEFAULT_TAIL_BYTES = 8 << 20
 LIVE_END = ("released", "expired", "cancelled")
 STALL_STEPS = ((3600, "1h"), (21600, "6h"), (86400, "24h"))     # a lasting stall is restated once per step, never per run
-STARTED = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")        # the marker's own timestamp shape; the ISO text then sorts chronologically
+STARTED = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")                  # the marker's own timestamp shape (used with fullmatch: no trailing newline)
 SAFE = re.compile(r"[^A-Za-z0-9 :,.;_#>()+-]")
 
 
@@ -172,6 +172,18 @@ def _reclaim_lib():
     return module
 
 
+def parse_started(value):
+    """The marker's `started` as UTC epoch seconds, or None unless the whole value is a real calendar timestamp (no trailing text, impossible dates refused)."""
+    import calendar
+    import time
+    if not (isinstance(value, str) and STARTED.fullmatch(value)):
+        return None
+    try:
+        return calendar.timegm(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ"))
+    except (ValueError, OverflowError):
+        return None
+
+
 def observe_reclaim_marker(directory, now=None):
     """State of the newest *readable* target-reclaim authorization marker (its own deadline, read-only): none | valid | expiring | expired, plus how many
     marker files cannot be read (corrupt or unsafe). An unreadable file never replaces a readable marker's state. Only the id, the state and the count
@@ -192,9 +204,9 @@ def observe_reclaim_marker(directory, now=None):
         if info["state"] in ("invalid", "unsafe"):
             unreadable += 1
             continue
-        key = info.get("started")
-        if not (isinstance(key, str) and STARTED.match(key)):
-            unreadable += 1                                # `apply` only needs a truthy `started`; an unorderable one cannot be ranked, so it is counted, never compared
+        key = parse_started(info.get("started"))
+        if key is None:
+            unreadable += 1                                # `apply` only needs a truthy `started`; one that is not a complete real timestamp cannot be ranked, so it is counted, never compared
             continue
         if newest is None or key > newest[0]:
             newest = (key, ident, info)
