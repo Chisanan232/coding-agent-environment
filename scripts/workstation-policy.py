@@ -271,8 +271,10 @@ MERGE_SCOPE_COMMANDS = ["gh pr merge 5", "gh pr merge 5 --repo o/r --merge --mat
 
 # Trusted ALLOW (SPE-118): the one allow rule that lets the validating runner merge without a prompt. The runner (structured args, exact head pin, evidence,
 # checks, audit) is the enforcement boundary; this rule only lets that one program start. It names no `gh` command, so none of the merge asks match it.
-TRUSTED_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-TRUSTED_RUNNER_RULE_RE = re.compile(r"Bash\((/[^ *()]+)/\.claude/bin/owner-merge-runner --repo (\*|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+) --pr \* --expect-head \* --review-evidence \*\)")
+# Same shape the runner itself accepts (owner-merge-runner REPO_RE): an alphanumeric owner, and a name that is not `.` or `..`.
+_TRUSTED_REPO_PATTERN = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.{1,2}\Z)[A-Za-z0-9._-]{1,100}"
+TRUSTED_REPO_RE = re.compile(_TRUSTED_REPO_PATTERN)
+TRUSTED_RUNNER_RULE_RE = re.compile(r"Bash\((/[^ *()]+)/\.claude/bin/owner-merge-runner --repo (\*|" + _TRUSTED_REPO_PATTERN.replace("\\Z", "(?= )") + r") --pr \* --expect-head \* --review-evidence \*\)")
 
 
 def trusted_runner_rule(home, repo=None):
