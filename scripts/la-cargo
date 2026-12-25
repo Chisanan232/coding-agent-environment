@@ -233,7 +233,7 @@ def external_route(args, env, label):
         ext, hdd, da = _load_lib(EXTERNAL_LIB, "external_default_la"), _load_lib(HDD_ROUTE_LIB, "hdd_route_la"), _load_lib(RUNNER, "disk_admission_la")
         plan, why = ext.begin(["cargo", *args], ADMISSION_CLASS, enrolment, TARGET, label, os.getpid(), ADMISSION_BYTES, da, env=env, hdd_route=hdd,
                               wait_s=_wait_s(), poll_s=POLL_S, notify=lambda m: print("la-cargo: " + m, file=sys.stderr))
-    except Exception as exc:  # noqa: BLE001 - routing is an optimisation: any failure is the unchanged internal path
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 - routing is an optimisation: any failure (even a library that exits at import) is the unchanged internal path, never a silent exit 0
         print(f"la-cargo: external routing skipped ({exc.__class__.__name__}); using the internal disk.", file=sys.stderr)
         return None, None
     if plan is None and str(why).startswith("pending-timeout"):
