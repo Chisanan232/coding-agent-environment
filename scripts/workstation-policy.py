@@ -326,6 +326,19 @@ def proxy_scoped_candidate():
     }
 
 
+def proxy_asks_only_candidate():
+    """SPE-119, smallest slice: ONLY the scoped asks of `proxy_scoped_candidate`, so every protected `rtk proxy` operation asks.
+
+    No allow, no retired ask, no deny, no autoMode change. It exists because the trusted-allow planner refuses any new allow rule while protected
+    wrapped commands would fall to the classifier; this closes that gap without the routine allows or the retire that the full candidate carries."""
+    asks = proxy_scoped_candidate()["permissions"]["ask"]
+    return {
+        "_scope_note": "Candidate only. Review and deploy by hand with candidate-rollout.py; never applied automatically. Adds only the scoped asks so protected rtk proxy "
+                       "operations (git push, gh pr merge, gcloud, terraform, publish, kill, shell wrappers) ask. Adds no allow, retires no ask, no deny, no autoMode change.",
+        "permissions": {"ask": list(asks), "allow": [], "deny": []},
+    }
+
+
 # A custom autoMode.allow entry is classifier guidance, never proof of review or authorization. It is accepted only when the
 # owner supplied that exact string in a registry file (the agent never authors this text) and it stays scoped to the
 # validating runner with an exact-head pin; the runner and gate remain the real enforcement.
@@ -433,6 +446,7 @@ def main(argv=None):
     r.add_argument("--proxy-scoped", action="store_true", help="SPE-119 candidate: retire the broad rtk proxy ask, add scoped asks and allows")
     r.add_argument("--trusted-allow", action="store_true", help="SPE-118 candidate: the single allow rule for the installed owner-merge-runner (no ask, no autoMode)")
     r.add_argument("--trusted-allow-repo", help="with --trusted-allow: scope the single runner rule to this literal OWNER/REPO (no wildcard)")
+    r.add_argument("--proxy-asks-only", action="store_true", help="SPE-119 smallest slice: only the scoped rtk proxy asks (no allow, no retire)")
     r.add_argument("--merge-scope", action="store_true", help="SPE-118 candidate: ask for every direct merge route (no allow, no autoMode change)")
     r.add_argument("--owner-allow-file", help="JSON array of owner-authored autoMode.allow entries to append after $defaults (each is linted; the agent never writes this text)")
     lint = sub.add_parser("lint-settings")
@@ -456,7 +470,9 @@ def main(argv=None):
                 raise ValueError("--merge-scope and --trusted-allow cannot be combined with each other, --proxy-scoped or --asks-only")
             if a.trusted_allow_repo and not a.trusted_allow:
                 raise ValueError("--trusted-allow-repo requires --trusted-allow")
-            cand = trusted_allow_candidate(repo=a.trusted_allow_repo) if a.trusted_allow else merge_scope_candidate() if a.merge_scope else proxy_scoped_candidate() if a.proxy_scoped else candidate(a.kind, asks_only=a.asks_only)
+            if a.proxy_asks_only and (a.merge_scope or a.trusted_allow or a.proxy_scoped or a.asks_only):
+                raise ValueError("--proxy-asks-only cannot be combined with another candidate flag")
+            cand = proxy_asks_only_candidate() if a.proxy_asks_only else trusted_allow_candidate(repo=a.trusted_allow_repo) if a.trusted_allow else merge_scope_candidate() if a.merge_scope else proxy_scoped_candidate() if a.proxy_scoped else candidate(a.kind, asks_only=a.asks_only)
             if a.owner_allow_file:
                 owner_allow = load_owner_allow(a.owner_allow_file)
                 if "autoMode" not in cand:
