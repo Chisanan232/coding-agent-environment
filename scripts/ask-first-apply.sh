@@ -21,7 +21,7 @@ KIND="${ASK_FIRST_KIND:-merge-scope}"
 RUNNER_BIN="$HOME/.claude/bin/owner-merge-runner"   # the exact path the allow rule names; deliberately not overridable
 case "$KIND" in
   merge-scope)   RENDER="--merge-scope";   CAND="$ROOT/docs/examples/candidate-settings-merge-scope.example.json"; RECORD="$BACKUPS/ask-first-rollback.json";;
-  trusted-allow) RENDER="--trusted-allow"; CAND="";                                                                RECORD="$BACKUPS/trusted-allow-rollback.json";;
+  trusted-allow) RENDER="--trusted-allow${TRUSTED_ALLOW_REPO:+ --trusted-allow-repo $TRUSTED_ALLOW_REPO}"; CAND="";                                                                RECORD="$BACKUPS/trusted-allow-rollback.json";;
   *) echo "REFUSED: unknown ASK_FIRST_KIND" >&2; exit 1;;
 esac
 
