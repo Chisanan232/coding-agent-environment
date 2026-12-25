@@ -58,7 +58,8 @@ def write_marker(directory, doc=None, mode=0o600):
 
 # Shaped like a timestamp, ranking above the real 2026-12-20 marker as text, yet not a complete real UTC time.
 IMPOSSIBLE_STARTED = ('2099-02-30T00:00:00Z', '2099-13-01T00:00:00Z', '2099-12-31T24:00:00Z', '2099-12-31T23:59:59Z\n', '2099-12-31T23:59:59Z ',
-                      ' 2099-12-31T23:59:59Z', '0000-01-01T00:00:00Z', '2099-04-31T10:00:00Z', '2099-12-31T23:60:60Z')
+                      ' 2099-12-31T23:59:59Z', '0000-01-01T00:00:00Z', '2099-04-31T10:00:00Z', '2099-12-31T23:60:60Z',
+                      '2099-12-31T23:59:60Z', '2099-12-31T23:59:61Z', '2026-12-23T00:00:60Z', '2026-12-23T00:00:61Z')
 
 
 class MarkerState(unittest.TestCase):
@@ -222,6 +223,13 @@ class Observer(unittest.TestCase):
             directory = fresh(); write_marker(directory)                                              # the real marker: started 2026-12-20, expiring in 3 days
             write_marker(directory, dict(STANDING, authorization_id='ghost', started=bad))
             self.assertEqual(self.observe(directory, 3 * DAY), {'id': 'horo2679-standing-2026-12', 'state': 'expiring', 'unreadable': 1}, repr(bad))
+
+    def test_a_leap_second_started_never_rolls_into_the_next_minute_and_displaces_the_expiring_marker(self):
+        for bad in ('2026-12-23T00:00:60Z', '2026-12-23T00:00:61Z'):                                  # otherwise ordinary date and minute
+            self.assertIsNone(so.parse_started(bad), bad)
+            directory = fresh(); write_marker(directory)                                              # the real marker, expiring in 1 day at DEADLINE - DAY
+            write_marker(directory, dict(STANDING, authorization_id='ghost', started=bad, expires='2027-02-01T00:00:00Z'))   # a later deadline
+            self.assertEqual(self.observe(directory, DAY), {'id': 'horo2679-standing-2026-12', 'state': 'expiring', 'unreadable': 1}, bad)
 
     def test_a_real_newer_marker_still_outranks_an_older_real_one(self):
         directory = fresh(); write_marker(directory)

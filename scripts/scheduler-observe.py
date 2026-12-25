@@ -174,12 +174,12 @@ def _reclaim_lib():
 
 def parse_started(value):
     """The marker's `started` as UTC epoch seconds, or None unless the whole value is a real calendar timestamp (no trailing text, impossible dates refused)."""
-    import calendar
-    import time
+    from datetime import datetime, timezone
     if not (isinstance(value, str) and STARTED.fullmatch(value)):
         return None
     try:
-        return calendar.timegm(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ"))
+        # datetime refuses seconds 60 and 61, which time.strptime accepts and calendar.timegm silently rolls into the next minute.
+        return int(datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
     except (ValueError, OverflowError):
         return None
 
