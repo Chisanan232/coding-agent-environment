@@ -40,8 +40,10 @@ DEFAULT_STATE = HOME / ".cache/coding-agent-environment/observer/last.json"
 DEFAULT_QUEUE = HOME / ".cache/coding-agent-environment/admission/queue"
 DEFAULT_MONITOR = HOME / ".cache/coding-agent-environment/admission-monitor/status.json"
 DEFAULT_SUPERVISOR = HOME / ".local/share/engineering-supervisor/state"
+DEFAULT_RECLAIM = HOME / ".cache/coding-agent-environment/reclaim"
 DEFAULT_REPO = "Chisanan232/coding-agent-environment"
 SCHEMA = 1
+RECLAIM_STATES = ("none", "valid", "expiring", "expired", "invalid", "unsafe")
 MAX_JSON_BYTES = 4 << 20
 DEFAULT_TAIL_BYTES = 8 << 20
 LIVE_END = ("released", "expired", "cancelled")
@@ -161,6 +163,36 @@ def observe_supervisor(state_dir):
             "provider_maintenance": (state_dir / "provider-maintenance.json").exists()}
 
 
+def _reclaim_lib():
+    from importlib.util import module_from_spec, spec_from_file_location
+    spec = spec_from_file_location("target_reclaim_marker", Path(__file__).resolve().parent / "target-reclaim.py")
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def observe_reclaim_marker(directory, now=None):
+    """State of the newest target-reclaim authorization marker (its own deadline, read-only): none | valid | expiring | expired | invalid | unsafe.
+    Only the id and the state are kept, so an unchanged state never repeats."""
+    import time
+    lib = _reclaim_lib()
+    directory = str(directory)
+    try:
+        names = sorted(n for n in os.listdir(directory) if n.startswith("target-reclaim-consumed-") and n.endswith(".json"))
+    except OSError:
+        return {"id": "", "state": "none"}
+    newest = None
+    for name in names:
+        ident = name[len("target-reclaim-consumed-"):-len(".json")]
+        info = lib.marker_status(directory, ident, time.time() if now is None else now)
+        key = info.get("started") or ""
+        if newest is None or key > newest[0]:
+            newest = (key, ident, info)
+    if newest is None:
+        return {"id": "", "state": "none"}
+    return {"id": clean(newest[1], 60), "state": newest[2]["state"]}
+
+
 def gh_prs(repo):
     out = subprocess.run(["gh", "pr", "list", "--repo", repo, "--state", "open", "--json", "number", "--jq", ".[].number"],
                          capture_output=True, text=True, timeout=30, check=True).stdout
@@ -170,7 +202,7 @@ def gh_prs(repo):
 def collect(args, pr_provider):
     fingerprint, errors = {}, {}
     sources = [("queue", lambda: observe_queue(args.queue_dir, args.tail_bytes)), ("monitor", lambda: observe_monitor(args.monitor_status)),
-               ("supervisor", lambda: observe_supervisor(args.supervisor_dir))]
+               ("supervisor", lambda: observe_supervisor(args.supervisor_dir)), ("reclaim", lambda: observe_reclaim_marker(args.reclaim_dir))]
     if not args.no_prs:
         sources.append(("prs", lambda: pr_provider(args.repo)))
     for name, call in sources:
@@ -198,6 +230,7 @@ VALIDATORS = {
     "supervisor": lambda v: isinstance(v, dict) and isinstance(v.get("telegram"), str) and _strs(v.get("open_incidents"))
     and isinstance(v.get("provider_maintenance"), bool),
     "prs": lambda v: isinstance(v, list) and all(_int(n) for n in v),
+    "reclaim": lambda v: isinstance(v, dict) and isinstance(v.get("id"), str) and v.get("state") in RECLAIM_STATES,
 }
 
 
@@ -209,6 +242,17 @@ def valid_errors(errors):
     return isinstance(errors, dict) and all(
         key in VALIDATORS and isinstance(value, dict) and isinstance(value.get("class"), str) and _int(value.get("count")) and value["count"] >= 1
         for key, value in errors.items())
+
+
+def reclaim_phrase(rc):
+    """The one line for a marker that needs the owner: expiring (renewal decision due) or expired (apply refuses; nothing else is affected)."""
+    if rc["state"] == "expiring":
+        return f"reclaim marker {rc['id']} expiring: renewal decision due"
+    if rc["state"] == "expired":
+        return f"reclaim marker {rc['id']} expired: reclaim apply refused, other work unaffected, renewal decision needed"
+    if rc["state"] in ("invalid", "unsafe"):
+        return f"reclaim marker {rc['id']} {rc['state']}: reclaim apply refused"
+    return ""
 
 
 def delta(old, new):
@@ -251,6 +295,13 @@ def delta(old, new):
             notify.append(f"incident resolved {ref}")
         if os_["provider_maintenance"] != ns["provider_maintenance"]:
             notify.append("provider maintenance " + ("present" if ns["provider_maintenance"] else "absent"))
+    orc, nrc = old.get("reclaim"), new.get("reclaim")
+    if orc is not None and nrc is not None and (orc != nrc):
+        phrase = reclaim_phrase(nrc)
+        if phrase:
+            notify.append(phrase)
+        elif orc["state"] in ("expiring", "expired") and nrc["state"] == "valid":
+            notify.append(f"reclaim marker renewed ({nrc['id']})")
     op, np_ = old.get("prs"), new.get("prs")
     if op is not None and np_ is not None:
         for number in sorted(set(np_) - set(op)):
@@ -328,6 +379,8 @@ def run(args, pr_provider=gh_prs):
         failure = failure or type(exc).__name__
     if previous is None and merged.get("monitor", {}).get("stalled"):
         notify.append(f"queue stalled on {merged['monitor']['stall_cause']}")   # a stall already in progress at the first baseline
+    if previous is None and merged.get("reclaim", {}).get("state") in ("expiring", "expired", "invalid", "unsafe"):
+        notify.append(reclaim_phrase(merged["reclaim"]))                       # a marker already due at the first baseline
     if previous is None and not notify:
         line = "QUIET"
     elif notify:
@@ -397,6 +450,8 @@ def main(argv=None, environ=None, pr_provider=gh_prs):
     parser.add_argument("--queue-dir", default=environ.get("SCHEDULER_OBSERVE_QUEUE", str(DEFAULT_QUEUE)))
     parser.add_argument("--monitor-status", default=environ.get("SCHEDULER_OBSERVE_MONITOR", str(DEFAULT_MONITOR)))
     parser.add_argument("--supervisor-dir", default=environ.get("SCHEDULER_OBSERVE_SUPERVISOR", str(DEFAULT_SUPERVISOR)))
+    parser.add_argument("--reclaim-dir", default=environ.get("SCHEDULER_OBSERVE_RECLAIM", str(DEFAULT_RECLAIM)),
+                        help="directory of the target-reclaim authorization markers (read-only; the newest marker's deadline is watched)")
     parser.add_argument("--repo", default=DEFAULT_REPO)
     parser.add_argument("--no-prs", action="store_true", default=environ.get("SCHEDULER_OBSERVE_NO_PRS") == "1",
                         help="do not run the read-only `gh pr list` (network) PR provider")
