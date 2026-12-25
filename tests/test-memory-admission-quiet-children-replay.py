@@ -10,10 +10,10 @@ Why they interact (shown below): in `decide`, ANY refusal reason (a lane reason 
 clears ok_streak and the conservative-recovery history on EVERY check, and `conservative_ok` is False while a lane reason exists. So while the miscount persists the
 latch can never recover, even though the compressor alone would be released by the existing P2 run (10 calm checks 60 s apart, compressor flat within 0.5 points).
 
-The candidate (this file only): `idle = all members quiet`, dropping the `ppid == 1` requirement. "Quiet" is the production definition (state S/I/Z, age >= 900 s,
-recent %CPU <= 1, every field parsed) applied to the whole subtree, and the production two-sample re-proof in `derive` still makes any member that spent CPU in the window,
-or was absent from the first sample, ACTIVE. A heavy-named line that cannot be parsed stays one active workload; an unreadable list stays unknown (fails closed).
-Pressure, swap I/O, swap-full, compressor and load predicates are untouched and are asserted identical between the two gates on a parameter grid.
+The fix (production, founder decision 2026-12-25): a workload whose ancestors include a process named exactly `rust-analyzer`, every member quiet (sleeping, >= 15 min old, <= 1 % CPU,
+fully parsed), is idle exactly like an orphan, re-proved across the two samples in `derive`. "legacy" below is a verbatim copy of the previous `_workloads` (idle only when ppid == 1) used
+as the shadow reference; "current"/"candidate" gate names are kept in the helper API: "current" = legacy accounting, "candidate" = the production accounting now in the script.
+Pressure, swap I/O, swap-full, compressor and load predicates are untouched and are asserted identical between the two accountings on a parameter grid.
 
 No process is read or signalled; no file outside a temp dir is touched; nothing here is imported by any deployed script."""
 import importlib.util
@@ -34,8 +34,8 @@ PAGE = 16384
 T0 = 1_800_000_000.0
 
 
-def candidate_workloads(rows, loose):
-    """production `_workloads`, with ONE change: a workload is idle when EVERY member is quiet, whatever the root's parent (offline candidate)."""
+def legacy_workloads(rows, loose):
+    """verbatim previous production `_workloads`: a workload is idle only when its root's parent is init and every member is quiet (shadow reference)."""
     children = {}
     for pid, r in rows.items():
         children.setdefault(r["ppid"], []).append(pid)
@@ -62,7 +62,7 @@ def candidate_workloads(rows, loose):
         root = rows[pid]
         out.append({"root_pid": pid, "root_comm": root["comm"], "procs": len(members), "ancestors": sorted(seen - {pid}),
                     "rss_bytes": sum(rows[m]["rss"] or 0 for m in members), "cpu_s": sum(rows[m]["cpu"] or 0.0 for m in members),
-                    "idle": all(rows[m]["quiet"] for m in members),
+                    "idle": root["ppid"] == 1 and all(rows[m]["quiet"] for m in members),
                     "member_cpu": {m: rows[m]["cpu"] for m in members}})
     for base in loose:
         out.append({"root_pid": None, "root_comm": base, "procs": 1, "ancestors": [], "rss_bytes": 0, "cpu_s": 0.0, "idle": False, "member_cpu": {}})
@@ -96,7 +96,7 @@ def sample(t, ps_text, comp=0.27, pressure=1, swap_pages=0, swap_used=0.95, load
 
 def check(gate, now, ps1, ps2, state, **kw):
     """one gate check = two samples 2 s apart through the real derive and decide; returns (verdict, new_state)."""
-    ctx = mock.patch.object(ma, "_workloads", candidate_workloads) if gate == "candidate" else mock.patch.object(ma, "_workloads", ma._workloads)
+    ctx = mock.patch.object(ma, "_workloads", ma._workloads) if gate == "candidate" else mock.patch.object(ma, "_workloads", legacy_workloads)
     with ctx:
         s1 = sample(now - 2, ps1, **dict(kw, swap_pages=0)); s2 = sample(now, ps2, **kw)
     m = ma.derive(s1, s2); m["lane_cap"] = 1
@@ -187,7 +187,7 @@ class CandidateSafety(unittest.TestCase):
                 a = check("current", T0, gate_ps, gate_ps, {}, comp=comp, pressure=pressure, load1=load1, swap_used=used)
                 s1 = sample(T0 - 2, gate_ps, comp=comp, pressure=pressure, load1=load1, swap_used=used); s2 = sample(T0, gate_ps, comp=comp, pressure=pressure, load1=load1, swap_used=used, swap_pages=pages)
                 for gate in ("current", "candidate"):
-                    with mock.patch.object(ma, "_workloads", candidate_workloads if gate == "candidate" else ma._workloads):
+                    with mock.patch.object(ma, "_workloads", ma._workloads if gate == "candidate" else legacy_workloads):
                         m = ma.derive(s1, s2); m["lane_cap"] = 1; v, _ = ma.decide("heavy", m, {}, T0)
                     if gate == "current":
                         ref = (v["admit"], v["reasons"])
@@ -203,8 +203,7 @@ class CandidateSafety(unittest.TestCase):
 
     def test_resident_memory_is_still_reported_not_hidden_by_the_discount(self):
         ps = editor(100); tree = {w["root_comm"] for w in ma.classify_heavy(ps)[4]}
-        with mock.patch.object(ma, "_workloads", candidate_workloads):
-            works = ma.classify_heavy(ps)[4]
+        works = ma.classify_heavy(ps)[4]
         self.assertEqual(len(works), 100); self.assertTrue(all(w["idle"] for w in works)); self.assertEqual(sum(w["rss_bytes"] for w in works), 100 * 80000 * 1024)
         self.assertEqual(tree, {"cargo"})                                                                          # the 7.6 GiB-class resident set stays visible in the workload records
 
@@ -212,6 +211,38 @@ class CandidateSafety(unittest.TestCase):
         st = {}; ps_quiet = editor(30); ps_busy = editor(30, cpu_for={4: ("R", "0:09.00", "50.0")})
         v, st = check("candidate", T0, ps_quiet, ps_quiet, st, comp=0.20); self.assertTrue(v["admit"] and not st["latched"])
         v, st = check("candidate", T0 + 60, ps_busy, ps_busy, st, comp=0.20); self.assertFalse(v["admit"]); self.assertTrue(st["latched"])   # a real build starts: lane full, latched
+
+
+class Narrowness(unittest.TestCase):
+    def test_the_exclusion_applies_only_under_rust_analyzer_not_other_parents(self):
+        for parent in ("/usr/bin/bash", "/Applications/Editor/zed", "/Applications/Editor/rust-analyzer-wrapper", "/usr/bin/python3"):
+            ps = "\n".join([row(100, 1, parent, state="S", etime="3:00:00", cputime="1:00.00")] + [row(1000 + i, 100, "/usr/bin/cargo") for i in range(50)]) + "\n"
+            v, _ = check("candidate", T0, ps, ps, {}, comp=0.20); self.assertFalse(v["admit"], parent); self.assertIn("50 heavy build workload(s) running", v["reasons"][0])
+
+    def test_shadow_comparison_on_a_mixed_host_counts_only_the_real_work_and_keeps_every_byte(self):
+        ps = editor(100, extra=real_build() + [row(300, 1, "/usr/bin/bash", state="S", etime="2:00:00"), row(301, 300, "/usr/bin/cargo")])
+        legacy = mock.patch.object(ma, "_workloads", legacy_workloads)
+        with legacy:
+            old = ma.classify_heavy(ps)[4]
+        new = ma.classify_heavy(ps)[4]
+        old_running = [w for w in old if not w["idle"]]; new_running = [w for w in new if not w["idle"]]
+        self.assertEqual(len(old_running), 100 + 1 + 1); self.assertEqual(len(new_running), 1 + 1)               # 100 sleepers dropped; the real build and the bash-parented cargo stay
+        self.assertEqual(sum(w["rss_bytes"] for w in old), sum(w["rss_bytes"] for w in new))                      # shadow: every resident byte is still reported
+        self.assertEqual({w["root_pid"] for w in new_running}, {10, 301})
+
+    def test_the_first_cpu_a_sleeper_spends_makes_it_a_lane_immediately(self):
+        quiet = editor(40); woke = editor(40, cpu_for={7: ("Ss", "0:00.80", "0.0")})                             # state and %CPU still quiet, but CPU time advanced in the window
+        v, _ = check("candidate", T0, quiet, woke, {}, comp=0.20); self.assertFalse(v["admit"]); self.assertIn("1 heavy build workload(s) running", v["reasons"][0])
+
+    def test_the_warning_names_the_excluded_trees_and_their_memory(self):
+        ps = editor(30); v, _ = check("candidate", T0, ps, ps, {}, comp=0.20)
+        self.assertTrue(v["admit"]); self.assertTrue(any("30 sleeping workload(s) under rust-analyzer" in w and "GiB resident" in w and "nothing is signalled" in w for w in v["warnings"]))
+
+    def test_the_kill_switch_restores_the_previous_accounting_exactly(self):
+        ps = editor(30)
+        with mock.patch.object(ma, "EDITOR_IDLE_DISCOUNT", False):
+            v, _ = check("candidate", T0, ps, ps, {}, comp=0.20)
+        old, _ = check("current", T0, ps, ps, {}, comp=0.20); self.assertEqual((v["admit"], v["reasons"]), (old["admit"], old["reasons"])); self.assertFalse(v["admit"])
 
 
 def table():

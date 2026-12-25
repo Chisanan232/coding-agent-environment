@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""CHARACTERISATION (SPE-217 follow-up): how scripts/memory-admission.py counts quiet cargo children of an editor server.
+"""SPE-217 follow-up: how scripts/memory-admission.py counts quiet cargo children of an editor server (founder decision 2026-12-25).
 
 Observed on this M3 host on 2026-12-25 (aggregate process metadata only, no command lines): 141 `cargo` and 1 `rustc` processes, all sleeping at 0.0 % CPU,
 every one a child of a single `rust-analyzer`, made `check --weight heavy` REFUSE with "142 heavy build workload(s) running" against a cap of one heavy task.
 
-This test reproduces that count from synthetic `ps` rows and PINS THE CURRENT BEHAVIOUR: a heavy-named process counts as an idle orphan only when its
-parent is init (ppid 1); the same sleeping, hours-old, zero-CPU process under any other parent is an ACTIVE workload, and each such child with no heavy-named
-ancestor is its own workload. It changes nothing in the gate. Whether quiet editor-parented children should count is a gate-policy question for the
-owner and an independent review; if that policy changes, THESE assertions are the ones to update. Pure text in, counts out: no process is read or touched."""
+Before the decision, a heavy-named process counted as an idle orphan only when its parent was init (ppid 1), so the same sleeping, hours-old, zero-CPU
+processes under any other parent were each an ACTIVE workload. The narrowed rule: a workload whose ancestors include a process named exactly `rust-analyzer`, with every
+member sleeping, at least 15 min old, at most 1 % CPU and fully parsed, is idle (and re-proved across two samples like an orphan). Everything else keeps the old accounting.
+These tests pin both sides: the editor shape is idle, every other shape (other parents, any non-quiet member, a real build) stays counted. Pure text in, counts out."""
 import importlib.util
 import pathlib
 import sys
 import unittest
+import unittest.mock
 
 sys.dont_write_bytecode = True
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -34,12 +35,17 @@ class EditorChildren(unittest.TestCase):
         rows += [row(1000 + i, 100, "/usr/bin/cargo") for i in range(n)]
         return ps(*rows)
 
-    def test_quiet_children_of_an_editor_server_are_each_an_active_workload(self):
+    def test_quiet_children_of_rust_analyzer_are_idle_workloads_that_keep_their_memory(self):
         active, idle, cpus, active_pids, workloads = ma.classify_heavy(self.editor_tree(5))
-        self.assertEqual(active, {"cargo": 5}); self.assertEqual(idle, [])                     # none is an idle orphan: the parent is not init
-        self.assertEqual(len(workloads), 5); self.assertTrue(all(not w["idle"] for w in workloads))
-        self.assertTrue(all(w["root_comm"] == "cargo" and w["procs"] == 1 for w in workloads))  # five separate workloads, not one editor
-        self.assertEqual(sorted(active_pids), [1000 + i for i in range(5)])
+        self.assertEqual(len(workloads), 5); self.assertTrue(all(w["idle"] and w["editor_idle"] for w in workloads))
+        self.assertEqual(sum(w["rss_bytes"] for w in workloads), 5 * 80000 * 1024)                        # every byte of resident memory stays in the record
+        self.assertEqual(active, {"cargo": 5})                                                             # the by-name process counts are unchanged (informational)
+
+    def test_the_same_shape_under_any_other_parent_is_still_counted(self):
+        for parent_comm in ("/usr/bin/bash", "/Applications/Editor/zed", "/Applications/Editor/code-helper", "/usr/bin/rust-analyzer-wrapper"):
+            rows = [row(100, 1, parent_comm, state="S", etime="3:00:00", cputime="1:00.00")] + [row(1000 + i, 100, "/usr/bin/cargo") for i in range(3)]
+            workloads = ma.classify_heavy(ps(*rows))[4]
+            self.assertTrue(all(not w["idle"] and not w["editor_idle"] for w in workloads), parent_comm)
 
     def test_the_same_processes_orphaned_to_init_are_idle_not_active(self):
         rows = [row(2000 + i, 1, "/usr/bin/cargo") for i in range(5)]
@@ -51,11 +57,10 @@ class EditorChildren(unittest.TestCase):
         active, idle, cpus, active_pids, workloads = ma.classify_heavy(ps(*rows))
         self.assertEqual(len(workloads), 1); self.assertEqual(workloads[0]["procs"], 5)           # a real tree under one heavy root is one workload
 
-    def test_the_count_scales_with_sleepers_and_exceeds_the_one_task_cap(self):
-        for n in (1, 2, 142):
-            active, *_ = ma.classify_heavy(self.editor_tree(n))
-            self.assertEqual(active.get("cargo", 0), n)
-        self.assertEqual(ma.HEAVY_LANE_CAP, 1)                                                       # so 2 or more sleepers already exceed the cap
+    def test_the_kill_switch_restores_the_previous_accounting_exactly(self):
+        with unittest.mock.patch.object(ma, "EDITOR_IDLE_DISCOUNT", False):
+            workloads = ma.classify_heavy(self.editor_tree(5))[4]
+        self.assertEqual(len(workloads), 5); self.assertTrue(all(not w["idle"] and not w["editor_idle"] for w in workloads))
 
 
 if __name__ == "__main__":
