@@ -29,12 +29,18 @@ def load(name, file):
 
 tr = load('target_reclaim_exp', 'target-reclaim.py')
 so = load('scheduler_observe_exp', 'scheduler-observe.py')
+REAL_OBSERVE = so.observe_reclaim_marker
 BASE = os.environ.get('RECLAIM_EXPIRY_TEST_OUT') or tempfile.mkdtemp(prefix='reclaim-expiry-test-')   # kept: nothing here removes it
 EXPIRES = '2027-01-01T00:00:00Z'
 DEADLINE = calendar.timegm(time.strptime(EXPIRES, '%Y-%m-%dT%H:%M:%SZ'))
 DAY = 86400
 STANDING = {'authorization_id': 'horo2679-standing-2026-12', 'cap_gib': 100.0, 'started': '2026-12-20T14:50:00Z', 'root': '/Users/bryant/Bryant-Developments',
             'expires': EXPIRES, 'allow_release': False, 'min_idle_hours': 72, 'source': 'standing directive (fields only; text omitted)'}
+
+
+def read_json(path):
+    with open(path) as f:
+        return json.load(f)
 
 
 def fresh():
@@ -164,6 +170,26 @@ class Observer(unittest.TestCase):
         self.assertEqual(self.observe(fresh(), 0), {'id': '', 'state': 'none'})
         self.assertEqual(self.observe(os.path.join(fresh(), 'missing'), 0), {'id': '', 'state': 'none'})
 
+    def test_a_corrupt_newest_marker_is_reported_invalid_not_hidden_by_an_older_valid_one(self):
+        directory = fresh(); write_marker(directory)
+        path = os.path.join(directory, 'target-reclaim-consumed-horo2679-standing-2027-01.json')
+        with open(path, 'w') as f: f.write('{not json')
+        os.chmod(path, 0o600)
+        self.assertEqual(self.observe(directory, 30 * DAY), {'id': 'horo2679-standing-2027-01', 'state': 'invalid'})
+        loose = fresh(); write_marker(loose); write_marker(loose, dict(STANDING, authorization_id='horo2679-standing-2027-01', started='2027-01-01T00:00:00Z'), mode=0o666)
+        self.assertEqual(self.observe(loose, 30 * DAY), {'id': 'horo2679-standing-2027-01', 'state': 'unsafe'})
+
+    def test_a_marker_that_vanishes_between_listing_and_reading_is_skipped_not_reported(self):
+        directory = fresh(); write_marker(directory)
+        real_listdir = os.listdir
+        so.os.listdir = lambda d: real_listdir(d) + ['target-reclaim-consumed-ghost.json']
+        self.addCleanup(setattr, so.os, 'listdir', real_listdir)
+        self.assertEqual(self.observe(directory, 3 * DAY), {'id': 'horo2679-standing-2026-12', 'state': 'expiring'})
+        only_ghost = fresh()
+        so.os.listdir = lambda d: ['target-reclaim-consumed-ghost.json']
+        self.assertEqual(self.observe(only_ghost, 3 * DAY), {'id': '', 'state': 'none'})
+        self.assertTrue(so.valid_fingerprint({'reclaim': self.observe(only_ghost, 3 * DAY)}))
+
     def delta(self, old_state, new_state, old_id='horo2679-standing-2026-12', new_id='horo2679-standing-2026-12'):
         return so.delta({'reclaim': {'id': old_id, 'state': old_state}}, {'reclaim': {'id': new_id, 'state': new_state}})
 
@@ -183,28 +209,100 @@ class Observer(unittest.TestCase):
         for state in ('expiring', 'expired', 'invalid', 'unsafe'):
             self.assertEqual(so.SAFE.sub('', so.reclaim_phrase({'id': 'horo2679-standing-2026-12', 'state': state})), so.reclaim_phrase({'id': 'horo2679-standing-2026-12', 'state': state}))
 
-    def test_a_marker_already_due_at_the_first_baseline_is_reported_once_through_run(self):
-        directory = fresh(); write_marker(directory)
-        state = os.path.join(fresh(), 'last.json')
-        queue, sup = fresh(), fresh()
-        with open(os.path.join(queue, 'receipts.jsonl'), 'w') as f: f.write('')
-        with open(os.path.join(sup, 'telegram-health.json'), 'w') as f: json.dump({'status': 'running', 'completed_poll_batches': 1}, f)
-        with open(os.path.join(sup, 'incident-status.json'), 'w') as f: json.dump({'open_incidents': []}, f)
-        monitor = os.path.join(fresh(), 'monitor.json')
-        with open(monitor, 'w') as f: f.write('{}')
-        argv = ['--state', state, '--queue-dir', queue, '--monitor-status', monitor, '--supervisor-dir', sup, '--reclaim-dir', directory, '--no-prs',
-                '--failure-file', os.path.join(fresh(), 'failures.json')]
-        real = so.observe_reclaim_marker
-        so.observe_reclaim_marker = lambda d, now=None: real(d, now=DEADLINE - 3 * DAY)
-        self.addCleanup(setattr, so, 'observe_reclaim_marker', real)
-        lines = []
-        for _ in range(2):
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                so.main(argv, environ={})
-            lines.append(out.getvalue().strip())
-        self.assertIn('reclaim marker horo2679-standing-2026-12 expiring: renewal decision due', lines[0])
-        self.assertEqual(lines[1], 'NO_CHANGE')
+class Harness:
+    """A full observer run (so.main) against fresh retained directories, with the marker clock injected."""
+    def __init__(self, test, ahead=3 * DAY, marker=True):
+        self.test = test
+        self.directory = fresh()
+        if marker:
+            write_marker(self.directory)
+        self.state = os.path.join(fresh(), 'last.json')
+        self.queue, self.sup = fresh(), fresh()
+        with open(os.path.join(self.queue, 'receipts.jsonl'), 'w') as f: f.write('')
+        with open(os.path.join(self.sup, 'telegram-health.json'), 'w') as f: json.dump({'status': 'running', 'completed_poll_batches': 1}, f)
+        with open(os.path.join(self.sup, 'incident-status.json'), 'w') as f: json.dump({'open_incidents': []}, f)
+        self.monitor = os.path.join(fresh(), 'monitor.json')
+        with open(self.monitor, 'w') as f: f.write('{}')
+        self.failures = os.path.join(fresh(), 'failures.json')
+        self.ahead, self.raises = ahead, False
+
+        def fake(directory, now=None):
+            if self.raises:
+                raise OSError('reclaim directory unreadable')
+            return REAL_OBSERVE(directory, now=DEADLINE - self.ahead)
+        so.observe_reclaim_marker = fake
+        test.addCleanup(setattr, so, 'observe_reclaim_marker', REAL_OBSERVE)
+
+    def argv(self):
+        return ['--state', self.state, '--queue-dir', self.queue, '--monitor-status', self.monitor, '--supervisor-dir', self.sup,
+                '--reclaim-dir', self.directory, '--no-prs', '--failure-file', self.failures]
+
+    def run(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            so.main(self.argv(), environ={})
+        return out.getvalue().strip()
+
+
+EXPIRING = 'reclaim marker horo2679-standing-2026-12 expiring: renewal decision due'
+EXPIRED = 'reclaim marker horo2679-standing-2026-12 expired: reclaim apply refused, other work unaffected, renewal decision needed'
+
+
+class RunAndMigration(unittest.TestCase):
+    def test_a_marker_already_due_at_the_first_baseline_is_reported_once(self):
+        h = Harness(self)
+        first = h.run()
+        self.assertTrue(first.startswith('CHANGE: ') and EXPIRING in first, first)
+        self.assertEqual((h.run(), h.run()), ('NO_CHANGE', 'NO_CHANGE'))
+
+    def test_an_older_valid_state_without_the_reclaim_source_still_reports_an_imminent_expiry_exactly_once(self):
+        for ahead, phrase in ((3 * DAY, EXPIRING), (-DAY, EXPIRED)):
+            h = Harness(self, ahead=ahead)
+            so.save_state(h.state, {'prs': []}, {})                         # a schema-1 fingerprint written before this source existed
+            first = h.run()
+            self.assertEqual(first.count('reclaim marker'), 1, first); self.assertIn(phrase, first)
+            self.assertEqual((h.run(), h.run()), ('NO_CHANGE', 'NO_CHANGE'))
+
+    def test_an_older_valid_state_with_a_valid_marker_stays_quiet_and_then_records_it(self):
+        h = Harness(self, ahead=30 * DAY)
+        so.save_state(h.state, {'prs': []}, {})
+        self.assertNotIn('reclaim', h.run()); self.assertEqual(h.run(), 'NO_CHANGE')
+        self.assertEqual(read_json(h.state)['fingerprint']['reclaim'], {'id': 'horo2679-standing-2026-12', 'state': 'valid'})
+        h.ahead = 3 * DAY                                                    # the later transition is still caught by the normal comparison
+        self.assertIn(EXPIRING, h.run()); self.assertEqual(h.run(), 'NO_CHANGE')
+
+    def test_a_full_older_state_from_a_real_run_is_migrated_the_same_way(self):
+        h = Harness(self, ahead=3 * DAY)
+        h.raises = True; h.run()                                             # a run whose reclaim source failed: queue, monitor and supervisor recorded, reclaim absent
+        self.assertNotIn('reclaim', read_json(h.state)['fingerprint'])
+        h.raises = False
+        self.assertIn(EXPIRING, h.run()); self.assertEqual(h.run(), 'NO_CHANGE')
+
+    def test_a_source_that_failed_until_now_reports_the_due_marker_once_when_it_first_reads(self):
+        h = Harness(self, ahead=-2 * DAY)
+        h.raises = True
+        self.assertEqual(h.run(), 'QUIET')                                   # the first failure of a source is quiet, as for every source
+        h.raises = False
+        first = h.run()
+        self.assertEqual(first.count('reclaim marker'), 1); self.assertIn(EXPIRED, first)
+        self.assertEqual(h.run(), 'NO_CHANGE')
+
+    def test_other_sources_and_their_error_counts_survive_the_migration(self):
+        h = Harness(self, ahead=3 * DAY)
+        h.queue = os.path.join(fresh(), 'missing-queue')                      # the queue source cannot be read
+        so.save_state(h.state, {'prs': []}, {'queue': {'class': 'FileNotFoundError', 'count': 1}})
+        line = h.run()
+        self.assertIn('source queue unreadable (FileNotFoundError) twice running', line); self.assertIn(EXPIRING, line)
+        stored = read_json(h.state)
+        self.assertEqual(stored['errors']['queue'], {'class': 'FileNotFoundError', 'count': 2})
+        self.assertEqual(stored['fingerprint']['reclaim']['state'], 'expiring')
+        self.assertIn('monitor', stored['fingerprint']); self.assertIn('supervisor', stored['fingerprint'])
+
+    def test_no_marker_at_all_is_quiet_after_migration(self):
+        h = Harness(self, marker=False)
+        so.save_state(h.state, {'prs': []}, {})
+        self.assertEqual((h.run(), h.run()), ('NO_CHANGE', 'NO_CHANGE'))
+        self.assertEqual(read_json(h.state)['fingerprint']['reclaim'], {'id': '', 'state': 'none'})
 
 
 class OrdinaryWorkUnaffected(unittest.TestCase):
