@@ -88,10 +88,27 @@ class MarkerState(unittest.TestCase):
         self.assertEqual((after['state'], after['remaining_s']), ('expired', -5 * DAY))
 
     def test_the_renewal_text_names_the_smallest_decision_and_says_nothing_else_is_affected(self):
-        text = self.at(DAY)['renewal']
-        for part in ('new authorization id', 'cap 100 GiB', 'allow_release false', 'min_idle_hours 72', 'never writes, renews or extends', 'unaffected'):
-            self.assertIn(part, text)
-        self.assertIn('before ' + EXPIRES, text); self.assertIn('after ' + EXPIRES, tr.marker_status(self.dir, self.id, DEADLINE + 1)['renewal'])
+        for text in (self.at(DAY)['renewal'], tr.marker_status(self.dir, self.id, DEADLINE + 1)['renewal']):
+            for part in ('new authorization id', 'cap 100 GiB', 'allow_release false', 'min_idle_hours 72', 'never writes, renews or extends', 'unaffected'):
+                self.assertIn(part, text)
+
+    def test_the_message_matches_what_apply_does_one_second_before_and_at_the_deadline(self):
+        class Clock:
+            def __init__(self, now): self.t = now
+            def now(self): return self.t
+        root = os.path.realpath(STANDING['root'])
+        before, at = self.at(1), self.at(0)
+        # one second before the deadline apply still accepts the marker, so the text must not say it refuses now
+        self.assertEqual(tr.read_marker(self.dir, self.id, 100.0, root, Clock(DEADLINE - 1))['cap_bytes'], 100 * 2**30)
+        self.assertEqual(before['state'], 'expiring')
+        self.assertIn('stays valid until that deadline', before['renewal']); self.assertIn('will refuse with authorization-expired at and after it', before['renewal'])
+        self.assertNotIn('refuses with', before['renewal']); self.assertIn('before ' + EXPIRES, before['renewal'])
+        # at the deadline apply refuses, and only now is the refusal stated in the present tense
+        with self.assertRaises(tr.Refused) as caught:
+            tr.read_marker(self.dir, self.id, 100.0, root, Clock(DEADLINE))
+        self.assertEqual(str(caught.exception), 'authorization-expired')
+        self.assertEqual(at['state'], 'expired')
+        self.assertIn('`apply` refuses with authorization-expired', at['renewal']); self.assertNotIn('stays valid', at['renewal']); self.assertIn('expired at ' + EXPIRES, at['renewal'])
 
     def test_unreadable_markers_report_the_precise_state_not_valid(self):
         empty = fresh()
