@@ -73,6 +73,40 @@ class Robust(Case):
             self.assertEqual(rc, command_rc); self.assertEqual(len(calls), 1)          # the build ran exactly once (a silent exit 0 would leave no call)
             self.assertNotIn('--external-proof', calls[0]['cmd']); self.assertIn('external routing skipped', err)
 
+class Termination(Case):
+    """A requested termination (SIGTERM/SIGHUP handler ran) must unwind, never fall through to the internal path. The handler function is called
+    directly: no real signal is sent and nothing is installed."""
+    def term(self, signum):
+        def fake_load(path, name):
+            la._terminate(signum, None)
+        return fake_load
+    def setUp(self):
+        super().setUp(); self.addCleanup(la._TERMINATING.clear); la._TERMINATING.clear()
+    def test_termination_during_routing_is_not_absorbed(self):
+        import signal
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            la._TERMINATING.clear()
+            with unittest.mock.patch.object(la, '_load_lib', self.term(sig)), contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as caught: la.external_route(['build'], self.env, 'x')
+            self.assertEqual(caught.exception.code, 128 + sig); self.assertNotIn('using the internal disk', err.getvalue())
+    def test_termination_never_starts_the_build(self):
+        import signal
+        with unittest.mock.patch.object(la, '_load_lib', self.term(signal.SIGTERM)):
+            with self.assertRaises(SystemExit) as caught:
+                self.build(proof_on=())
+        self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
+    def test_the_build_call_count_is_zero_after_termination(self):
+        import signal
+        calls = []
+        with unittest.mock.patch.object(la, '_load_lib', self.term(signal.SIGHUP)):
+            with self.assertRaises(SystemExit): self.build(calls=calls, proof_on=())
+        self.assertEqual(calls, [])
+    def test_an_import_failure_exit_without_a_signal_is_still_the_internal_path(self):
+        def boom(path, name): raise SystemExit(0)
+        self.assertEqual(la._TERMINATING, [])
+        with unittest.mock.patch.object(la, '_load_lib', boom), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(la.external_route(['build'], self.env, 'x'), (None, None))
+
 class Pending(Case):
     def test_absent_volume_is_pending_not_an_internal_build(self):
         self.e.da.state['present'] = False; rc, calls, err = self.build(); self.assertEqual(rc, la.EXTERNAL_PENDING_EXIT); self.assertNotEqual(la.EXTERNAL_PENDING_EXIT, la.REFUSED_EXIT); self.assertEqual(calls, []); self.assertIn('NOT started', err); self.assertIn('no internal rebuild', err)

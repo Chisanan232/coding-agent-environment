@@ -101,6 +101,18 @@ class Apply(Case):
                 rc = hr.main(['--label', 'job1', '--class', 'auto', '--bytes', str(10 * G), '--max-wait-s', '0', '--', 'cargo', 'build', '-p', 'x'])
             self.assertEqual(rc, command_rc); ran.assert_called_once(); self.assertIn('external routing skipped', err.getvalue())
             self.assertEqual((ran.call_args[0][0].external_proof, ran.call_args[0][0].bytes), ('', 10 * G))   # the unchanged internal declaration, full charge
+    def test_termination_during_routing_is_not_absorbed_and_the_import_exit_control_still_is(self):
+        import signal
+        self.addCleanup(hr._TERMINATING.clear); hr._TERMINATING.clear()
+        def killed(path, name): hr._terminate(signal.SIGTERM, None)          # the handler function, called directly: no real signal
+        a = self.args(); err = io.StringIO()
+        with unittest.mock.patch.object(hr, '_load_lib', killed), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as caught: hr.default_external(a, self.env)
+        self.assertEqual(caught.exception.code, 128 + signal.SIGTERM); self.assertNotIn('using the internal disk', err.getvalue()); self.assertEqual(a.bytes, 10 * G)
+        hr._TERMINATING.clear()
+        def boom(path, name): raise SystemExit(0)                              # control: an import-time exit with no signal is still the legacy path
+        b = self.args()
+        with unittest.mock.patch.object(hr, '_load_lib', boom), contextlib.redirect_stderr(io.StringIO()): self.assertIsNone(hr.default_external(b, self.env))
     def test_any_exception_is_legacy(self):
         self.e.da._cargo_target_dir = lambda *x, **k: (_ for _ in ()).throw(RuntimeError('x'))
         a = self.args(); route, err = self.run_default(a); self.assertIsNone(route); self.assertIn('skipped', err); self.assertEqual(a.bytes, 10 * G)
