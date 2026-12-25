@@ -91,6 +91,16 @@ class Apply(Case):
         err = io.StringIO()
         with unittest.mock.patch.object(hr, '_load_lib', boom), contextlib.redirect_stderr(err): route = hr.default_external(a, self.env)
         self.assertIsNone(route); self.assertEqual(a.bytes, 10 * G); self.assertIn('external routing skipped', err.getvalue())
+    def test_main_runs_the_command_and_returns_its_real_rc_when_routing_fails(self):
+        """A routing library that exits at import must neither end heavy-run silently (false success) nor hide the command's own failure."""
+        def boom(path, name): raise SystemExit(0)
+        for command_rc in (0, 101):
+            with unittest.mock.patch.object(hr, '_load_lib', boom), unittest.mock.patch.object(hr, 'admitted', return_value=command_rc) as ran, \
+                 unittest.mock.patch.object(hr, 'classify_auto', return_value={'weight': 'heavy', 'class': 'build-crate', 'reason': 'x'}), \
+                 unittest.mock.patch.dict(os.environ, self.env), contextlib.redirect_stderr(io.StringIO()) as err:
+                rc = hr.main(['--label', 'job1', '--class', 'auto', '--bytes', str(10 * G), '--max-wait-s', '0', '--', 'cargo', 'build', '-p', 'x'])
+            self.assertEqual(rc, command_rc); ran.assert_called_once(); self.assertIn('external routing skipped', err.getvalue())
+            self.assertEqual((ran.call_args[0][0].external_proof, ran.call_args[0][0].bytes), ('', 10 * G))   # the unchanged internal declaration, full charge
     def test_any_exception_is_legacy(self):
         self.e.da._cargo_target_dir = lambda *x, **k: (_ for _ in ()).throw(RuntimeError('x'))
         a = self.args(); route, err = self.run_default(a); self.assertIsNone(route); self.assertIn('skipped', err); self.assertEqual(a.bytes, 10 * G)

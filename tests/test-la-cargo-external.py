@@ -61,6 +61,17 @@ class Robust(Case):
         with unittest.mock.patch.object(la, '_load_lib', boom), contextlib.redirect_stderr(io.StringIO()) as err:
             route, pending = la.external_route(['build'], self.env, 'x')
         self.assertEqual((route, pending), (None, None)); self.assertIn('external routing skipped', err.getvalue())
+    def test_the_build_still_runs_with_its_real_rc_when_routing_fails(self):
+        real = la._load_lib
+        def boom(path, name):
+            if path == la.EXTERNAL_LIB: raise SystemExit(0)
+            return real(path, name)
+        for command_rc in (0, 101):
+            la._EXTERNAL['route'] = None
+            with unittest.mock.patch.object(la, '_load_lib', boom):
+                rc, calls, err = self.build(rcs=(command_rc,), proof_on=())
+            self.assertEqual(rc, command_rc); self.assertEqual(len(calls), 1)          # the build ran exactly once (a silent exit 0 would leave no call)
+            self.assertNotIn('--external-proof', calls[0]['cmd']); self.assertIn('external routing skipped', err)
 
 class Pending(Case):
     def test_absent_volume_is_pending_not_an_internal_build(self):
