@@ -243,9 +243,10 @@ def plan(command, workload_class, enrolment_path, original_target, label, owner_
     if code != 0 or doc.get('verdict') != 'ALLOW':
         _unlink(proof_path)
         return None, 'external reservation %s: %s' % (doc.get('verdict', 'REFUSE'), doc.get('reason', 'unknown'))
+    _base = signature(target)
     return {'target': target, 'proof': proof_path, 'enrolment': enrolment_path, 'label': label, 'owner_pid': owner_pid,
             'mount': mount, 'uuid': enrol['uuid'], 'da': da, 'original': os.path.realpath(original_target), 'class': workload_class,
-            'residual_bytes': OFFERED_RESIDUAL_GIB[workload_class] * GIB, 'baseline': signature(target),
+            'residual_bytes': OFFERED_RESIDUAL_GIB[workload_class] * GIB, 'baseline': _base[0], 'baseline_complete': _base[1],
             'internal_bytes': internal_charge(workload_class, charge_bytes, da)}, None
 
 
@@ -264,35 +265,62 @@ def volume_present(plan_, da):
     return current is not None and current.lower() == plan_['uuid'].lower()
 
 
+REASON_CODES = (   # (pattern, stable code): a record never carries the free-text reason, which can embed caller or enrolment strings
+    (r'^pending-timeout', 'pending-timeout'), (r'^volume-absent', 'volume-absent'), (r'^disabled for this invocation', 'disabled'),
+    (r'^external routing is M3', 'not-m3'), (r'^class .* is not offered', 'class-not-offered'), (r'^no resolvable Cargo target', 'no-target'),
+    (r'^target or working directory is protected', 'protected-target'), (r'^no usable enrolment', 'enrolment-unusable'),
+    (r'^enrolment is disabled', 'enrolment-disabled'), (r'^enrolment is incomplete', 'enrolment-incomplete'),
+    (r'^the target is already on the external volume', 'target-on-volume'), (r'^cannot prepare the external target', 'cannot-prepare-target'),
+    (r'^the external target resolved outside', 'target-outside-root'), (r'^external reservation', 'reservation-refused'),
+    (r'^(an empty|empty command|the command|a command word|the script|in the script|not a direct|the cargo subcommand)', 'ineligible-command'))
+
+
+def reason_code(why):
+    for pattern, code in REASON_CODES:
+        if re.match(pattern, str(why)):
+            return code
+    return 'other'
+
+
+def opaque_id(value):
+    return hashlib.sha256(str(value).encode()).hexdigest()[:16]
+
+
 def _append(env, row):
-    """Best effort, O_APPEND, mode 0600, bounded, never follows a symlink; any error is swallowed because this log must never change a build."""
+    """Best effort and bounded: O_APPEND, mode 0600, O_NOFOLLOW, a non-blocking exclusive flock around the size check and the write, and the
+    SERIALISED line plus the current length must stay within DECISIONS_MAX_BYTES. Contention, a full log, or any error skips the record; it never
+    waits and never changes a build."""
     try:
+        import fcntl
         env = os.environ if env is None else env
         path = env.get(DECISIONS_ENV) or DECISIONS_PATH
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
-            if os.fstat(fd).st_size >= DECISIONS_MAX_BYTES:
-                return
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             row['ts'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-            os.write(fd, (json.dumps(row, sort_keys=True) + '\n').encode())
+            line = (json.dumps(row, sort_keys=True) + '\n').encode()
+            if os.fstat(fd).st_size + len(line) > DECISIONS_MAX_BYTES:
+                return
+            os.write(fd, line)
         finally:
-            os.close(fd)
-    except Exception:  # noqa: BLE001 - observability only
+            os.close(fd)   # closing releases the lock
+    except Exception:  # noqa: BLE001 - observability only (includes a busy lock)
         pass
 
 
 def record_decision(label, workload_class, routed, why, original_target, env=None):
-    """Append one line saying whether this job was ROUTED (the route choice, not what the build wrote) and, if not, the reason code, so an excluded or
-    ineligible job is measurable later (the queue entry only shows ext_target when routed). Holds no command line, environment, argv or path: the
-    original target appears only as a hash."""
-    _append(env, {'kind': 'route', 'label': str(label)[:80], 'class': workload_class, 'routed': bool(routed), 'reason': None if routed else str(why)[:160],
-                  'target_sha': hashlib.sha256(str(original_target).encode()).hexdigest()[:16] if original_target else None})
+    """Append one line saying whether this job was ROUTED (the route choice, not what the build wrote) and, if not, a stable reason CODE. The label
+    and the original target appear only as opaque 16-hex ids; no command, argv, environment, path or free-text reason is stored."""
+    _append(env, {'kind': 'route', 'label_id': opaque_id(label), 'class': workload_class if workload_class in OFFERED_RESIDUAL_GIB else 'other',
+                  'routed': bool(routed), 'reason_code': None if routed else reason_code(why),
+                  'target_id': opaque_id(original_target) if original_target else None})
 
 
 def record_output(plan_, observation_, env=None):
-    """Append what was OBSERVED in the mirrored target after the job (observed | unknown | none), separately from the route choice."""
-    _append(env, {'kind': 'output', 'label': str(plan_.get('label'))[:80], 'class': plan_.get('class'), 'observation': observation_})
+    """Append what was OBSERVED in the mirrored target after the job (changed | unknown | none), separately from the route choice."""
+    _append(env, {'kind': 'output', 'label_id': opaque_id(plan_.get('label')), 'class': plan_.get('class') if plan_.get('class') in OFFERED_RESIDUAL_GIB else 'other',
+                  'observation': observation_ if observation_ in ('changed', 'unknown', 'none') else 'unknown'})
 
 
 def begin(command, workload_class, enrolment_path, original_target, label, owner_pid, charge_bytes, da, env=None, host=None, hdd_route=None,
@@ -470,42 +498,49 @@ _SIG_MAX = 512
 
 
 def signature(target):
-    """Cheap, bounded fingerprint of a Cargo target directory: names (and, for files, mtimes) of its entries and the name and mtime of each entry below a profile
-    directory (the directories themselves, never their contents). It does not descend into deps/, .fingerprint/ or incremental/ (thousands of files), yet a build
-    that writes there still moves that directory's mtime. Returns {} for a missing or empty target."""
-    sig = {}
+    """(entries, complete): a cheap, bounded fingerprint of a Cargo target directory. Entries map the names (files: with mtime; directories: name only)
+    of the target's entries, and the name and mtime of each entry below a profile directory; it never descends into deps/, .fingerprint/ or incremental/
+    (thousands of files), yet a build that writes there moves that directory's mtime. `complete` is False when enumeration stopped at the bound or any
+    read failed, so an unreadable or truncated sample is never compared as if it were whole. A missing target is a complete, empty sample."""
+    sig, complete = {}, True
     try:
         with os.scandir(target) as top:
             for e1 in top:
-                if e1.name in _SKIP_NAMES or len(sig) >= _SIG_MAX:
+                if len(sig) >= _SIG_MAX:
+                    return sig, False                         # stop enumerating at the bound
+                if e1.name in _SKIP_NAMES:
                     continue
                 is_dir = e1.is_dir(follow_symlinks=False)
                 sig[e1.name] = 0 if is_dir else e1.stat(follow_symlinks=False).st_mtime_ns   # a profile directory's own mtime moves when a lock file appears
                 if is_dir:
                     with os.scandir(e1.path) as sub:
                         for e2 in sub:
-                            if e2.name not in _SKIP_NAMES and len(sig) < _SIG_MAX:
+                            if len(sig) >= _SIG_MAX:
+                                return sig, False
+                            if e2.name not in _SKIP_NAMES:
                                 sig[e1.name + '/' + e2.name] = e2.stat(follow_symlinks=False).st_mtime_ns
+    except FileNotFoundError:
+        return {}, True
     except OSError:
-        return {}
-    return sig
+        return sig, False
+    return sig, complete
 
 
 def observation(p):
-    """What the job left in the planned target compared with what was there BEFORE it: 'observed' (a new or changed entry, or output into a target
-    that was empty), 'unknown' (the target holds content but nothing changed: a valid no-op or fully warm build, or output elsewhere; content that
-    was already there is NOT attributed to this job) or 'none' (nothing there). Only 'observed' supports a claim that this job wrote on the volume."""
-    now = signature(p['target'])
-    if not now:
+    """What the target shows now compared with the sample taken when the job was planned: 'changed' (an entry that is new or differs from that
+    sample), 'none' (a complete sample that is empty) or 'unknown' (anything else: nothing changed, only removals, or an unreadable or truncated
+    sample on either side). Only 'changed' is positive evidence, and it means the mirrored target changed between planning and the end of the job:
+    it can include the queue wait and a concurrent build into the same mirror, so it does NOT prove this job wrote it. Content that was already there
+    is never attributed to the job."""
+    now, now_ok = signature(p['target'])
+    if now_ok and not now:
         return 'none'
-    before = p.get('baseline')
-    if before is None:
+    before, before_ok = p.get('baseline'), p.get('baseline_complete', False)
+    if not now_ok or before is None or not before_ok:
         return 'unknown'
-    if not before or now != before:
-        return 'observed'
-    return 'unknown'
+    return 'changed' if any(k not in before or before[k] != v for k, v in now.items()) else 'unknown'
 
 
 def honoured(p):
-    """True only when this job's own output was observed in the planned external target (see observation())."""
-    return observation(p) == 'observed'
+    """True only when the mirrored target shows a new or changed entry since planning (see observation(); not proof of attribution)."""
+    return observation(p) == 'changed'
