@@ -126,6 +126,8 @@ process with no heavy-named ancestor plus its whole subtree (shells and test bin
 children and a test binary is one workload, reported with its process count and summed RSS. A workload is idle only when its root is an idle orphan
 and every member is quiet by the same tests, so an orphan `cargo` with an idle `rustc` child no longer refuses; any member that spends CPU, is new, or was active in the first sample makes the whole tree active.
 
+Idle editor analysis trees (SPE-217, founder decision 2026-12-25): a workload is also idle when one of its ancestors is a process named exactly `rust-analyzer` and every member is quiet by the same tests (sleeping, at least 15 minutes old, at most 1 % recent CPU, every field parsed). It is re-proved across the two samples like an orphan, so a member that spends any CPU, is new, was active a moment ago or cannot be parsed makes the whole tree a lane at once, and a real build, another parent or a mixed tree is counted as before. The tree's resident memory stays in the workload record and in every memory check; the check prints a warning naming the excluded trees. Before this, 141 sleeping `cargo` children of one `rust-analyzer` were each a lane, which refused heavy work and, because every refusal re-arms the latch and clears its recovery history, kept the hysteresis latch from recovering. No threshold, latch rule or lane cap changed. Rollback: set `EDITOR_IDLE_DISCOUNT = False` in `scripts/memory-admission.py` (the previous accounting exactly), or revert the change.
+
 ## Measured workload peaks (SPE-150)
 
 Observation only; no admission decision reads it. `disk-admission.py` appends one line per live reservation holder to
