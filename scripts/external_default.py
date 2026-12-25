@@ -501,13 +501,19 @@ def signature(target):
     """(entries, complete): a cheap, bounded fingerprint of a Cargo target directory. Entries map the names (files: with mtime; directories: name only)
     of the target's entries, and the name and mtime of each entry below a profile directory; it never descends into deps/, .fingerprint/ or incremental/
     (thousands of files), yet a build that writes there moves that directory's mtime. `complete` is False when enumeration stopped at the bound or any
-    read failed, so an unreadable or truncated sample is never compared as if it were whole. A missing target is a complete, empty sample."""
-    sig, complete = {}, True
+    read failed, so an unreadable or truncated sample is never compared as if it were whole. Only a target that is absent when first opened is a complete, empty sample; a child or stat that disappears or fails during the walk makes the sample incomplete."""
+    sig = {}
     try:
-        with os.scandir(target) as top:
+        top = os.scandir(target)
+    except FileNotFoundError:
+        return {}, True                                   # the ONLY complete-empty case: the target is absent when it is first opened
+    except OSError:
+        return sig, False
+    try:
+        with top:
             for e1 in top:
                 if len(sig) >= _SIG_MAX:
-                    return sig, False                         # stop enumerating at the bound
+                    return sig, False                     # stop enumerating at the bound
                 if e1.name in _SKIP_NAMES:
                     continue
                 is_dir = e1.is_dir(follow_symlinks=False)
@@ -519,11 +525,9 @@ def signature(target):
                                 return sig, False
                             if e2.name not in _SKIP_NAMES:
                                 sig[e1.name + '/' + e2.name] = e2.stat(follow_symlinks=False).st_mtime_ns
-    except FileNotFoundError:
-        return {}, True
-    except OSError:
+    except OSError:                                        # includes a child or a stat that disappeared during the walk: the sample is incomplete
         return sig, False
-    return sig, complete
+    return sig, True
 
 
 def observation(p):
