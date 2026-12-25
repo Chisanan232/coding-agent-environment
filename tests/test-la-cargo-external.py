@@ -101,6 +101,19 @@ class Termination(Case):
         with unittest.mock.patch.object(la, '_load_lib', self.term(signal.SIGHUP)):
             with self.assertRaises(SystemExit): self.build(calls=calls, proof_on=())
         self.assertEqual(calls, [])
+    def test_a_stop_raised_inside_the_nested_writer_call_never_starts_the_build(self):
+        import signal
+        real = la._load_lib
+        def load(path, name):
+            mod = real(path, name)
+            if path == la.HDD_ROUTE_LIB:
+                mod.main = lambda argv, da=None, out=None: la._terminate(signal.SIGTERM, None)   # the handler function, called directly: no signal
+            return mod
+        calls = []
+        with unittest.mock.patch.object(la, '_load_lib', load):
+            with self.assertRaises(SystemExit) as caught: self.build(calls=calls, proof_on=())
+        self.assertEqual((caught.exception.code, calls), (128 + signal.SIGTERM, []))
+        self.assertEqual([n for n in os.listdir(self.e.res) if n.endswith('.res')], [])
     def test_an_import_failure_exit_without_a_signal_is_still_the_internal_path(self):
         def boom(path, name): raise SystemExit(0)
         self.assertEqual(la._TERMINATING, [])

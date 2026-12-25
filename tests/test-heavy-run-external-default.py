@@ -113,6 +113,19 @@ class Apply(Case):
         def boom(path, name): raise SystemExit(0)                              # control: an import-time exit with no signal is still the legacy path
         b = self.args()
         with unittest.mock.patch.object(hr, '_load_lib', boom), contextlib.redirect_stderr(io.StringIO()): self.assertIsNone(hr.default_external(b, self.env))
+    def test_a_stop_raised_inside_the_nested_writer_call_is_not_absorbed(self):
+        import signal
+        self.addCleanup(hr._TERMINATING.clear); hr._TERMINATING.clear()
+        real = hr._load_lib
+        def load(path, name):
+            mod = real(path, name)
+            if path == hr.HDD_ROUTE_LIB:
+                mod.main = lambda argv, da=None, out=None: hr._terminate(signal.SIGHUP, None)    # the handler function, called directly: no signal
+            return mod
+        a = self.args()
+        with unittest.mock.patch.object(hr, '_load_lib', load), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught: hr.default_external(a, self.env)
+        self.assertEqual(caught.exception.code, 128 + signal.SIGHUP); self.assertEqual(a.bytes, 10 * G); self.assertEqual(a.external_proof, '')
     def test_any_exception_is_legacy(self):
         self.e.da._cargo_target_dir = lambda *x, **k: (_ for _ in ()).throw(RuntimeError('x'))
         a = self.args(); route, err = self.run_default(a); self.assertIsNone(route); self.assertIn('skipped', err); self.assertEqual(a.bytes, 10 * G)
