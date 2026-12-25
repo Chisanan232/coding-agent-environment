@@ -1077,7 +1077,8 @@ class Env:
 
     def _advance(self):
         """Run one `queue advance`. A slow one is left to finish on its own (never signalled); the next tick's spacing covers it."""
-        proc = subprocess.Popen([sys.executable, str(HERE / 'disk-admission.py'), 'queue', 'advance', '--json'], stdout=subprocess.PIPE,
+        # `queue advance` has no --json (only `queue status` does): passing it made every advance exit 2 in argparse.
+        proc = subprocess.Popen([sys.executable, str(HERE / 'disk-admission.py'), 'queue', 'advance'], stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, text=True, start_new_session=True)
         try:
             out, _ = proc.communicate(timeout=180)
@@ -1147,6 +1148,8 @@ def recovery_phrase(actions, exhausted):
         return 'lapsed'
     if any(a.get('wait') == 'expiry-near' for a in actions):
         return 'wait-expiry-near'
+    if any(a.get('advance') == 'failed' for a in actions):
+        return 'advance-failed'
     if any(a.get('advance') == 'ran' for a in actions):
         return 'advance-tried'
     if any(a.get('advance') == 'would-run' for a in actions):
@@ -1374,7 +1377,9 @@ def _tick_locked(env, directory, act, if_due, advance_only=False):
                 outcome = env.advance()
             except Exception as exc:
                 outcome = {'exit': None, 'out': '%s' % type(exc).__name__}
-            result['actions'].append({'advance': 'ran', 'exit': outcome.get('exit')})
+            # A non-zero exit, or no exit and no sign that it is still running, is a failed advance: say so (the bound above already counted it).
+            still = outcome.get('exit') is None and str(outcome.get('out') or '').startswith('still running')
+            result['actions'].append({'advance': 'ran' if still or outcome.get('exit') == 0 else 'failed', 'exit': outcome.get('exit')})
             if memory_only:      # a recovering latch needs its own sample (see _sample_memory)
                 try:
                     sampled = env.sample_memory()
