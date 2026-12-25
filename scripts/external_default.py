@@ -295,7 +295,7 @@ def _append(env, row):
     try:
         import fcntl
         env = os.environ if env is None else env
-        path = env.get(DECISIONS_ENV) or DECISIONS_PATH
+        path = env.get(DECISIONS_ENV) or os.environ.get(DECISIONS_ENV) or DECISIONS_PATH   # the process override also applies to a caller-built env dict (test isolation)
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
