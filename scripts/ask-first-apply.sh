@@ -21,11 +21,16 @@ KIND="${ASK_FIRST_KIND:-merge-scope}"
 RUNNER_BIN="$HOME/.claude/bin/owner-merge-runner"   # the exact path the allow rule names; deliberately not overridable
 case "$KIND" in
   merge-scope)   RENDER="--merge-scope";   CAND="$ROOT/docs/examples/candidate-settings-merge-scope.example.json"; RECORD="$BACKUPS/ask-first-rollback.json";;
-  trusted-allow) RENDER="--trusted-allow"; CAND="";                                                                RECORD="$BACKUPS/trusted-allow-rollback.json";;
+  trusted-allow) RENDER="--trusted-allow${TRUSTED_ALLOW_REPO:+ --trusted-allow-repo $TRUSTED_ALLOW_REPO}"; CAND="";                                                                RECORD="$BACKUPS/trusted-allow-rollback.json";;
   *) echo "REFUSED: unknown ASK_FIRST_KIND" >&2; exit 1;;
 esac
 
 die() { echo "REFUSED: $*" >&2; exit 1; }
+if [ -n "${TRUSTED_ALLOW_REPO:-}" ]; then
+  [ "$KIND" = "trusted-allow" ] || die "TRUSTED_ALLOW_REPO is only valid for the trusted-allow kind"
+  [[ "$TRUSTED_ALLOW_REPO" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$ ]] && [[ "${TRUSTED_ALLOW_REPO#*/}" != "." && "${TRUSTED_ALLOW_REPO#*/}" != ".." ]] \
+    || die "TRUSTED_ALLOW_REPO must be a literal OWNER/REPO"
+fi
 field() { python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
 
 [ -f "$LIVE" ] || die "live settings not found: $LIVE"
@@ -52,6 +57,13 @@ else
   [ -f "$RUNNER_BIN" ] && [ -x "$RUNNER_BIN" ] || die "owner-merge-runner is not installed at $RUNNER_BIN; run scripts/install-owner-merge-runner.sh first"
   cmp -s "$ROOT/scripts/owner-merge-runner.py" "$RUNNER_BIN" || die "the installed runner differs from this checkout's scripts/owner-merge-runner.py; re-run scripts/install-owner-merge-runner.sh --update"
   echo "runner: installed at $RUNNER_BIN and identical to this checkout"
+  if [ -n "${TRUSTED_ALLOW_REPO:-}" ]; then
+    # A repository-scoped rule is only as narrow as the runner's refusal of a second --repo: prove the installed runner does that (usage error 64,
+    # raised before any gh or allowlist access) instead of trusting the identity check alone.
+    rc=0; "$RUNNER_BIN" --repo a/b --pr 1 --expect-head 0000000000000000000000000000000000000000 --review-evidence /nonexistent --repo c/d >/dev/null 2>&1 || rc=$?
+    [ "$rc" = "64" ] || die "the installed runner does not refuse a repeated --repo (exit $rc, expected 64); run scripts/install-owner-merge-runner.sh --update"
+    echo "runner: refuses a repeated --repo (scoped rule is safe)"
+  fi
 fi
 python3 "$WSP" lint-settings "$CAND" >/dev/null || die "candidate lint is not CLEAN"
 echo "candidate: lint CLEAN ($KIND)"

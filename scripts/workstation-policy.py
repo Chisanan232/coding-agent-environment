@@ -271,16 +271,23 @@ MERGE_SCOPE_COMMANDS = ["gh pr merge 5", "gh pr merge 5 --repo o/r --merge --mat
 
 # Trusted ALLOW (SPE-118): the one allow rule that lets the validating runner merge without a prompt. The runner (structured args, exact head pin, evidence,
 # checks, audit) is the enforcement boundary; this rule only lets that one program start. It names no `gh` command, so none of the merge asks match it.
-TRUSTED_RUNNER_RULE_RE = re.compile(r"Bash\((/[^ *()]+)/\.claude/bin/owner-merge-runner --repo \* --pr \* --expect-head \* --review-evidence \*\)")
+# Same shape the runner itself accepts (owner-merge-runner REPO_RE): an alphanumeric owner, and a name that is not `.` or `..`.
+_TRUSTED_REPO_PATTERN = r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.{1,2}\Z)[A-Za-z0-9._-]{1,100}"
+TRUSTED_REPO_RE = re.compile(_TRUSTED_REPO_PATTERN)
+TRUSTED_RUNNER_RULE_RE = re.compile(r"Bash\((/[^ *()]+)/\.claude/bin/owner-merge-runner --repo (\*|" + _TRUSTED_REPO_PATTERN.replace("\\Z", "(?= )") + r") --pr \* --expect-head \* --review-evidence \*\)")
 
 
-def trusted_runner_rule(home):
-    return f"Bash({home}/.claude/bin/owner-merge-runner --repo * --pr * --expect-head * --review-evidence *)"
+def trusted_runner_rule(home, repo=None):
+    """repo=None keeps the original wildcard rule. A literal OWNER/REPO scopes the rule to that one repository (the runner also refuses repeated
+    options, so a `--pr *` wildcard cannot carry a second `--repo`)."""
+    if repo is not None and not TRUSTED_REPO_RE.fullmatch(repo):
+        raise ValueError(f"repository must be a literal OWNER/REPO (no wildcard, space or extra characters): {repo!r}")
+    return f"Bash({home}/.claude/bin/owner-merge-runner --repo {repo or '*'} --pr * --expect-head * --review-evidence *)"
 
 
-def trusted_allow_candidate(home=None):
+def trusted_allow_candidate(home=None, repo=None):
     """One allow rule, nothing else: no ask, no deny, no autoMode, no hook. The merge asks stay, so a direct `gh pr merge` still asks."""
-    rule = trusted_runner_rule(home or os.path.expanduser("~"))
+    rule = trusted_runner_rule(home or os.path.expanduser("~"), repo)
     return {
         "_scope_note": "Candidate only. Review and deploy by hand with candidate-rollout.py; never applied automatically. Adds the single allow rule for the validating "
                        "owner-merge-runner at its installed path. Adds no ask, no deny and no autoMode change; the direct-merge asks stay, so a direct gh pr merge still asks. "
@@ -425,6 +432,7 @@ def main(argv=None):
     r.add_argument("--asks-only", action="store_true", help="omit the autoMode block (minimal canary candidate)")
     r.add_argument("--proxy-scoped", action="store_true", help="SPE-119 candidate: retire the broad rtk proxy ask, add scoped asks and allows")
     r.add_argument("--trusted-allow", action="store_true", help="SPE-118 candidate: the single allow rule for the installed owner-merge-runner (no ask, no autoMode)")
+    r.add_argument("--trusted-allow-repo", help="with --trusted-allow: scope the single runner rule to this literal OWNER/REPO (no wildcard)")
     r.add_argument("--merge-scope", action="store_true", help="SPE-118 candidate: ask for every direct merge route (no allow, no autoMode change)")
     r.add_argument("--owner-allow-file", help="JSON array of owner-authored autoMode.allow entries to append after $defaults (each is linted; the agent never writes this text)")
     lint = sub.add_parser("lint-settings")
@@ -446,7 +454,9 @@ def main(argv=None):
         if a.cmd == "render-settings":
             if (a.merge_scope or a.trusted_allow) and (a.proxy_scoped or a.asks_only or (a.merge_scope and a.trusted_allow)):
                 raise ValueError("--merge-scope and --trusted-allow cannot be combined with each other, --proxy-scoped or --asks-only")
-            cand = trusted_allow_candidate() if a.trusted_allow else merge_scope_candidate() if a.merge_scope else proxy_scoped_candidate() if a.proxy_scoped else candidate(a.kind, asks_only=a.asks_only)
+            if a.trusted_allow_repo and not a.trusted_allow:
+                raise ValueError("--trusted-allow-repo requires --trusted-allow")
+            cand = trusted_allow_candidate(repo=a.trusted_allow_repo) if a.trusted_allow else merge_scope_candidate() if a.merge_scope else proxy_scoped_candidate() if a.proxy_scoped else candidate(a.kind, asks_only=a.asks_only)
             if a.owner_allow_file:
                 owner_allow = load_owner_allow(a.owner_allow_file)
                 if "autoMode" not in cand:

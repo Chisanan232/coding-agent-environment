@@ -166,9 +166,15 @@ def compat(live, merged, candidate, report_conflicts=(), owner_allow=()):
             home = wsp.TRUSTED_RUNNER_RULE_RE.fullmatch(rule).group(1)
             if home != os.path.expanduser("~"):
                 out.append(f"BLOCKING the runner allow rule names {home!r}, which is not this user's home; it would allow a program at a path nobody verified")
-            probe = f"{home}/.claude/bin/owner-merge-runner --repo o/r --pr 7 --expect-head {'a' * 40} --review-evidence /tmp/e.json"
+            rule_repo = wsp.TRUSTED_RUNNER_RULE_RE.fullmatch(rule).group(2)
+            narrow = rule_repo != "*"
+            probe = f"{home}/.claude/bin/owner-merge-runner --repo {rule_repo if narrow else 'o/r'} --pr 7 --expect-head {'a' * 40} --review-evidence /tmp/e.json"
             if pr.static_decision(probe, merged_perm) != "allow":
                 out.append(f"BLOCKING the runner command would not be allowed after the merge (an ask or deny matches it, or no allow does): {pr.static_decision(probe, merged_perm)}")
+            if narrow:
+                other = probe.replace(f"--repo {rule_repo}", "--repo other-owner/other-repo", 1)
+                if pr.static_decision(other, merged_perm) == "allow":
+                    out.append(f"BLOCKING the repository-scoped runner rule would also allow another repository: {other!r}")
         for cmd in wsp.MERGE_SCOPE_COMMANDS + ["rtk " + c for c in wsp.MERGE_SCOPE_COMMANDS]:
             if pr.static_decision(cmd, merged_perm) != "ask":
                 out.append(f"BLOCKING trusted allow requires ASK-first: direct merge would not ask (prefix-rule emulator): {cmd!r} -> {pr.static_decision(cmd, merged_perm)}")

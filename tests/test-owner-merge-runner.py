@@ -1587,6 +1587,21 @@ class ArgvFixedness(Base):
         self.assertEqual((code, json.loads(rc_out)["login"]), (0, "chisanan232"))
         self.assertEqual(log.read_text().split(), ["api", "user", "---"])
 
+    def test_a_repeated_option_is_a_usage_error_so_a_wildcard_allow_rule_cannot_carry_a_second_repo(self):
+        base = ["--repo", REPO, "--pr", "7", "--expect-head", HEAD, "--review-evidence", "x"]
+        for dup in (["--repo", "other-owner/other-repo"], ["--repo=other-owner/other-repo"], ["--pr", "8"], ["--expect-head", HEAD],
+                    ["--review-evidence", "y"], ["--dry-run", "--dry-run"]):
+            r = subprocess.run([sys.executable, str(ROOT / "scripts/owner-merge-runner.py")] + base + dup, capture_output=True, text=True)
+            self.assertEqual(r.returncode, omr.EXIT_USAGE, dup)
+        # abbreviations are not accepted (allow_abbrev=False), so `--rep` cannot smuggle a second repo
+        for ab in (["--rep", "other-owner/other-repo"], ["--rep=other-owner/other-repo"], ["--re", "x"], ["--repo-x", "y"]):
+            r = subprocess.run([sys.executable, str(ROOT / "scripts/owner-merge-runner.py")] + base + ab, capture_output=True, text=True)
+            self.assertEqual(r.returncode, omr.EXIT_USAGE, ab)
+        # the same shape inside the position a `--pr *` wildcard would span
+        r = subprocess.run([sys.executable, str(ROOT / "scripts/owner-merge-runner.py"), "--repo", REPO, "--pr", "7", "--repo", "other-owner/other-repo",
+                            "--expect-head", HEAD, "--review-evidence", "x"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, omr.EXIT_USAGE)
+
     def test_cli_has_no_gh_path_allowlist_or_audit_override(self):
         for flag in ("--gh-path", "--allowlist", "--audit-log"):
             r = subprocess.run([sys.executable, str(ROOT / "scripts/owner-merge-runner.py"), flag, "/tmp/x",
