@@ -176,5 +176,30 @@ class Pins(unittest.TestCase):
     def test_residuals_match_the_admission_table(self):
         self.assertEqual(E.OFFERED_RESIDUAL_GIB, dict(REAL.EXTERNAL_RESIDUAL_GIB))
 
+class Termination(unittest.TestCase):
+    """The wrapper's stop request must cross the nested writer call; a writer that exits on its own is only a failed writer. Pure mocks: no signal is
+    sent, nothing is installed and nothing is deleted."""
+    @staticmethod
+    def marked(code=143):
+        stop = SystemExit(code); stop.cae_termination = True; return stop
+    def hdd(self, exc):
+        def main(argv, da=None, out=None): raise exc
+        return types.SimpleNamespace(main=main)
+    def test_a_marked_stop_passes_through_the_writer_call(self):
+        for argv in (['reap'], ['release'], ['refresh'], ['reserve']):
+            with self.assertRaises(SystemExit) as caught: E._call(self.hdd(self.marked()), argv)
+            self.assertEqual(caught.exception.code, 143)
+    def test_a_writer_that_exits_on_its_own_is_a_writer_error_not_a_stop(self):
+        for exc in (SystemExit(2), SystemExit(0), SystemExit(143), ValueError('x'), OSError('x')):
+            self.assertEqual(E._call(self.hdd(exc), ['reap']), (2, {'verdict': 'REFUSE', 'reason': 'writer-error'}), repr(exc))
+    def test_begin_does_not_continue_after_a_stop_in_the_reap_call(self):
+        e = Env('term-begin'); stop = self.marked()
+        with self.assertRaises(SystemExit): E.begin(['cargo', 'build', '-p', 'x'], 'build-crate', e.enrol, e.orig, 'job1', os.getpid(), 10 * G, e.da, env={}, hdd_route=self.hdd(stop), wait_s=0, poll_s=0.01)
+        self.assertEqual([n for n in os.listdir(e.res) if n.endswith('.res')], [])      # nothing reserved after the stop
+    def test_release_and_refresh_do_not_absorb_a_stop(self):
+        p = {'enrolment': 'x', 'label': 'job1', 'target': 'y', 'owner_pid': os.getpid(), 'proof': os.path.join(BASE, 'no-such-proof'), 'da': None}
+        for call in (lambda: E.release_plan(p, self.hdd(self.marked())), lambda: E.refresh_plan(p, self.hdd(self.marked()))):
+            with self.assertRaises(SystemExit): call()
+
 if __name__ == '__main__':
     unittest.main()
