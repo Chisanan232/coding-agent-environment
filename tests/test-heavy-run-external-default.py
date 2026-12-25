@@ -127,6 +127,13 @@ class Lifecycle(Case):
         with unittest.mock.patch.object(hr, 'admitted', fake), contextlib.redirect_stderr(err):
             rc = hr.admitted_external(a, self.env, route)
         self.assertEqual(rc, 0); self.assertNotIn('WARNING', err.getvalue()); self.assertIn('not counted as this job', err.getvalue())
+    def test_a_log_that_is_not_private_is_skipped_and_the_job_outcome_is_unchanged(self):
+        log = os.path.join(self.e.root, 'shared.jsonl'); open(log, 'w').close(); os.chmod(log, 0o644); self.env[E.DECISIONS_ENV] = log      # group/other readable
+        for command_rc in (0, 101):
+            self.env['CARGO_TARGET_DIR'] = self.e.orig                                                                        # a fresh job: the previous one rewrote the env
+            a = self.args(); rc, calls, err = self.run_ext(a, [dict(rc=command_rc, write=True)])
+            self.assertEqual(rc, command_rc); self.assertEqual(len(calls), 1); self.assertFalse(os.path.exists(os.path.join(self.e.res, 'job1.res')))   # same exit code, released
+        self.assertEqual(os.path.getsize(log), 0); self.assertEqual(os.stat(log).st_mode & 0o777, 0o644)       # nothing written, nothing repaired
     def test_not_honoured_warns(self):
         a = self.args(); rc, calls, err = self.run_ext(a, [dict(rc=0, write=False)]); self.assertIn('wrote nothing', err)
     def test_release_even_when_admitted_raises(self):

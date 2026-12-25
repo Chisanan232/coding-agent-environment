@@ -185,9 +185,9 @@ class DecisionLog(unittest.TestCase):
         finally: E.DECISIONS_MAX_BYTES = old
         size = os.path.getsize(log); self.assertLessEqual(size, 2000); self.assertGreater(size, 0); self.assertTrue(all(json.loads(l) for l in open(log)))
     def test_the_serialised_line_never_pushes_the_log_over_the_cap(self):
-        e = Env('dlc'); log = os.path.join(e.root, 'd.jsonl'); open(log, 'wb').write(b'x' * (E.DECISIONS_MAX_BYTES - 1))   # one byte below the cap
+        e = Env('dlc'); log = os.path.join(e.root, 'd.jsonl'); open(log, 'wb').write(b'x' * (E.DECISIONS_MAX_BYTES - 1)); os.chmod(log, 0o600)   # one byte below the cap
         E.record_decision('job', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: log}); self.assertEqual(os.path.getsize(log), E.DECISIONS_MAX_BYTES - 1)
-        open(log, 'wb').write(b'x' * (E.DECISIONS_MAX_BYTES - 10**4)); E.record_decision('job', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: log})
+        open(log, 'wb').write(b'x' * (E.DECISIONS_MAX_BYTES - 10**4)); os.chmod(log, 0o600); E.record_decision('job', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: log})
         self.assertGreater(os.path.getsize(log), E.DECISIONS_MAX_BYTES - 10**4); self.assertLessEqual(os.path.getsize(log), E.DECISIONS_MAX_BYTES)
     def test_a_writer_that_cannot_take_the_lock_skips_and_never_waits(self):
         import fcntl
@@ -208,8 +208,46 @@ class DecisionLog(unittest.TestCase):
         for why, code in (('external routing is M3 (darwin arm64) only', 'not-m3'), ('class x is not offered', 'class-not-offered'), ('volume-absent: gone', 'volume-absent'),
                           ('external reservation REFUSE: floor', 'reservation-refused'), ('the script contains a backslash', 'ineligible-command'), ('enrolment is disabled', 'enrolment-disabled')):
             self.assertEqual(E.reason_code(why), code, why)
+    def test_an_existing_log_that_is_not_a_private_regular_file_is_never_written(self):
+        """Harmless fake metadata: the descriptor's fstat is replaced, the real file stays empty. The record is skipped, nothing is repaired, and the
+        routing outcome is identical to a run with a healthy log."""
+        import stat as st_mod
+        real = os.fstat
+        def fake(mode=None, uid=None):
+            def fstat(fd):
+                r = real(fd)
+                class Meta:
+                    st_mode = mode if mode is not None else r.st_mode; st_uid = uid if uid is not None else r.st_uid; st_size = r.st_size
+                return Meta
+            return fstat
+        me = os.getuid(); cases = {'fifo': (st_mod.S_IFIFO | 0o600, None), 'directory': (st_mod.S_IFDIR | 0o700, None), 'character device': (st_mod.S_IFCHR | 0o600, None),
+                                   'other owner': (None, me + 1), 'group readable': (st_mod.S_IFREG | 0o640, None), 'world readable': (st_mod.S_IFREG | 0o604, None),
+                                   'group writable': (st_mod.S_IFREG | 0o620, None), 'world writable': (st_mod.S_IFREG | 0o602, None)}
+        outcomes = {}
+        for name, (mode, uid) in cases.items():
+            e = Env('dlm-' + name.replace(' ', '')); log = os.path.join(e.root, 'd.jsonl'); open(log, 'w').close(); os.chmod(log, 0o600); env = {E.DECISIONS_ENV: log}
+            class FakeOs:
+                fstat = staticmethod(fake(mode, uid))
+                def __getattr__(self, name): return getattr(os, name)
+            with unittest.mock.patch.object(E, 'os', FakeOs()):
+                p, why = E.begin(['cargo', 'build'], 'build-crate', e.enrol, e.orig, 'job-m', os.getpid(), 10 * G, e.da, env=env, host=('darwin', 'arm64'), hdd_route=R, wait_s=0, poll_s=1, notify=lambda m: None)
+                E.record_output(p, 'unknown', env) if p else None
+            self.assertEqual(os.path.getsize(log), 0, name)                                   # skipped: nothing written
+            self.assertEqual(os.stat(log).st_mode & 0o777, 0o600, name)                       # and no permission repair either way
+            outcomes[name] = (p is not None, why); E.release_plan(p, R) if p else None
+        self.assertEqual(set(outcomes.values()), {(True, None)})                              # the job was routed exactly as with a healthy log
+    def test_real_group_or_world_accessible_existing_files_are_skipped_and_private_ones_are_written(self):
+        for mode, written in ((0o600, True), (0o400 | 0o200, True), (0o640, False), (0o660, False), (0o644, False), (0o666, False), (0o604, False)):
+            e = Env('dlr-%o' % mode); log = os.path.join(e.root, 'd.jsonl'); open(log, 'w').close(); os.chmod(log, mode)
+            E.record_decision('job', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: log})
+            self.assertEqual(os.path.getsize(log) > 0, written, oct(mode)); self.assertEqual(os.stat(log).st_mode & 0o777, mode, oct(mode))   # never chmod'd
+    def test_a_new_log_is_created_private_and_a_symlink_is_still_refused(self):
+        e = Env('dln'); log = os.path.join(e.root, 'new.jsonl'); E.record_decision('job', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: log})
+        self.assertEqual(os.stat(log).st_mode & 0o777, 0o600); self.assertGreater(os.path.getsize(log), 0)
+        target = os.path.join(e.root, 'real.jsonl'); open(target, 'w').close(); os.chmod(target, 0o600); link = os.path.join(e.root, 'ln.jsonl'); os.symlink(target, link)
+        E.record_decision('job', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: link}); self.assertEqual(os.path.getsize(target), 0)
     def test_log_is_bounded(self):
-        e = Env('dlb'); log = os.path.join(e.root, 'd.jsonl'); open(log, 'w').write('x' * E.DECISIONS_MAX_BYTES)
+        e = Env('dlb'); log = os.path.join(e.root, 'd.jsonl'); open(log, 'w').write('x' * E.DECISIONS_MAX_BYTES); os.chmod(log, 0o600)
         E.record_decision('j', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: log}); self.assertEqual(os.path.getsize(log), E.DECISIONS_MAX_BYTES)
 
 class Observation(unittest.TestCase):
