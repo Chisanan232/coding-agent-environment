@@ -43,7 +43,7 @@ DEFAULT_SUPERVISOR = HOME / ".local/share/engineering-supervisor/state"
 DEFAULT_RECLAIM = HOME / ".cache/coding-agent-environment/reclaim"
 DEFAULT_REPO = "Chisanan232/coding-agent-environment"
 SCHEMA = 1
-RECLAIM_STATES = ("none", "valid", "expiring", "expired", "invalid", "unsafe")
+RECLAIM_STATES = ("none", "valid", "expiring", "expired")
 MAX_JSON_BYTES = 4 << 20
 DEFAULT_TAIL_BYTES = 8 << 20
 LIVE_END = ("released", "expired", "cancelled")
@@ -172,28 +172,31 @@ def _reclaim_lib():
 
 
 def observe_reclaim_marker(directory, now=None):
-    """State of the newest target-reclaim authorization marker (its own deadline, read-only): none | valid | expiring | expired | invalid | unsafe.
-    Only the id and the state are kept, so an unchanged state never repeats."""
+    """State of the newest *readable* target-reclaim authorization marker (its own deadline, read-only): none | valid | expiring | expired, plus how many
+    marker files cannot be read (corrupt or unsafe). An unreadable file never replaces a readable marker's state. Only the id, the state and the count
+    are kept, so an unchanged situation never repeats."""
     import time
     lib = _reclaim_lib()
     directory = str(directory)
     try:
         names = sorted(n for n in os.listdir(directory) if n.startswith("target-reclaim-consumed-") and n.endswith(".json"))
     except OSError:
-        return {"id": "", "state": "none"}
-    newest = None
+        return {"id": "", "state": "none", "unreadable": 0}
+    newest, unreadable = None, 0
     for name in names:
         ident = name[len("target-reclaim-consumed-"):-len(".json")]
         info = lib.marker_status(directory, ident, time.time() if now is None else now)
         if info["state"] == "absent":
             continue                                       # vanished between the listing and the read: no marker, not a state
-        # A marker that cannot be read (corrupt or unsafe) has no `started`: it ranks above every readable one so that it is reported as such, never hidden.
-        key = info.get("started") or "\uffff"
+        if info["state"] in ("invalid", "unsafe"):
+            unreadable += 1
+            continue
+        key = info.get("started") or ""
         if newest is None or key > newest[0]:
             newest = (key, ident, info)
     if newest is None:
-        return {"id": "", "state": "none"}
-    return {"id": clean(newest[1], 60), "state": newest[2]["state"]}
+        return {"id": "", "state": "none", "unreadable": unreadable}
+    return {"id": clean(newest[1], 60), "state": newest[2]["state"], "unreadable": unreadable}
 
 
 def gh_prs(repo):
@@ -233,7 +236,7 @@ VALIDATORS = {
     "supervisor": lambda v: isinstance(v, dict) and isinstance(v.get("telegram"), str) and _strs(v.get("open_incidents"))
     and isinstance(v.get("provider_maintenance"), bool),
     "prs": lambda v: isinstance(v, list) and all(_int(n) for n in v),
-    "reclaim": lambda v: isinstance(v, dict) and isinstance(v.get("id"), str) and v.get("state") in RECLAIM_STATES,
+    "reclaim": lambda v: isinstance(v, dict) and isinstance(v.get("id"), str) and v.get("state") in RECLAIM_STATES and _int(v.get("unreadable", 0)) and v.get("unreadable", 0) >= 0,
 }
 
 
@@ -253,9 +256,11 @@ def reclaim_phrase(rc):
         return f"reclaim marker {rc['id']} expiring: renewal decision due"
     if rc["state"] == "expired":
         return f"reclaim marker {rc['id']} expired: reclaim apply refused, other work unaffected, renewal decision needed"
-    if rc["state"] in ("invalid", "unsafe"):
-        return f"reclaim marker {rc['id']} {rc['state']}: reclaim apply refused"
     return ""
+
+
+def unreadable_phrase(rc):
+    return f"reclaim marker file(s) unreadable ({rc['unreadable']}): corrupt or unsafe, never used by apply"
 
 
 def delta(old, new):
@@ -299,12 +304,15 @@ def delta(old, new):
         if os_["provider_maintenance"] != ns["provider_maintenance"]:
             notify.append("provider maintenance " + ("present" if ns["provider_maintenance"] else "absent"))
     orc, nrc = old.get("reclaim"), new.get("reclaim")
-    if orc is not None and nrc is not None and (orc != nrc):
-        phrase = reclaim_phrase(nrc)
-        if phrase:
-            notify.append(phrase)
-        elif orc["state"] in ("expiring", "expired") and nrc["state"] == "valid":
-            notify.append(f"reclaim marker renewed ({nrc['id']})")
+    if orc is not None and nrc is not None:
+        if (orc["id"], orc["state"]) != (nrc["id"], nrc["state"]):
+            phrase = reclaim_phrase(nrc)
+            if phrase:
+                notify.append(phrase)
+            elif orc["state"] in ("expiring", "expired") and nrc["state"] == "valid":
+                notify.append(f"reclaim marker renewed ({nrc['id']})")
+        if nrc.get("unreadable", 0) > orc.get("unreadable", 0):
+            notify.append(unreadable_phrase(nrc))
     op, np_ = old.get("prs"), new.get("prs")
     if op is not None and np_ is not None:
         for number in sorted(set(np_) - set(op)):
@@ -388,6 +396,8 @@ def run(args, pr_provider=gh_prs):
         phrase = reclaim_phrase(current["reclaim"])
         if phrase:
             notify.append(phrase)
+        if current["reclaim"].get("unreadable", 0) > 0:
+            notify.append(unreadable_phrase(current["reclaim"]))
     if previous is None and not notify:
         line = "QUIET"
     elif notify:
