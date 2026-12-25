@@ -141,6 +141,41 @@ class Lifecycle(unittest.TestCase):
     def test_honoured(self):
         e = Env('hon'); p, _ = e.plan(); self.assertFalse(E.honoured(p)); open(os.path.join(p['target'], 'CACHEDIR.TAG'), 'w').close(); self.assertTrue(E.honoured(p))
 
+class DecisionLog(unittest.TestCase):
+    """record_decision(): one line per begin() outcome, no command or path, bounded, never raises."""
+    def run_begin(self, tag, command=('cargo', 'build'), **kw):
+        e = Env(tag); log = os.path.join(e.root, 'decisions.jsonl'); env = {E.DECISIONS_ENV: log}
+        p, why = E.begin(list(command), 'build-crate', e.enrol, e.orig, 'job-' + tag, os.getpid(), 10 * G, e.da, env=env, host=kw.get('host', ('darwin', 'arm64')),
+                         hdd_route=R, wait_s=kw.get('wait_s', 0), poll_s=1, notify=lambda m: None)
+        return e, log, p, why
+    def lines(self, log):
+        return [json.loads(l) for l in open(log)] if os.path.exists(log) else []
+    def test_routed_job_is_recorded_without_command_or_path(self):
+        e, log, p, why = self.run_begin('dlr', command=('cargo', 'build', '-p', 'uniquepkgname'))
+        self.assertIsNotNone(p, why); rows = self.lines(log); self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]['routed'], rows[0]['reason'], rows[0]['label'], rows[0]['class']), (True, None, 'job-dlr', 'build-crate'))
+        text = open(log).read(); self.assertNotIn('uniquepkgname', text); self.assertNotIn(e.root, text); self.assertEqual(len(rows[0]['target_sha']), 16)
+        self.assertEqual(os.stat(log).st_mode & 0o777, 0o600); E.release_plan(p, R)
+    def test_ineligible_job_records_the_reason(self):
+        e, log, p, why = self.run_begin('dli', command=('python3', 'check.py'))
+        self.assertIsNone(p); rows = self.lines(log); self.assertEqual(len(rows), 1); self.assertFalse(rows[0]['routed']); self.assertEqual(rows[0]['reason'], why)
+    def test_protected_target_records_the_reason(self):
+        e = Env('dlp'); log = os.path.join(e.root, 'd.jsonl'); orig = os.path.join(e.root, 'private-target-x', 'target')
+        p, why = E.begin(['cargo', 'build'], 'build-crate', e.enrol, orig, 'j', os.getpid(), 10 * G, e.da, env={E.DECISIONS_ENV: log}, host=('darwin', 'arm64'), hdd_route=R, wait_s=0)
+        self.assertIsNone(p); self.assertIn('protected', self.lines(log)[0]['reason'])
+    def test_absent_volume_timeout_is_recorded_once(self):
+        e = Env('dla'); e.da.external_uuid_of = lambda path: None; log = os.path.join(e.root, 'd.jsonl')
+        p, why = E.begin(['cargo', 'build'], 'build-crate', e.enrol, e.orig, 'j', os.getpid(), 10 * G, e.da, env={E.DECISIONS_ENV: log}, host=('darwin', 'arm64'), hdd_route=R,
+                         wait_s=0, poll_s=1, notify=lambda m: None)
+        self.assertTrue(why.startswith('pending-timeout')); rows = self.lines(log); self.assertEqual(len(rows), 1); self.assertTrue(rows[0]['reason'].startswith('pending-timeout'))
+    def test_unwritable_or_symlinked_log_never_raises_or_follows(self):
+        e = Env('dlu'); target = os.path.join(e.root, 'victim'); open(target, 'w').write('keep'); link = os.path.join(e.root, 'link.jsonl'); os.symlink(target, link)
+        E.record_decision('j', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: link}); self.assertEqual(open(target).read(), 'keep')
+        E.record_decision('j', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: os.path.join(target, 'x', 'y.jsonl')})   # parent is a file
+    def test_log_is_bounded(self):
+        e = Env('dlb'); log = os.path.join(e.root, 'd.jsonl'); open(log, 'w').write('x' * E.DECISIONS_MAX_BYTES)
+        E.record_decision('j', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: log}); self.assertEqual(os.path.getsize(log), E.DECISIONS_MAX_BYTES)
+
 class Watch(unittest.TestCase):
     def mk(self, e):
         calls = []; ps = lambda: '10 1\n11 10\n12 11\n14 12\n13 1\n'
