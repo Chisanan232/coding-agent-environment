@@ -298,7 +298,11 @@ def _call(hdd_route, argv, da=None):
     try:
         code = hdd_route.main(argv, da=da, out=buffer)
         doc = json.loads(buffer.getvalue().strip().splitlines()[-1]) if buffer.getvalue().strip() else {}
-    except (ValueError, OSError, SystemExit):
+    except SystemExit as exc:
+        if getattr(exc, 'cae_termination', False):
+            raise   # the wrapper's SIGTERM/SIGHUP handler raised this: the stop request passes through the writer call untouched
+        return 2, {'verdict': 'REFUSE', 'reason': 'writer-error'}   # a writer that exits on its own is a failed writer, not a stop
+    except (ValueError, OSError):
         return 2, {'verdict': 'REFUSE', 'reason': 'writer-error'}
     return code, doc if isinstance(doc, dict) else {}
 

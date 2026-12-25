@@ -442,7 +442,9 @@ _TERMINATING: "list[int]" = []
 
 def _terminate(signum, _frame):
     _TERMINATING.append(signum)
-    raise SystemExit(128 + signum)
+    stop = SystemExit(128 + signum)
+    stop.cae_termination = True   # external_default._call re-raises only an exit carrying this mark
+    raise stop
 
 
 def run_heavy(args, env) -> int:
