@@ -164,30 +164,38 @@ class Observer(unittest.TestCase):
     def test_the_observer_reports_the_newest_marker_and_its_state(self):
         directory = fresh(); write_marker(directory)
         write_marker(directory, dict(STANDING, authorization_id='horo2679-standing-2026-11', started='2026-11-01T00:00:00Z', expires='2026-12-01T00:00:00Z'))
-        self.assertEqual(self.observe(directory, 3 * DAY), {'id': 'horo2679-standing-2026-12', 'state': 'expiring'})
-        self.assertEqual(self.observe(directory, -DAY), {'id': 'horo2679-standing-2026-12', 'state': 'expired'})
-        self.assertEqual(self.observe(directory, 20 * DAY), {'id': 'horo2679-standing-2026-12', 'state': 'valid'})
-        self.assertEqual(self.observe(fresh(), 0), {'id': '', 'state': 'none'})
-        self.assertEqual(self.observe(os.path.join(fresh(), 'missing'), 0), {'id': '', 'state': 'none'})
+        self.assertEqual(self.observe(directory, 3 * DAY), {'id': 'horo2679-standing-2026-12', 'state': 'expiring', 'unreadable': 0})
+        self.assertEqual(self.observe(directory, -DAY), {'id': 'horo2679-standing-2026-12', 'state': 'expired', 'unreadable': 0})
+        self.assertEqual(self.observe(directory, 20 * DAY), {'id': 'horo2679-standing-2026-12', 'state': 'valid', 'unreadable': 0})
+        self.assertEqual(self.observe(fresh(), 0), {'id': '', 'state': 'none', 'unreadable': 0})
+        self.assertEqual(self.observe(os.path.join(fresh(), 'missing'), 0), {'id': '', 'state': 'none', 'unreadable': 0})
 
-    def test_a_corrupt_newest_marker_is_reported_invalid_not_hidden_by_an_older_valid_one(self):
-        directory = fresh(); write_marker(directory)
-        path = os.path.join(directory, 'target-reclaim-consumed-horo2679-standing-2027-01.json')
-        with open(path, 'w') as f: f.write('{not json')
+    def test_an_unreadable_marker_file_never_replaces_or_hides_a_readable_markers_state(self):
+        directory = fresh(); write_marker(directory)                                            # readable, expiring in 3 days
+        path = os.path.join(directory, 'target-reclaim-consumed-OLD.json')
+        with open(path, 'w') as f: f.write('{}')
+        os.chmod(path, 0o644)                                                                     # unsafe and invalid: the reviewer's probe
+        self.assertEqual(self.observe(directory, 3 * DAY), {'id': 'horo2679-standing-2026-12', 'state': 'expiring', 'unreadable': 1})
+        corrupt = os.path.join(directory, 'target-reclaim-consumed-horo2679-standing-2027-01.json')
+        with open(corrupt, 'w') as f: f.write('{not json')
+        os.chmod(corrupt, 0o600)
+        self.assertEqual(self.observe(directory, 3 * DAY), {'id': 'horo2679-standing-2026-12', 'state': 'expiring', 'unreadable': 2})
+
+    def test_only_unreadable_markers_give_none_with_a_count(self):
+        directory = fresh(); path = os.path.join(directory, 'target-reclaim-consumed-X.json')
+        with open(path, 'w') as f: f.write('[]')
         os.chmod(path, 0o600)
-        self.assertEqual(self.observe(directory, 30 * DAY), {'id': 'horo2679-standing-2027-01', 'state': 'invalid'})
-        loose = fresh(); write_marker(loose); write_marker(loose, dict(STANDING, authorization_id='horo2679-standing-2027-01', started='2027-01-01T00:00:00Z'), mode=0o666)
-        self.assertEqual(self.observe(loose, 30 * DAY), {'id': 'horo2679-standing-2027-01', 'state': 'unsafe'})
+        self.assertEqual(self.observe(directory, 0), {'id': '', 'state': 'none', 'unreadable': 1})
 
     def test_a_marker_that_vanishes_between_listing_and_reading_is_skipped_not_reported(self):
         directory = fresh(); write_marker(directory)
         real_listdir = os.listdir
         so.os.listdir = lambda d: real_listdir(d) + ['target-reclaim-consumed-ghost.json']
         self.addCleanup(setattr, so.os, 'listdir', real_listdir)
-        self.assertEqual(self.observe(directory, 3 * DAY), {'id': 'horo2679-standing-2026-12', 'state': 'expiring'})
+        self.assertEqual(self.observe(directory, 3 * DAY), {'id': 'horo2679-standing-2026-12', 'state': 'expiring', 'unreadable': 0})
         only_ghost = fresh()
         so.os.listdir = lambda d: ['target-reclaim-consumed-ghost.json']
-        self.assertEqual(self.observe(only_ghost, 3 * DAY), {'id': '', 'state': 'none'})
+        self.assertEqual(self.observe(only_ghost, 3 * DAY), {'id': '', 'state': 'none', 'unreadable': 0})
         self.assertTrue(so.valid_fingerprint({'reclaim': self.observe(only_ghost, 3 * DAY)}))
 
     def delta(self, old_state, new_state, old_id='horo2679-standing-2026-12', new_id='horo2679-standing-2026-12'):
@@ -200,14 +208,21 @@ class Observer(unittest.TestCase):
         self.assertEqual(self.delta('expiring', 'expiring'), ([], [])); self.assertEqual(self.delta('expired', 'expired'), ([], []))
         self.assertEqual(self.delta('valid', 'valid'), ([], []))
 
+    def test_a_rising_unreadable_count_is_reported_once_and_an_unchanged_one_is_quiet(self):
+        base = {'id': 'horo2679-standing-2026-12', 'state': 'valid'}
+        notify, _ = so.delta({'reclaim': dict(base, unreadable=0)}, {'reclaim': dict(base, unreadable=1)})
+        self.assertEqual(notify, ['reclaim marker file(s) unreadable (1): corrupt or unsafe, never used by apply'])
+        self.assertEqual(so.delta({'reclaim': dict(base, unreadable=1)}, {'reclaim': dict(base, unreadable=1)}), ([], []))
+        self.assertEqual(so.delta({'reclaim': base}, {'reclaim': dict(base, unreadable=0)}), ([], []))      # an older state without the field counts as 0
+
     def test_a_renewal_with_a_new_id_is_reported_once_as_renewed(self):
         notify, _ = self.delta('expired', 'valid', new_id='horo2679-standing-2027-01')
         self.assertEqual(notify, ['reclaim marker renewed (horo2679-standing-2027-01)'])
         self.assertEqual(self.delta('valid', 'valid', new_id='horo2679-standing-2027-01'), ([], []))
 
     def test_the_observer_line_is_in_the_observers_closed_character_set(self):
-        for state in ('expiring', 'expired', 'invalid', 'unsafe'):
-            self.assertEqual(so.SAFE.sub('', so.reclaim_phrase({'id': 'horo2679-standing-2026-12', 'state': state})), so.reclaim_phrase({'id': 'horo2679-standing-2026-12', 'state': state}))
+        for text in [so.reclaim_phrase({'id': 'horo2679-standing-2026-12', 'state': s}) for s in ('expiring', 'expired')] + [so.unreadable_phrase({'unreadable': 2})]:
+            self.assertEqual(so.SAFE.sub('', text), text)
 
 class Harness:
     """A full observer run (so.main) against fresh retained directories, with the marker clock injected."""
@@ -267,7 +282,7 @@ class RunAndMigration(unittest.TestCase):
         h = Harness(self, ahead=30 * DAY)
         so.save_state(h.state, {'prs': []}, {})
         self.assertNotIn('reclaim', h.run()); self.assertEqual(h.run(), 'NO_CHANGE')
-        self.assertEqual(read_json(h.state)['fingerprint']['reclaim'], {'id': 'horo2679-standing-2026-12', 'state': 'valid'})
+        self.assertEqual(read_json(h.state)['fingerprint']['reclaim'], {'id': 'horo2679-standing-2026-12', 'state': 'valid', 'unreadable': 0})
         h.ahead = 3 * DAY                                                    # the later transition is still caught by the normal comparison
         self.assertIn(EXPIRING, h.run()); self.assertEqual(h.run(), 'NO_CHANGE')
 
@@ -298,11 +313,22 @@ class RunAndMigration(unittest.TestCase):
         self.assertEqual(stored['fingerprint']['reclaim']['state'], 'expiring')
         self.assertIn('monitor', stored['fingerprint']); self.assertIn('supervisor', stored['fingerprint'])
 
+    def test_a_leftover_unreadable_marker_does_not_hide_an_expiring_one_through_a_full_run(self):
+        h = Harness(self, ahead=3 * DAY)
+        path = os.path.join(h.directory, 'target-reclaim-consumed-OLD.json')
+        with open(path, 'w') as f: f.write('{}')
+        os.chmod(path, 0o644)
+        first = h.run()
+        self.assertIn(EXPIRING, first); self.assertIn('reclaim marker file(s) unreadable (1)', first)
+        self.assertEqual((h.run(), h.run()), ('NO_CHANGE', 'NO_CHANGE'))
+        h.ahead = -DAY                                                                                  # the readable marker lapses: still reported once despite the leftover file
+        self.assertIn(EXPIRED, h.run()); self.assertEqual(h.run(), 'NO_CHANGE')
+
     def test_no_marker_at_all_is_quiet_after_migration(self):
         h = Harness(self, marker=False)
         so.save_state(h.state, {'prs': []}, {})
         self.assertEqual((h.run(), h.run()), ('NO_CHANGE', 'NO_CHANGE'))
-        self.assertEqual(read_json(h.state)['fingerprint']['reclaim'], {'id': '', 'state': 'none'})
+        self.assertEqual(read_json(h.state)['fingerprint']['reclaim'], {'id': '', 'state': 'none', 'unreadable': 0})
 
 
 class OrdinaryWorkUnaffected(unittest.TestCase):
