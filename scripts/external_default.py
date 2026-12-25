@@ -17,6 +17,7 @@ import os
 import platform
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -28,6 +29,9 @@ OFF_ENV = 'CAE_EXTERNAL_TARGET'           # "off" disables the default routing f
 ENROLMENT_ENV = 'CAE_EXTERNAL_ENROLMENT'  # test / diagnostic override of the enrolment path
 OFFERED_RESIDUAL_GIB = {'build-crate': 2, 'build-workspace': 6}   # must equal EXTERNAL_RESIDUAL_GIB in disk-admission.py (a test pins it)
 BUILD_SUBDIR = 'ncc-build-outputs'
+DECISIONS_ENV = 'CAE_EXTERNAL_DECISIONS'   # test / diagnostic override of the decision log path
+DECISIONS_PATH = os.path.expanduser('~/.cache/coding-agent-environment/external-route/decisions.jsonl')
+DECISIONS_MAX_BYTES = 1024 * 1024          # past this size the log stops growing (the routing itself is never affected)
 VOLUME_ABSENT = 'volume-absent: '      # reason prefix: the enrolled volume is missing or is a different volume (the job waits; it never rebuilds on the SSD)
 # Never mirrored: private/protected targets, QA or AASM evidence, anything that names a secret store, the website, or app data.
 DENY_RE = re.compile(r'(private-target|rc8-evidence|evidence|fornax-cloud-final|secret|credential|keychain|\.ssh|\.gnupg|\.env\b|website|/Library/)', re.I)
@@ -240,9 +244,10 @@ def plan(command, workload_class, enrolment_path, original_target, label, owner_
     if code != 0 or doc.get('verdict') != 'ALLOW':
         _unlink(proof_path)
         return None, 'external reservation %s: %s' % (doc.get('verdict', 'REFUSE'), doc.get('reason', 'unknown'))
+    _base = signature(target)
     return {'target': target, 'proof': proof_path, 'enrolment': enrolment_path, 'label': label, 'owner_pid': owner_pid,
             'mount': mount, 'uuid': enrol['uuid'], 'da': da, 'original': os.path.realpath(original_target), 'class': workload_class,
-            'residual_bytes': OFFERED_RESIDUAL_GIB[workload_class] * GIB,
+            'residual_bytes': OFFERED_RESIDUAL_GIB[workload_class] * GIB, 'baseline': _base[0], 'baseline_complete': _base[1],
             'internal_bytes': internal_charge(workload_class, charge_bytes, da)}, None
 
 
@@ -261,6 +266,68 @@ def volume_present(plan_, da):
     return current is not None and current.lower() == plan_['uuid'].lower()
 
 
+REASON_CODES = (   # (pattern, stable code): a record never carries the free-text reason, which can embed caller or enrolment strings
+    (r'^pending-timeout', 'pending-timeout'), (r'^volume-absent', 'volume-absent'), (r'^disabled for this invocation', 'disabled'),
+    (r'^external routing is M3', 'not-m3'), (r'^class .* is not offered', 'class-not-offered'), (r'^no resolvable Cargo target', 'no-target'),
+    (r'^target or working directory is protected', 'protected-target'), (r'^no usable enrolment', 'enrolment-unusable'),
+    (r'^enrolment is disabled', 'enrolment-disabled'), (r'^enrolment is incomplete', 'enrolment-incomplete'),
+    (r'^the target is already on the external volume', 'target-on-volume'), (r'^cannot prepare the external target', 'cannot-prepare-target'),
+    (r'^the external target resolved outside', 'target-outside-root'), (r'^external reservation', 'reservation-refused'),
+    (r'^(an empty|empty command|the command|a command word|the script|in the script|not a direct|the cargo subcommand)', 'ineligible-command'))
+
+
+def reason_code(why):
+    for pattern, code in REASON_CODES:
+        if re.match(pattern, str(why)):
+            return code
+    return 'other'
+
+
+def opaque_id(value):
+    return hashlib.sha256(str(value).encode()).hexdigest()[:16]
+
+
+def _append(env, row):
+    """Best effort and bounded: O_APPEND, mode 0600, O_NOFOLLOW, a non-blocking exclusive flock around the size check and the write, and the
+    SERIALISED line plus the current length must stay within DECISIONS_MAX_BYTES. The opened descriptor must be a regular file owned by this user
+    with no group or other permission bits (an existing file is never trusted just because open succeeded); otherwise the record is skipped. Contention, a full log, or any error skips the record; it never
+    waits and never changes a build."""
+    try:
+        import fcntl
+        env = os.environ if env is None else env
+        path = env.get(DECISIONS_ENV) or os.environ.get(DECISIONS_ENV) or DECISIONS_PATH   # the process override also applies to a caller-built env dict (test isolation)
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            meta = os.fstat(fd)
+            if not (stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and meta.st_mode & 0o077 == 0):
+                return   # an existing file that is not a regular, user-owned, owner-only file: skip observability; never repair it, never block the job
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            row['ts'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            line = (json.dumps(row, sort_keys=True) + '\n').encode()
+            if os.fstat(fd).st_size + len(line) > DECISIONS_MAX_BYTES:
+                return
+            os.write(fd, line)
+        finally:
+            os.close(fd)   # closing releases the lock
+    except Exception:  # noqa: BLE001 - observability only (includes a busy lock)
+        pass
+
+
+def record_decision(label, workload_class, routed, why, original_target, env=None):
+    """Append one line saying whether this job was ROUTED (the route choice, not what the build wrote) and, if not, a stable reason CODE. The label
+    and the original target appear only as opaque 16-hex ids; no command, argv, environment, path or free-text reason is stored."""
+    _append(env, {'kind': 'route', 'label_id': opaque_id(label), 'class': workload_class if workload_class in OFFERED_RESIDUAL_GIB else 'other',
+                  'routed': bool(routed), 'reason_code': None if routed else reason_code(why),
+                  'target_id': opaque_id(original_target) if original_target else None})
+
+
+def record_output(plan_, observation_, env=None):
+    """Append what was OBSERVED in the mirrored target after the job (changed | unknown | none), separately from the route choice."""
+    _append(env, {'kind': 'output', 'label_id': opaque_id(plan_.get('label')), 'class': plan_.get('class') if plan_.get('class') in OFFERED_RESIDUAL_GIB else 'other',
+                  'observation': observation_ if observation_ in ('changed', 'unknown', 'none') else 'unknown'})
+
+
 def begin(command, workload_class, enrolment_path, original_target, label, owner_pid, charge_bytes, da, env=None, host=None, hdd_route=None,
           wait_s=3600, poll_s=15, notify=None, sleep=time.sleep, clock=time.monotonic):
     """(plan, None) | (None, why) | (None, 'pending-timeout: ...'). Like plan(), except that an eligible job on an enrolled host whose volume is
@@ -271,8 +338,10 @@ def begin(command, workload_class, enrolment_path, original_target, label, owner
     while True:
         p, why = plan(command, workload_class, enrolment_path, original_target, label, owner_pid, charge_bytes, da, env=env, host=host, hdd_route=hdd_route)
         if p is not None or not str(why).startswith(VOLUME_ABSENT):
+            record_decision(label, workload_class, p is not None, why, original_target, env)
             return p, why
         if clock() >= deadline:
+            record_decision(label, workload_class, False, 'pending-timeout: ' + why, original_target, env)
             return None, 'pending-timeout: ' + why
         if last is None or clock() - last >= 300:
             notify('PENDING: %s; waiting for the enrolled volume (at most %d s), not rebuilding on the internal disk.' % (why[len(VOLUME_ABSENT):], wait_s))
@@ -433,9 +502,58 @@ class MountWatch:
                 self.paused = False
 
 
-def honoured(p):
-    """True when the build wrote into the planned external target (a Cargo build leaves at least one entry there)."""
+_SKIP_NAMES = {'.cargo-lock', '.cargo-build-lock', '.cargo-artifact-lock'}   # Cargo's own lock files: opening one is not output
+_SIG_MAX = 512
+
+
+def signature(target):
+    """(entries, complete): a cheap, bounded fingerprint of a Cargo target directory. Entries map the names (files: with mtime; directories: name only)
+    of the target's entries, and the name and mtime of each entry below a profile directory; it never descends into deps/, .fingerprint/ or incremental/
+    (thousands of files), yet a build that writes there moves that directory's mtime. `complete` is False when enumeration stopped at the bound or any
+    read failed, so an unreadable or truncated sample is never compared as if it were whole. Only a target that is absent when first opened is a complete, empty sample; a child or stat that disappears or fails during the walk makes the sample incomplete."""
+    sig = {}
     try:
-        return bool(os.listdir(p['target']))
+        top = os.scandir(target)
+    except FileNotFoundError:
+        return {}, True                                   # the ONLY complete-empty case: the target is absent when it is first opened
     except OSError:
-        return False
+        return sig, False
+    try:
+        with top:
+            for e1 in top:
+                if len(sig) >= _SIG_MAX:
+                    return sig, False                     # stop enumerating at the bound
+                if e1.name in _SKIP_NAMES:
+                    continue
+                is_dir = e1.is_dir(follow_symlinks=False)
+                sig[e1.name] = 0 if is_dir else e1.stat(follow_symlinks=False).st_mtime_ns   # a profile directory's own mtime moves when a lock file appears
+                if is_dir:
+                    with os.scandir(e1.path) as sub:
+                        for e2 in sub:
+                            if len(sig) >= _SIG_MAX:
+                                return sig, False
+                            if e2.name not in _SKIP_NAMES:
+                                sig[e1.name + '/' + e2.name] = e2.stat(follow_symlinks=False).st_mtime_ns
+    except OSError:                                        # includes a child or a stat that disappeared during the walk: the sample is incomplete
+        return sig, False
+    return sig, True
+
+
+def observation(p):
+    """What the target shows now compared with the sample taken when the job was planned: 'changed' (an entry that is new or differs from that
+    sample), 'none' (a complete sample that is empty) or 'unknown' (anything else: nothing changed, only removals, or an unreadable or truncated
+    sample on either side). Only 'changed' is positive evidence, and it means the mirrored target changed between planning and the end of the job:
+    it can include the queue wait and a concurrent build into the same mirror, so it does NOT prove this job wrote it. Content that was already there
+    is never attributed to the job."""
+    now, now_ok = signature(p['target'])
+    if now_ok and not now:
+        return 'none'
+    before, before_ok = p.get('baseline'), p.get('baseline_complete', False)
+    if not now_ok or before is None or not before_ok:
+        return 'unknown'
+    return 'changed' if any(k not in before or before[k] != v for k, v in now.items()) else 'unknown'
+
+
+def honoured(p):
+    """True only when the mirrored target shows a new or changed entry since planning (see observation(); not proof of attribution)."""
+    return observation(p) == 'changed'
