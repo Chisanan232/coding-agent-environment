@@ -162,8 +162,9 @@ def _safe_name(comm):
 
 
 def summarize_consumers(ps_text, vm, top=CONSUMER_TOP):
-    """Largest resident consumers by executable name, from the same `ps -axo PS_FIELDS` text the gate already reads (no new access; the listing's `comm` field
-    excludes arguments, paths and user identities, and names are host-derived executable basenames that can still carry host-specific naming). None when the list is unreadable. `visibility` compares the resident memory this view can see with the host's resident pages
+    """Largest resident consumers by executable name, from the same `ps -axo PS_FIELDS` text the gate already reads (no new access; the requested columns exclude
+    command-line arguments and user-identity columns; `comm` is the executable path, of which only a sanitised basename is kept, so no path component is
+    exported; the name is host-derived and can still carry host-specific naming). None when the list is unreadable. `visibility` compares the resident memory this view can see with the host's resident pages
     (active + inactive + wired); it is "limited" below CONSUMER_VISIBILITY_MIN and "unknown" without a vm reading, and then the names are only a
     lower bound: low visibility is never low usage. ps rss never includes compressed memory, so even a full view cannot attribute the compressor."""
     if ps_text is None or not ps_text.strip():
