@@ -119,6 +119,14 @@ class Lifecycle(Case):
         self.assertEqual((calls[1]['bytes'], calls[1]['proof'], calls[1]['target'], calls[1]['res']), (10 * G, '', self.e.orig, False)); self.assertEqual(a.external_enrolment, '')
     def test_no_third_attempt(self):
         a = self.args(); rc, calls, err = self.run_ext(a, [dict(rc=64, pre=True), dict(rc=64, pre=True)]); self.assertEqual(rc, 64); self.assertEqual(len(calls), 2)
+    def test_unchanged_warm_target_is_a_neutral_note_not_output_and_not_the_warning(self):
+        a = self.args(); route, _ = self.run_default(a); target = route['plan']['target']; os.makedirs(os.path.join(target, 'debug', 'deps'))
+        route['plan']['baseline'] = E.signature(target); calls = []
+        def fake(args, env): args.prestart_failure = False; return 0
+        err = io.StringIO()
+        with unittest.mock.patch.object(hr, 'admitted', fake), contextlib.redirect_stderr(err):
+            rc = hr.admitted_external(a, self.env, route)
+        self.assertEqual(rc, 0); self.assertNotIn('WARNING', err.getvalue()); self.assertIn('not counted as this job', err.getvalue())
     def test_not_honoured_warns(self):
         a = self.args(); rc, calls, err = self.run_ext(a, [dict(rc=0, write=False)]); self.assertIn('wrote nothing', err)
     def test_release_even_when_admitted_raises(self):

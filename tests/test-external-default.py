@@ -176,6 +176,37 @@ class DecisionLog(unittest.TestCase):
         e = Env('dlb'); log = os.path.join(e.root, 'd.jsonl'); open(log, 'w').write('x' * E.DECISIONS_MAX_BYTES)
         E.record_decision('j', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: log}); self.assertEqual(os.path.getsize(log), E.DECISIONS_MAX_BYTES)
 
+class Observation(unittest.TestCase):
+    """honoured()/observation(): only this job's own output counts. Content that was already in the reused mirrored target is never attributed to it."""
+    def warm(self, tag):
+        """A plan whose reused target already holds a Cargo-shaped debug/ from an earlier job."""
+        e = Env(tag); p, _ = e.plan(); deps = os.path.join(p['target'], 'debug', 'deps'); os.makedirs(deps); open(os.path.join(deps, 'libold.rlib'), 'w').close()
+        os.makedirs(os.path.join(p['target'], 'debug', '.fingerprint'))
+        E.release_plan(p, R); q, why = e.plan(); self.assertIsNotNone(q, why); return e, q, deps
+    def test_preexisting_unchanged_content_is_unknown_not_honoured(self):
+        e, q, deps = self.warm('obs1'); self.assertTrue(q['baseline'])
+        self.assertEqual(E.observation(q), 'unknown'); self.assertFalse(E.honoured(q))
+    def test_a_write_after_the_baseline_is_observed(self):
+        e, q, deps = self.warm('obs2'); open(os.path.join(deps, 'libnew.rlib'), 'w').close(); st = os.stat(deps); os.utime(deps, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+        self.assertEqual(E.observation(q), 'observed'); self.assertTrue(E.honoured(q))
+    def test_output_into_an_empty_target_is_observed_and_nothing_is_none(self):
+        e = Env('obs3'); p, _ = e.plan(); self.assertEqual(p['baseline'], {}); self.assertEqual(E.observation(p), 'none')
+        os.makedirs(os.path.join(p['target'], 'debug')); self.assertEqual(E.observation(p), 'observed')
+    def test_cargo_lock_files_alone_are_not_output(self):
+        e, q, deps = self.warm('obs4'); open(os.path.join(q['target'], 'debug', '.cargo-lock'), 'w').close(); open(os.path.join(q['target'], '.cargo-lock'), 'w').close()
+        self.assertEqual(E.observation(q), 'unknown')
+    def test_a_plan_without_a_baseline_is_unknown_never_observed(self):
+        e, q, deps = self.warm('obs5'); q.pop('baseline'); self.assertEqual(E.observation(q), 'unknown')
+    def test_signature_is_shallow_and_bounded(self):
+        e, q, deps = self.warm('obs6'); os.makedirs(os.path.join(deps, 'deep', 'er'))
+        sig = E.signature(q['target']); self.assertTrue(all(k.count('/') <= 1 for k in sig), sig)
+        big = os.path.join(e.root, 'big'); os.makedirs(os.path.join(big, 'debug'))
+        for i in range(E._SIG_MAX + 50): os.makedirs(os.path.join(big, 'debug', 'd%d' % i))
+        self.assertLessEqual(len(E.signature(big)), E._SIG_MAX)
+    def test_output_record_holds_only_the_observation(self):
+        e, q, deps = self.warm('obs7'); log = os.path.join(e.root, 'o.jsonl'); E.record_output(q, 'unknown', {E.DECISIONS_ENV: log})
+        row = json.loads(open(log).read()); self.assertEqual((row['kind'], row['observation'], row['label']), ('output', 'unknown', 'job1')); self.assertNotIn(e.root, open(log).read())
+
 class Watch(unittest.TestCase):
     def mk(self, e):
         calls = []; ps = lambda: '10 1\n11 10\n12 11\n14 12\n13 1\n'
