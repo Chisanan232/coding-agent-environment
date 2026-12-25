@@ -1597,6 +1597,12 @@ def main(argv=None, gh=None, allowlist=None, audit=None, clock=time.time):
     ap.add_argument("--expect-head", required=True)
     ap.add_argument("--review-evidence", required=True)
     ap.add_argument("--dry-run", action="store_true")
+    # argparse lets a repeated option silently win (last one). A prefix allow rule with a `*` can span a second `--repo`, so the runner itself
+    # must refuse any repeated or `=`-joined duplicate: exactly one of each option is the only shape a repository-scoped rule can mean.
+    given = list(sys.argv[1:] if argv is None else argv)
+    for opt in ("--repo", "--pr", "--expect-head", "--review-evidence", "--dry-run"):
+        if sum(1 for t in given if t == opt or t.startswith(opt + "=")) > 1:
+            ap.error(f"{opt} may be given only once")
     a = ap.parse_args(argv)
     if gh is None:
         try:
