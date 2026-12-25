@@ -40,12 +40,16 @@ DEFAULT_STATE = HOME / ".cache/coding-agent-environment/observer/last.json"
 DEFAULT_QUEUE = HOME / ".cache/coding-agent-environment/admission/queue"
 DEFAULT_MONITOR = HOME / ".cache/coding-agent-environment/admission-monitor/status.json"
 DEFAULT_SUPERVISOR = HOME / ".local/share/engineering-supervisor/state"
+DEFAULT_RECLAIM = HOME / ".cache/coding-agent-environment/reclaim"
 DEFAULT_REPO = "Chisanan232/coding-agent-environment"
 SCHEMA = 1
+RECLAIM_STATES = ("none", "valid", "expiring", "expired")
 MAX_JSON_BYTES = 4 << 20
 DEFAULT_TAIL_BYTES = 8 << 20
 LIVE_END = ("released", "expired", "cancelled")
 STALL_STEPS = ((3600, "1h"), (21600, "6h"), (86400, "24h"))     # a lasting stall is restated once per step, never per run
+STARTED = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")      # the marker's own timestamp shape, ASCII digits only (used with fullmatch: no trailing newline)
+MARKER_MAX_BYTES = 1 << 16                                                     # a real marker is a few hundred bytes; a larger file is not parsed each tick
 SAFE = re.compile(r"[^A-Za-z0-9 :,.;_#>()+-]")
 
 
@@ -161,6 +165,66 @@ def observe_supervisor(state_dir):
             "provider_maintenance": (state_dir / "provider-maintenance.json").exists()}
 
 
+def _reclaim_lib():
+    from importlib.util import module_from_spec, spec_from_file_location
+    spec = spec_from_file_location("target_reclaim_marker", Path(__file__).resolve().parent / "target-reclaim.py")
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def parse_started(value):
+    """The marker's `started` as UTC epoch seconds, or None unless the whole value is a real calendar timestamp (no trailing text, impossible dates refused)."""
+    from datetime import datetime, timezone
+    if not (isinstance(value, str) and STARTED.fullmatch(value)):
+        return None
+    try:
+        # datetime refuses seconds 60 and 61, which time.strptime accepts and calendar.timegm silently rolls into the next minute.
+        return int(datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp())
+    except (ValueError, OverflowError):
+        return None
+
+
+def observe_reclaim_marker(directory, now=None):
+    """State of the newest *readable* target-reclaim authorization marker (its own deadline, read-only): none | valid | expiring | expired, plus how many
+    marker files cannot be read (corrupt or unsafe). An unreadable file never replaces a readable marker's state. Only the id, the state and the count
+    are kept, so an unchanged situation never repeats."""
+    import time
+    lib = _reclaim_lib()
+    directory = str(directory)
+    try:
+        names = sorted(n for n in os.listdir(directory) if n.startswith("target-reclaim-consumed-") and n.endswith(".json"))
+    except OSError:
+        return {"id": "", "state": "none", "unreadable": 0}
+    newest, unreadable = None, 0
+    for name in names:
+        ident = name[len("target-reclaim-consumed-"):-len(".json")]
+        try:
+            if os.lstat(os.path.join(directory, name)).st_size > MARKER_MAX_BYTES:
+                unreadable += 1                            # never parsed: a huge file costs nothing per tick
+                continue
+            info = lib.marker_status(directory, ident, time.time() if now is None else now)
+        except FileNotFoundError:
+            continue                                       # vanished between the listing and the read: no marker, not a state
+        except Exception:                                  # e.g. RecursionError from a deeply nested file: one bad file is counted, never allowed to hide a readable marker
+            unreadable += 1
+            continue
+        if info["state"] == "absent":
+            continue                                       # vanished between the listing and the read: no marker, not a state
+        if info["state"] in ("invalid", "unsafe"):
+            unreadable += 1
+            continue
+        key = parse_started(info.get("started"))
+        if key is None:
+            unreadable += 1                                # `apply` only needs a truthy `started`; one that is not a complete real timestamp cannot be ranked, so it is counted, never compared
+            continue
+        if newest is None or key > newest[0]:
+            newest = (key, ident, info)
+    if newest is None:
+        return {"id": "", "state": "none", "unreadable": unreadable}
+    return {"id": clean(newest[1], 64), "state": newest[2]["state"], "unreadable": unreadable}
+
+
 def gh_prs(repo):
     out = subprocess.run(["gh", "pr", "list", "--repo", repo, "--state", "open", "--json", "number", "--jq", ".[].number"],
                          capture_output=True, text=True, timeout=30, check=True).stdout
@@ -170,7 +234,7 @@ def gh_prs(repo):
 def collect(args, pr_provider):
     fingerprint, errors = {}, {}
     sources = [("queue", lambda: observe_queue(args.queue_dir, args.tail_bytes)), ("monitor", lambda: observe_monitor(args.monitor_status)),
-               ("supervisor", lambda: observe_supervisor(args.supervisor_dir))]
+               ("supervisor", lambda: observe_supervisor(args.supervisor_dir)), ("reclaim", lambda: observe_reclaim_marker(args.reclaim_dir))]
     if not args.no_prs:
         sources.append(("prs", lambda: pr_provider(args.repo)))
     for name, call in sources:
@@ -198,6 +262,7 @@ VALIDATORS = {
     "supervisor": lambda v: isinstance(v, dict) and isinstance(v.get("telegram"), str) and _strs(v.get("open_incidents"))
     and isinstance(v.get("provider_maintenance"), bool),
     "prs": lambda v: isinstance(v, list) and all(_int(n) for n in v),
+    "reclaim": lambda v: isinstance(v, dict) and isinstance(v.get("id"), str) and v.get("state") in RECLAIM_STATES and _int(v.get("unreadable", 0)) and v.get("unreadable", 0) >= 0,
 }
 
 
@@ -209,6 +274,19 @@ def valid_errors(errors):
     return isinstance(errors, dict) and all(
         key in VALIDATORS and isinstance(value, dict) and isinstance(value.get("class"), str) and _int(value.get("count")) and value["count"] >= 1
         for key, value in errors.items())
+
+
+def reclaim_phrase(rc):
+    """The one line for a marker that needs the owner: expiring (renewal decision due) or expired (apply refuses; nothing else is affected)."""
+    if rc["state"] == "expiring":
+        return f"reclaim marker {rc['id']} expiring: renewal decision due"
+    if rc["state"] == "expired":
+        return f"reclaim marker {rc['id']} expired: reclaim apply refused, other work unaffected, renewal decision needed"
+    return ""
+
+
+def unreadable_phrase(rc):
+    return f"reclaim marker file(s) unreadable ({rc['unreadable']}): corrupt or unsafe, never used by apply"
 
 
 def delta(old, new):
@@ -251,6 +329,16 @@ def delta(old, new):
             notify.append(f"incident resolved {ref}")
         if os_["provider_maintenance"] != ns["provider_maintenance"]:
             notify.append("provider maintenance " + ("present" if ns["provider_maintenance"] else "absent"))
+    orc, nrc = old.get("reclaim"), new.get("reclaim")
+    if orc is not None and nrc is not None:
+        if (orc["id"], orc["state"]) != (nrc["id"], nrc["state"]):
+            phrase = reclaim_phrase(nrc)
+            if phrase:
+                notify.append(phrase)
+            elif orc["state"] in ("expiring", "expired") and nrc["state"] == "valid":
+                notify.append(f"reclaim marker renewed ({nrc['id']})")
+        if nrc.get("unreadable", 0) > orc.get("unreadable", 0):
+            notify.append(unreadable_phrase(nrc))
     op, np_ = old.get("prs"), new.get("prs")
     if op is not None and np_ is not None:
         for number in sorted(set(np_) - set(op)):
@@ -328,6 +416,14 @@ def run(args, pr_provider=gh_prs):
         failure = failure or type(exc).__name__
     if previous is None and merged.get("monitor", {}).get("stalled"):
         notify.append(f"queue stalled on {merged['monitor']['stall_cause']}")   # a stall already in progress at the first baseline
+    if "reclaim" not in (previous or {}) and "reclaim" in current:
+        # The first successful reading of this source has no earlier value to compare with: a first run, a state file written before the source
+        # existed (a valid older fingerprint without it), or a source that failed until now. A marker already due is reported once here; later runs compare.
+        phrase = reclaim_phrase(current["reclaim"])
+        if phrase:
+            notify.append(phrase)
+        if current["reclaim"].get("unreadable", 0) > 0:
+            notify.append(unreadable_phrase(current["reclaim"]))
     if previous is None and not notify:
         line = "QUIET"
     elif notify:
@@ -397,6 +493,8 @@ def main(argv=None, environ=None, pr_provider=gh_prs):
     parser.add_argument("--queue-dir", default=environ.get("SCHEDULER_OBSERVE_QUEUE", str(DEFAULT_QUEUE)))
     parser.add_argument("--monitor-status", default=environ.get("SCHEDULER_OBSERVE_MONITOR", str(DEFAULT_MONITOR)))
     parser.add_argument("--supervisor-dir", default=environ.get("SCHEDULER_OBSERVE_SUPERVISOR", str(DEFAULT_SUPERVISOR)))
+    parser.add_argument("--reclaim-dir", default=environ.get("SCHEDULER_OBSERVE_RECLAIM", str(DEFAULT_RECLAIM)),
+                        help="directory of the target-reclaim authorization markers (read-only; the newest marker's deadline is watched)")
     parser.add_argument("--repo", default=DEFAULT_REPO)
     parser.add_argument("--no-prs", action="store_true", default=environ.get("SCHEDULER_OBSERVE_NO_PRS") == "1",
                         help="do not run the read-only `gh pr list` (network) PR provider")
