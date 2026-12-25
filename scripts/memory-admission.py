@@ -189,7 +189,7 @@ def summarize_consumers(ps_text, vm, top=CONSUMER_TOP):
         visibility, share = "unknown", None
     else:
         share = visible / host
-        visibility = "limited" if share < CONSUMER_VISIBILITY_MIN else "full"
+        visibility = "limited" if share < CONSUMER_VISIBILITY_MIN or unparsed else "full"   # a row that could not be read is a process the view missed
     ranked = sorted(by_name.items(), key=lambda kv: (-kv[1][1], kv[0]))[:top]
     return {"rows": rows, "unparsed": unparsed, "visible_rss": visible, "host_resident": host, "visible_share": share, "visibility": visibility,
             "top": [{"name": n, "procs": c, "rss": r} for n, (c, r) in ranked]}
@@ -203,10 +203,16 @@ def consumer_note(c, compressor_bytes=None):
     names = "; ".join(f"{x['name']} x{x['procs']} {x['rss'] / GIB:.1f} GiB" for x in c["top"])
     comp = f" The compressor holds {compressor_bytes / GIB:.1f} GiB, which ps does not attribute to a process." if compressor_bytes else ""
     if c["visibility"] == "full":
-        return (f"reduce-load candidates by resident size (executable names only; this view sees {c['visible_rss'] / GIB:.1f} GiB of "
-                f"{c['host_resident'] / GIB:.1f} GiB host-resident): {names}.{comp} Candidates, not proof; nothing is signalled")
+        return (f"reduce-load candidates by resident size (executable names only; summed process rss {c['visible_rss'] / GIB:.1f} GiB against "
+                f"{c['host_resident'] / GIB:.1f} GiB host-resident pages; rss counts shared pages once per process, so this is a coverage estimate, "
+                f"not proof the list is complete): {names}.{comp} Candidates, not proof; nothing is signalled")
     seen = f"{c['visible_rss'] / GIB:.1f} GiB" + (f" of {c['host_resident'] / GIB:.1f} GiB host-resident" if c["host_resident"] else "")
-    why = "the host-resident total could not be read" if c["visibility"] == "unknown" else f"only {c['visible_share']:.0%} of host-resident memory is visible"
+    if c["visibility"] == "unknown":
+        why = "the host-resident total could not be read"
+    elif c["unparsed"]:
+        why = f"{c['unparsed']} process row(s) could not be read"
+    else:
+        why = f"only {c['visible_share']:.0%} of host-resident memory is visible"
     return (f"process view is LIMITED ({why}; {c['rows']} rows read, {c['unparsed']} unparsed): the names below are a lower bound and do NOT mean "
             f"memory use is low; visible {seen}: {names}.{comp} Missing evidence: a process list that covers the host-resident memory, "
             "or the host's own per-process memory report; nothing is signalled")

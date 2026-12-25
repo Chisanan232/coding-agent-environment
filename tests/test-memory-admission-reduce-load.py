@@ -52,6 +52,11 @@ class Summary(unittest.TestCase):
         s = ma.summarize_consumers(FULL, vm_for(100))                      # the view shows ~36 GiB of ~100 GiB
         self.assertEqual(s["visibility"], "limited"); self.assertLess(s["visible_share"], 0.5)
 
+    def test_any_unreadable_row_makes_the_view_limited_even_with_a_high_share(self):
+        s = ma.summarize_consumers(FULL + "12 x y z\n", vm_for(30))
+        self.assertGreaterEqual(s["visible_share"], 0.5); self.assertEqual((s["visibility"], s["unparsed"]), ("limited", 1))
+        self.assertIn("1 process row(s) could not be read", ma.consumer_note(s))
+
     def test_visibility_is_unknown_without_a_vm_reading_never_assumed_full(self):
         for vm in (None, {}, {"page_size": PAGE}, {"page_size": PAGE, "active": 1, "wired": 1}):
             self.assertEqual(ma.summarize_consumers(FULL, vm)["visibility"], "unknown")
@@ -79,6 +84,7 @@ class Summary(unittest.TestCase):
 class Note(unittest.TestCase):
     def test_full_view_lists_candidates_and_says_they_are_not_proof(self):
         s = ma.summarize_consumers(FULL, vm_for(30)); n = ma.consumer_note(s, 50 * GIB)
+        self.assertIn("reduce-load candidates by resident size (executable names only; summed process rss", n); self.assertIn("coverage estimate, not proof the list is complete", n)
         self.assertIn("Big Editor x1 20.0 GiB", n); self.assertIn("Candidates, not proof", n); self.assertIn("compressor holds 50.0 GiB", n); self.assertNotIn("LIMITED", n)
 
     def test_limited_view_never_reads_as_low_usage(self):
