@@ -7,6 +7,9 @@ import hdd_route as R
 def load(name, path):
     sp = importlib.util.spec_from_file_location(name, path); m = importlib.util.module_from_spec(sp); sys.modules[name] = m; sp.loader.exec_module(m); return m
 REAL = load('da_real', H + '/scripts/disk-admission.py'); G = 2**30
+# Route-decision log isolation: a caller-built env dict without the override must never fall through to the machine's real
+# ~/.cache/coding-agent-environment/external-route/decisions.jsonl, so every test process points the override at a fresh retained file.
+os.environ.setdefault('CAE_EXTERNAL_DECISIONS', os.path.join(tempfile.mkdtemp(prefix='route-log-iso-'), 'decisions.jsonl'))
 UUID = '7091EDF3-73AC-4672-9713-2893C65DA30C'
 BASE = os.environ.get('EXT_DEFAULT_TEST_OUT') or tempfile.mkdtemp(prefix='ext-default-test-')
 
@@ -246,6 +249,16 @@ class DecisionLog(unittest.TestCase):
         self.assertEqual(os.stat(log).st_mode & 0o777, 0o600); self.assertGreater(os.path.getsize(log), 0)
         target = os.path.join(e.root, 'real.jsonl'); open(target, 'w').close(); os.chmod(target, 0o600); link = os.path.join(e.root, 'ln.jsonl'); os.symlink(target, link)
         E.record_decision('job', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: link}); self.assertEqual(os.path.getsize(target), 0)
+    def test_a_caller_built_env_without_the_override_never_reaches_the_real_default_path(self):
+        """Isolation regression: begin() with a bare env dict must follow the process override, not DECISIONS_PATH."""
+        e = Env('dliso'); sentinel = os.path.join(e.root, 'must-stay-absent.jsonl'); proc_log = os.path.join(e.root, 'proc.jsonl')
+        with unittest.mock.patch.object(E, 'DECISIONS_PATH', sentinel), unittest.mock.patch.dict(os.environ, {E.DECISIONS_ENV: proc_log}):
+            p, why = E.begin(['cargo', 'build'], 'build-crate', e.enrol, e.orig, 'job-iso', os.getpid(), 10 * G, e.da, env={}, host=('darwin', 'arm64'), hdd_route=R, wait_s=0, poll_s=1, notify=lambda m: None)
+        self.assertIsNotNone(p, why); E.release_plan(p, R)
+        self.assertFalse(os.path.exists(sentinel)); self.assertGreater(os.path.getsize(proc_log), 0)
+    def test_the_test_process_override_is_set_and_is_not_the_real_log(self):
+        real = os.path.expanduser('~/.cache/coding-agent-environment/external-route/decisions.jsonl')
+        self.assertNotEqual(os.path.realpath(os.environ.get(E.DECISIONS_ENV, '')), os.path.realpath(real)); self.assertTrue(os.environ.get(E.DECISIONS_ENV))
     def test_log_is_bounded(self):
         e = Env('dlb'); log = os.path.join(e.root, 'd.jsonl'); open(log, 'w').write('x' * E.DECISIONS_MAX_BYTES); os.chmod(log, 0o600)
         E.record_decision('j', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: log}); self.assertEqual(os.path.getsize(log), E.DECISIONS_MAX_BYTES)

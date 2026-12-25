@@ -9,6 +9,9 @@ loader = SourceFileLoader('heavy_run_ext', ROOT + '/scripts/heavy-run'); hr = mo
 import external_default as E, hdd_route as R
 sys.path.insert(0, ROOT + '/tests')
 spec = __import__('importlib.util').util.spec_from_file_location('tdef', ROOT + '/tests/test-external-default.py'); T = module_from_spec(spec); spec.loader.exec_module(T)
+# Route-decision log isolation: a caller-built env dict without the override must never fall through to the machine's real
+# ~/.cache/coding-agent-environment/external-route/decisions.jsonl, so every test process points the override at a fresh retained file.
+os.environ.setdefault('CAE_EXTERNAL_DECISIONS', os.path.join(tempfile.mkdtemp(prefix='route-log-iso-'), 'decisions.jsonl'))
 G = 2**30
 BASE = os.environ.get('HR_EXT_TEST_OUT') or tempfile.mkdtemp(prefix='hr-ext-test-')
 

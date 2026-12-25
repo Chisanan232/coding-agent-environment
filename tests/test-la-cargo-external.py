@@ -8,6 +8,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.ins
 loader = SourceFileLoader('la_cargo_ext', ROOT + '/scripts/la-cargo'); la = module_from_spec(spec_from_loader('la_cargo_ext', loader)); loader.exec_module(la)
 import external_default as E, hdd_route as R
 spec = spec_from_file_location('tdef', ROOT + '/tests/test-external-default.py'); T = module_from_spec(spec); spec.loader.exec_module(T)
+# Route-decision log isolation: a caller-built env dict without the override must never fall through to the machine's real
+# ~/.cache/coding-agent-environment/external-route/decisions.jsonl, so every test process points the override at a fresh retained file.
+os.environ.setdefault('CAE_EXTERNAL_DECISIONS', os.path.join(tempfile.mkdtemp(prefix='route-log-iso-'), 'decisions.jsonl'))
 G = 2**30
 BASE = os.environ.get('LA_EXT_TEST_OUT') or tempfile.mkdtemp(prefix='la-ext-test-')
 
