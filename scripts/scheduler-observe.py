@@ -48,6 +48,7 @@ MAX_JSON_BYTES = 4 << 20
 DEFAULT_TAIL_BYTES = 8 << 20
 LIVE_END = ("released", "expired", "cancelled")
 STALL_STEPS = ((3600, "1h"), (21600, "6h"), (86400, "24h"))     # a lasting stall is restated once per step, never per run
+STARTED = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")        # the marker's own timestamp shape; the ISO text then sorts chronologically
 SAFE = re.compile(r"[^A-Za-z0-9 :,.;_#>()+-]")
 
 
@@ -191,7 +192,10 @@ def observe_reclaim_marker(directory, now=None):
         if info["state"] in ("invalid", "unsafe"):
             unreadable += 1
             continue
-        key = info.get("started") or ""
+        key = info.get("started")
+        if not (isinstance(key, str) and STARTED.match(key)):
+            unreadable += 1                                # `apply` only needs a truthy `started`; an unorderable one cannot be ranked, so it is counted, never compared
+            continue
         if newest is None or key > newest[0]:
             newest = (key, ident, info)
     if newest is None:
