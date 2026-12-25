@@ -1593,6 +1593,10 @@ class ArgvFixedness(Base):
                     ["--review-evidence", "y"], ["--dry-run", "--dry-run"]):
             r = subprocess.run([sys.executable, str(ROOT / "scripts/owner-merge-runner.py")] + base + dup, capture_output=True, text=True)
             self.assertEqual(r.returncode, omr.EXIT_USAGE, dup)
+        # abbreviations are not accepted (allow_abbrev=False), so `--rep` cannot smuggle a second repo
+        for ab in (["--rep", "other-owner/other-repo"], ["--rep=other-owner/other-repo"], ["--re", "x"], ["--repo-x", "y"]):
+            r = subprocess.run([sys.executable, str(ROOT / "scripts/owner-merge-runner.py")] + base + ab, capture_output=True, text=True)
+            self.assertEqual(r.returncode, omr.EXIT_USAGE, ab)
         # the same shape inside the position a `--pr *` wildcard would span
         r = subprocess.run([sys.executable, str(ROOT / "scripts/owner-merge-runner.py"), "--repo", REPO, "--pr", "7", "--repo", "other-owner/other-repo",
                             "--expect-head", HEAD, "--review-evidence", "x"], capture_output=True, text=True)
