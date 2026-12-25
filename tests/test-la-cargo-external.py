@@ -55,6 +55,13 @@ class Routed(Case):
             la.run_heavy(['build'], self.env); self.assertEqual(call.call_args[0][0], ['cargo', 'build'])
         self.assertEqual([n for n in os.listdir(self.e.res) if n.endswith('.res')], [])
 
+class Robust(Case):
+    def test_a_library_that_exits_at_import_is_the_internal_path_not_a_silent_exit(self):
+        def boom(path, name): raise SystemExit(0)
+        with unittest.mock.patch.object(la, '_load_lib', boom), contextlib.redirect_stderr(io.StringIO()) as err:
+            route, pending = la.external_route(['build'], self.env, 'x')
+        self.assertEqual((route, pending), (None, None)); self.assertIn('external routing skipped', err.getvalue())
+
 class Pending(Case):
     def test_absent_volume_is_pending_not_an_internal_build(self):
         self.e.da.state['present'] = False; rc, calls, err = self.build(); self.assertEqual(rc, la.EXTERNAL_PENDING_EXIT); self.assertNotEqual(la.EXTERNAL_PENDING_EXIT, la.REFUSED_EXIT); self.assertEqual(calls, []); self.assertIn('NOT started', err); self.assertIn('no internal rebuild', err)

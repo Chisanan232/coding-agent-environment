@@ -85,6 +85,12 @@ class Apply(Case):
         self.assertEqual(a.bytes, 2 * G + 22 * G); self.assertEqual(json.load(open(os.path.join(self.e.res, 'job1.res')))['gib'], 32)
         b = hr.parse(['--label', 'job2', '--class', 'build-workspace', '--bytes', str(40 * G), '--', 'cargo', 'build', '--workspace']); route2, err = self.run_default(b, dict(self.env, CARGO_TARGET_DIR=self.e.orig + '2'))
         self.assertEqual(b.bytes, 6 * G, err)
+    def test_a_library_that_exits_at_import_is_the_legacy_path_not_a_silent_exit(self):
+        a = self.args()
+        def boom(path, name): raise SystemExit(0)
+        err = io.StringIO()
+        with unittest.mock.patch.object(hr, '_load_lib', boom), contextlib.redirect_stderr(err): route = hr.default_external(a, self.env)
+        self.assertIsNone(route); self.assertEqual(a.bytes, 10 * G); self.assertIn('external routing skipped', err.getvalue())
     def test_any_exception_is_legacy(self):
         self.e.da._cargo_target_dir = lambda *x, **k: (_ for _ in ()).throw(RuntimeError('x'))
         a = self.args(); route, err = self.run_default(a); self.assertIsNone(route); self.assertIn('skipped', err); self.assertEqual(a.bytes, 10 * G)
