@@ -89,7 +89,7 @@ class RepositoryScopedRule(unittest.TestCase):
         self.assertEqual(wsp.trusted_allow_candidate(HOME)["permissions"]["allow"], [RULE], "no repository keeps the original wildcard rule")
 
     def test_a_wildcard_or_malformed_repository_is_refused(self):
-        for bad in ("*", "*/*", "o/*", "o/r --pr 1", "o/r\n", "o", "", "o/r/x", "o r/x", "o/r;x", "o/r$(x)", "o/r*"):
+        for bad in ("*", "*/*", "o/*", "o/r --pr 1", "o/r\n", "o", "", "o/r/x", "o r/x", "o/r;x", "o/r$(x)", "o/r*", "../..", "a/..", "a/.", "-a/b", ".a/b", "a_b/c"):
             with self.assertRaises(ValueError, msg=bad):
                 wsp.trusted_runner_rule(HOME, bad)
 
@@ -324,6 +324,35 @@ class Scripts(unittest.TestCase):
         rc, out = self.sh("trusted-allow-apply.sh", "--rollback")
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.live.read_bytes(), self.original)
+
+    def test_scoped_env_path_plans_and_applies_exactly_one_narrow_rule(self):
+        self.sh("install-owner-merge-runner.sh")
+        env = {"TRUSTED_ALLOW_REPO": CLOUD}
+        rc, out = self.sh("trusted-allow-apply.sh", env=env)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("allow_added=1", out)
+        self.assertIn("refuses a repeated --repo", out)
+        self.assertEqual(self.live.read_bytes(), self.original)
+        rc, out = self.sh("trusted-allow-apply.sh", "--apply", env=env)
+        self.assertEqual(rc, 0, out)
+        applied = json.loads(self.live.read_text())
+        live = live_with_ask_first()
+        self.assertEqual(applied["permissions"]["allow"], live["permissions"]["allow"] + [wsp.trusted_runner_rule(str(self.home), CLOUD)])
+        self.assertEqual((applied["permissions"]["ask"], applied["permissions"]["deny"]), (live["permissions"]["ask"], live["permissions"]["deny"]))
+        rc, out = self.sh("trusted-allow-apply.sh", "--rollback", env=env)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.live.read_bytes(), self.original)
+
+    def test_scoped_env_value_is_validated_before_anything_runs(self):
+        self.sh("install-owner-merge-runner.sh")
+        for bad in ("*", "o/*", "o/r --owner-allow-file /tmp/x", "o/r;x", "../..", "a/..", "-a/b", "o", "o/r\nx", "$(id)/x"):
+            rc, out = self.sh("trusted-allow-apply.sh", env={"TRUSTED_ALLOW_REPO": bad})
+            self.assertNotEqual(rc, 0, bad)
+            self.assertIn("TRUSTED_ALLOW_REPO must be a literal OWNER/REPO", out, bad)
+        self.assertEqual(self.live.read_bytes(), self.original)
+        rc, out = self.sh("ask-first-apply.sh", env={"TRUSTED_ALLOW_REPO": CLOUD})
+        self.assertNotEqual(rc, 0)
+        self.assertIn("only valid for the trusted-allow kind", out)
 
     def test_plan_refuses_without_ask_first(self):
         cfg = live_with_ask_first()
