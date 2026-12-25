@@ -28,6 +28,9 @@ OFF_ENV = 'CAE_EXTERNAL_TARGET'           # "off" disables the default routing f
 ENROLMENT_ENV = 'CAE_EXTERNAL_ENROLMENT'  # test / diagnostic override of the enrolment path
 OFFERED_RESIDUAL_GIB = {'build-crate': 2, 'build-workspace': 6}   # must equal EXTERNAL_RESIDUAL_GIB in disk-admission.py (a test pins it)
 BUILD_SUBDIR = 'ncc-build-outputs'
+DECISIONS_ENV = 'CAE_EXTERNAL_DECISIONS'   # test / diagnostic override of the decision log path
+DECISIONS_PATH = os.path.expanduser('~/.cache/coding-agent-environment/external-route/decisions.jsonl')
+DECISIONS_MAX_BYTES = 1024 * 1024          # past this size the log stops growing (the routing itself is never affected)
 VOLUME_ABSENT = 'volume-absent: '      # reason prefix: the enrolled volume is missing or is a different volume (the job waits; it never rebuilds on the SSD)
 # Never mirrored: private/protected targets, QA or AASM evidence, anything that names a secret store, the website, or app data.
 DENY_RE = re.compile(r'(private-target|rc8-evidence|evidence|fornax-cloud-final|secret|credential|keychain|\.ssh|\.gnupg|\.env\b|website|/Library/)', re.I)
@@ -261,6 +264,29 @@ def volume_present(plan_, da):
     return current is not None and current.lower() == plan_['uuid'].lower()
 
 
+def record_decision(label, workload_class, routed, why, original_target, env=None):
+    """Append one line saying whether this job was routed and, if not, the reason code, so an excluded or ineligible job is measurable later
+    (the queue entry only shows ext_target when routed). Holds no command line, environment, argv or path: the original target appears only as a
+    hash. Best effort, O_APPEND, mode 0600, bounded; any error is swallowed because this log must never change a build."""
+    try:
+        env = os.environ if env is None else env
+        path = env.get(DECISIONS_ENV) or DECISIONS_PATH
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            if os.fstat(fd).st_size >= DECISIONS_MAX_BYTES:
+                return
+            line = json.dumps({'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'label': str(label)[:80], 'class': workload_class,
+                               'routed': bool(routed), 'reason': None if routed else str(why)[:160],
+                               'target_sha': hashlib.sha256(str(original_target).encode()).hexdigest()[:16] if original_target else None},
+                              sort_keys=True) + '\n'
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
+    except Exception:  # noqa: BLE001 - observability only
+        pass
+
+
 def begin(command, workload_class, enrolment_path, original_target, label, owner_pid, charge_bytes, da, env=None, host=None, hdd_route=None,
           wait_s=3600, poll_s=15, notify=None, sleep=time.sleep, clock=time.monotonic):
     """(plan, None) | (None, why) | (None, 'pending-timeout: ...'). Like plan(), except that an eligible job on an enrolled host whose volume is
@@ -271,8 +297,10 @@ def begin(command, workload_class, enrolment_path, original_target, label, owner
     while True:
         p, why = plan(command, workload_class, enrolment_path, original_target, label, owner_pid, charge_bytes, da, env=env, host=host, hdd_route=hdd_route)
         if p is not None or not str(why).startswith(VOLUME_ABSENT):
+            record_decision(label, workload_class, p is not None, why, original_target, env)
             return p, why
         if clock() >= deadline:
+            record_decision(label, workload_class, False, 'pending-timeout: ' + why, original_target, env)
             return None, 'pending-timeout: ' + why
         if last is None or clock() - last >= 300:
             notify('PENDING: %s; waiting for the enrolled volume (at most %d s), not rebuilding on the internal disk.' % (why[len(VOLUME_ABSENT):], wait_s))
