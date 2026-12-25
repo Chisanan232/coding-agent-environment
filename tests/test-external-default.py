@@ -262,6 +262,34 @@ class Observation(unittest.TestCase):
         self.assertEqual(E.observation(q), 'changed')   # documented: a shallow signature cannot tell an addition from a removal inside deps/, .fingerprint/ or incremental/
     def test_only_a_new_or_changed_current_entry_is_positive(self):
         e, q, deps = self.warm('obs11'); os.makedirs(os.path.join(q['target'], 'release')); self.assertEqual(E.observation(q), 'changed')
+    def test_a_child_that_disappears_during_the_walk_is_incomplete_and_unknown_before_and_after(self):
+        e, q, deps = self.warm('obs14'); real = os.scandir; debug = os.path.join(q['target'], 'debug')
+        def vanish(path):
+            if os.fspath(path) == debug: raise FileNotFoundError(2, 'gone')
+            return real(path)
+        with unittest.mock.patch.object(E.os, 'scandir', vanish):
+            sig, complete = E.signature(q['target']); self.assertFalse(complete)
+            self.assertEqual(E.observation(q), 'unknown')                                  # as the post-read: never 'none'
+            q2 = dict(q); q2['baseline'], q2['baseline_complete'] = sig, complete
+        self.assertEqual(E.observation(q2), 'unknown'); self.assertFalse(E.honoured(q2))    # as the baseline, on an unchanged target: never 'changed'
+    def test_a_stat_that_fails_or_a_file_that_vanishes_during_the_walk_is_incomplete(self):
+        e, q, deps = self.warm('obs15'); open(os.path.join(q['target'], 'f.txt'), 'w').close(); real = os.scandir
+        class Entry:
+            def __init__(self, entry): self.e = entry; self.name = entry.name; self.path = entry.path
+            def is_dir(self, follow_symlinks=True): return self.e.is_dir(follow_symlinks=follow_symlinks)
+            def stat(self, follow_symlinks=True): raise FileNotFoundError(2, 'gone')
+        class Wrap:
+            def __init__(self, it): self.it = it
+            def __enter__(self): self.it.__enter__(); return self
+            def __exit__(self, *a): return self.it.__exit__(*a)
+            def __iter__(self): return (Entry(x) for x in self.it)
+        with unittest.mock.patch.object(E.os, 'scandir', lambda path: Wrap(real(path))):
+            sig, complete = E.signature(q['target'])
+        self.assertFalse(complete)
+    def test_only_an_absent_root_at_first_open_is_a_complete_empty_sample(self):
+        gone = os.path.join(tempfile.mkdtemp(prefix='sigroot-', dir=BASE), 'nope'); self.assertEqual(E.signature(gone), ({}, True))
+        e, q, deps = self.warm('obs16'); q['target'] = gone                                  # root absent after planning: complete, empty -> none
+        self.assertEqual(E.observation(q), 'none')
     def test_a_missing_target_is_a_complete_empty_sample(self):
         self.assertEqual(E.signature(os.path.join(tempfile.mkdtemp(prefix='sigmissing-', dir=BASE), 'nope')), ({}, True))
     def test_enumeration_stops_at_the_bound_instead_of_scanning_everything(self):
