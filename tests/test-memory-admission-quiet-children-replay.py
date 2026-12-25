@@ -177,6 +177,11 @@ class CandidateSafety(unittest.TestCase):
         unreadable = editor(3) + "garbage garbage\n"                                                              # a non-heavy unparsable row: the whole list is unknown
         v = self.run_cand(unreadable); self.assertFalse(v["admit"]); self.assertTrue(any("fails closed" in r or "unreadable" in r for r in v["reasons"]))
 
+    def test_a_tree_active_at_the_first_sample_stays_counted_when_it_looks_quiet_at_the_second(self):
+        busy = editor(3, cpu_for={1: ("R", "0:05.00", "40.0")})                                                     # working at the first sample
+        calm = editor(3, cpu_for={1: ("Ss", "0:05.00", "0.0")})                                                     # same CPU time at the second: no delta, quiet now
+        v = self.run_cand(busy, calm); self.assertFalse(v["admit"]); self.assertIn("1 heavy build workload(s) running", v["reasons"][0])
+
     def test_a_child_absent_from_the_first_sample_is_active(self):
         v = self.run_cand(editor(2), editor(3)); self.assertFalse(v["admit"])                                      # the third child is new: re-proof makes it active
 
