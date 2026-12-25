@@ -185,7 +185,10 @@ def observe_reclaim_marker(directory, now=None):
     for name in names:
         ident = name[len("target-reclaim-consumed-"):-len(".json")]
         info = lib.marker_status(directory, ident, time.time() if now is None else now)
-        key = info.get("started") or ""
+        if info["state"] == "absent":
+            continue                                       # vanished between the listing and the read: no marker, not a state
+        # A marker that cannot be read (corrupt or unsafe) has no `started`: it ranks above every readable one so that it is reported as such, never hidden.
+        key = info.get("started") or "\uffff"
         if newest is None or key > newest[0]:
             newest = (key, ident, info)
     if newest is None:
@@ -379,8 +382,12 @@ def run(args, pr_provider=gh_prs):
         failure = failure or type(exc).__name__
     if previous is None and merged.get("monitor", {}).get("stalled"):
         notify.append(f"queue stalled on {merged['monitor']['stall_cause']}")   # a stall already in progress at the first baseline
-    if previous is None and merged.get("reclaim", {}).get("state") in ("expiring", "expired", "invalid", "unsafe"):
-        notify.append(reclaim_phrase(merged["reclaim"]))                       # a marker already due at the first baseline
+    if "reclaim" not in (previous or {}) and "reclaim" in current:
+        # The first successful reading of this source has no earlier value to compare with: a first run, a state file written before the source
+        # existed (a valid older fingerprint without it), or a source that failed until now. A marker already due is reported once here; later runs compare.
+        phrase = reclaim_phrase(current["reclaim"])
+        if phrase:
+            notify.append(phrase)
     if previous is None and not notify:
         line = "QUIET"
     elif notify:
