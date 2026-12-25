@@ -172,6 +172,18 @@ class DecisionLog(unittest.TestCase):
         e = Env('dlu'); target = os.path.join(e.root, 'victim'); open(target, 'w').write('keep'); link = os.path.join(e.root, 'link.jsonl'); os.symlink(target, link)
         E.record_decision('j', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: link}); self.assertEqual(open(target).read(), 'keep')
         E.record_decision('j', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: os.path.join(target, 'x', 'y.jsonl')})   # parent is a file
+    def test_log_failure_never_changes_the_routing_outcome(self):
+        e1, log1, p1, why1 = self.run_begin('dlf1'); E.release_plan(p1, R)
+        e2 = Env('dlf2'); bad = os.path.join(e2.root, 'file'); open(bad, 'w').close()
+        p2, why2 = E.begin(['cargo', 'build'], 'build-crate', e2.enrol, e2.orig, 'job-dlf1', os.getpid(), 10 * G, e2.da, env={E.DECISIONS_ENV: os.path.join(bad, 'x', 'd.jsonl')},
+                           host=('darwin', 'arm64'), hdd_route=R, wait_s=0, poll_s=1, notify=lambda m: None)
+        self.assertEqual((p1 is not None, why1), (p2 is not None, why2)); E.release_plan(p2, R)
+    def test_log_is_bounded_by_repeated_appends(self):
+        e = Env('dlr2'); log = os.path.join(e.root, 'd.jsonl'); env = {E.DECISIONS_ENV: log}; old = E.DECISIONS_MAX_BYTES; E.DECISIONS_MAX_BYTES = 2000
+        try:
+            for i in range(200): E.record_decision('job%d' % i, 'build-crate', False, 'r' * 50, e.orig, env)
+        finally: E.DECISIONS_MAX_BYTES = old
+        size = os.path.getsize(log); self.assertLess(size, 2000 + 400); self.assertGreater(size, 0); self.assertTrue(all(json.loads(l) for l in open(log)))
     def test_log_is_bounded(self):
         e = Env('dlb'); log = os.path.join(e.root, 'd.jsonl'); open(log, 'w').write('x' * E.DECISIONS_MAX_BYTES)
         E.record_decision('j', 'build-crate', True, '', e.orig, {E.DECISIONS_ENV: log}); self.assertEqual(os.path.getsize(log), E.DECISIONS_MAX_BYTES)

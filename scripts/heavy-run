@@ -589,9 +589,14 @@ def admitted_external(args, env, route):
                   file=sys.stderr)
             restore_legacy(args, env, route)
             return admitted(args, env)
+        seen = None
         if rc == 0:
-            seen = ext.observation(plan)
-            ext.record_output(plan, seen, env)
+            try:   # observability only: no failure here may change the job's exit code or its release
+                seen = ext.observation(plan)
+                ext.record_output(plan, seen, env)
+            except Exception:  # noqa: BLE001
+                seen = None
+        if seen is not None:
             if seen == "none":
                 print(f"heavy-run: WARNING the command succeeded but wrote nothing under {plan['target']}; it may set its own Cargo target, so its "
                       "output could sit on the internal disk beyond the residual charge.", file=sys.stderr)
