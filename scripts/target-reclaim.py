@@ -279,8 +279,11 @@ def finite_positive(x):
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x > 0
 
 
-def read_marker(directory, auth_id, cap_gib, root, runner):
-    """Validate the owner-written marker. It is an honor-system gate: any process with this uid can write one."""
+NOTICE_WINDOW_S = 7 * 86400   # a marker this close to its deadline is "expiring": the renewal decision is due
+
+
+def _marker_doc(directory, auth_id):
+    """Load and validate the owner-written marker file. Returns (doc, cap, expires_epoch, root); raises Refused with the precise reason."""
     path = os.path.join(directory, 'target-reclaim-consumed-%s.json' % auth_id)
     try:
         st = os.lstat(path)
@@ -300,6 +303,12 @@ def read_marker(directory, auth_id, cap_gib, root, runner):
             or not isinstance(m.get('allow_release'), bool)
             or ('min_idle_hours' in m and not finite_positive(m['min_idle_hours']))):
         raise Refused('authorization-marker-invalid')
+    return m, cap, expires, marker_root
+
+
+def read_marker(directory, auth_id, cap_gib, root, runner):
+    """Validate the owner-written marker. It is an honor-system gate: any process with this uid can write one."""
+    m, cap, expires, marker_root = _marker_doc(directory, auth_id)
     if marker_root != root:
         raise Refused('root-differs-from-marker')
     if expires <= runner.now():
@@ -307,6 +316,26 @@ def read_marker(directory, auth_id, cap_gib, root, runner):
     if abs(cap - cap_gib) > 1e-9:
         raise Refused('cap-differs-from-marker')
     return {'cap_bytes': int(cap * GIB), 'allow_release': m['allow_release'], 'min_idle_hours': max(MIN_IDLE_FLOOR, float(m.get('min_idle_hours', 0)))}
+
+
+def marker_status(directory, auth_id, now):
+    """Read-only state of the marker for `status` and observers; it never writes, renews or extends anything. `state` is one of absent, unsafe,
+    invalid, valid, expiring (within NOTICE_WINDOW_S of the deadline) or expired. This is the marker's own deadline, distinct from the script allowlist."""
+    try:
+        m, cap, expires, root = _marker_doc(directory, auth_id)
+    except Refused as why:
+        reason = str(why)
+        return {'state': {'authorization-marker-missing': 'absent', 'authorization-marker-unsafe': 'unsafe'}.get(reason, 'invalid'), 'reason': reason}
+    remaining = expires - int(now)
+    state = 'expired' if remaining <= 0 else 'expiring' if remaining <= NOTICE_WINDOW_S else 'valid'
+    out = {'state': state, 'expires': m['expires'], 'remaining_s': remaining, 'started': m['started'], 'cap_gib': cap, 'root': root,
+           'allow_release': m['allow_release'], 'min_idle_hours': float(m.get('min_idle_hours', 0)), 'notice_window_s': NOTICE_WINDOW_S}
+    if state != 'valid':
+        out['renewal'] = ('renewal decision needed %s %s: an owner-written marker with a new authorization id (same cap %g GiB, root, allow_release %s, '
+                          'min_idle_hours %g) under the standing directive; this tool never writes, renews or extends a marker. Until then `apply` refuses with '
+                          'authorization-expired; `plan`, builds, admission and all other work are unaffected'
+                          % ('after' if state == 'expired' else 'before', m['expires'], cap, str(m['allow_release']).lower(), float(m.get('min_idle_hours', 0))))
+    return out
 
 
 # ---------------------------------------------------------------- discovery and eligibility
@@ -749,9 +778,10 @@ def cmd_status(a, runner):
         raise Refused('bad-authorization-id')
     directory = os.path.expanduser(a.ledger_dir)
     marker = os.path.exists(os.path.join(directory, 'target-reclaim-consumed-%s.json' % a.authorization_id))
+    marker_info = marker_status(directory, a.authorization_id, runner.now())
     path = os.path.join(directory, 'target-reclaim-%s.jsonl' % a.authorization_id)
     if not os.path.exists(path):
-        emit({'kind': 'status', 'authorization_id': a.authorization_id, 'ledger_exists': False, 'marker_present': marker})
+        emit({'kind': 'status', 'authorization_id': a.authorization_id, 'ledger_exists': False, 'marker_present': marker, 'marker': marker_info})
         return 0
     Ledger.check_dir(directory, False)
     ledger = Ledger(directory, a.authorization_id, 0, runner)
@@ -760,7 +790,7 @@ def cmd_status(a, runner):
         records = ledger._read()
     t = Ledger.totals(records)
     cap = records[0].get('cap_bytes', 0) if records else 0
-    emit(dict(t, kind='status', authorization_id=a.authorization_id, ledger_exists=True, marker_present=marker, cap_bytes=cap,
+    emit(dict(t, kind='status', authorization_id=a.authorization_id, ledger_exists=True, marker_present=marker, marker=marker_info, cap_bytes=cap,
               remaining_bytes=cap - t['used_bytes'], skipped=sum(1 for r in records if r.get('kind') == 'skipped')))
     return 0
 
