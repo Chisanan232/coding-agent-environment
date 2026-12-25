@@ -59,7 +59,8 @@ def write_marker(directory, doc=None, mode=0o600):
 # Shaped like a timestamp, ranking above the real 2026-12-20 marker as text, yet not a complete real UTC time.
 IMPOSSIBLE_STARTED = ('2099-02-30T00:00:00Z', '2099-13-01T00:00:00Z', '2099-12-31T24:00:00Z', '2099-12-31T23:59:59Z\n', '2099-12-31T23:59:59Z ',
                       ' 2099-12-31T23:59:59Z', '0000-01-01T00:00:00Z', '2099-04-31T10:00:00Z', '2099-12-31T23:60:60Z',
-                      '2099-12-31T23:59:60Z', '2099-12-31T23:59:61Z', '2026-12-23T00:00:60Z', '2026-12-23T00:00:61Z')
+                      '2099-12-31T23:59:60Z', '2099-12-31T23:59:61Z', '2026-12-23T00:00:60Z', '2026-12-23T00:00:61Z',
+                      '\u0662\u0660\u0669\u0669-12-31T23:59:59Z', '\uff12\uff10\uff19\uff19-12-31T23:59:59Z')
 
 
 class MarkerState(unittest.TestCase):
@@ -230,6 +231,20 @@ class Observer(unittest.TestCase):
             directory = fresh(); write_marker(directory)                                              # the real marker, expiring in 1 day at DEADLINE - DAY
             write_marker(directory, dict(STANDING, authorization_id='ghost', started=bad, expires='2027-02-01T00:00:00Z'))   # a later deadline
             self.assertEqual(self.observe(directory, DAY), {'id': 'horo2679-standing-2026-12', 'state': 'expiring', 'unreadable': 1}, bad)
+
+    def test_a_deeply_nested_or_oversized_marker_file_is_counted_and_never_hides_the_real_marker(self):
+        for name, body in (('nested', '[' * 200000 + ']' * 200000), ('huge', ' ' * (so.MARKER_MAX_BYTES + 1) + '{}')):
+            directory = fresh(); write_marker(directory)
+            path = os.path.join(directory, 'target-reclaim-consumed-%s.json' % name)
+            with open(path, 'w') as f:
+                f.write(body)
+            os.chmod(path, 0o600)
+            self.assertEqual(self.observe(directory, 3 * DAY), {'id': 'horo2679-standing-2026-12', 'state': 'expiring', 'unreadable': 1}, name)
+
+    def test_the_reported_id_keeps_all_64_characters_a_marker_id_may_have(self):
+        directory = fresh(); long_id = 'a' * 63 + 'b'
+        write_marker(directory, dict(STANDING, authorization_id=long_id))
+        self.assertEqual(self.observe(directory, 3 * DAY)['id'], long_id)
 
     def test_a_real_newer_marker_still_outranks_an_older_real_one(self):
         directory = fresh(); write_marker(directory)

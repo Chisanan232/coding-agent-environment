@@ -48,7 +48,8 @@ MAX_JSON_BYTES = 4 << 20
 DEFAULT_TAIL_BYTES = 8 << 20
 LIVE_END = ("released", "expired", "cancelled")
 STALL_STEPS = ((3600, "1h"), (21600, "6h"), (86400, "24h"))     # a lasting stall is restated once per step, never per run
-STARTED = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")                  # the marker's own timestamp shape (used with fullmatch: no trailing newline)
+STARTED = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")      # the marker's own timestamp shape, ASCII digits only (used with fullmatch: no trailing newline)
+MARKER_MAX_BYTES = 1 << 16                                                     # a real marker is a few hundred bytes; a larger file is not parsed each tick
 SAFE = re.compile(r"[^A-Za-z0-9 :,.;_#>()+-]")
 
 
@@ -198,7 +199,16 @@ def observe_reclaim_marker(directory, now=None):
     newest, unreadable = None, 0
     for name in names:
         ident = name[len("target-reclaim-consumed-"):-len(".json")]
-        info = lib.marker_status(directory, ident, time.time() if now is None else now)
+        try:
+            if os.lstat(os.path.join(directory, name)).st_size > MARKER_MAX_BYTES:
+                unreadable += 1                            # never parsed: a huge file costs nothing per tick
+                continue
+            info = lib.marker_status(directory, ident, time.time() if now is None else now)
+        except FileNotFoundError:
+            continue                                       # vanished between the listing and the read: no marker, not a state
+        except Exception:                                  # e.g. RecursionError from a deeply nested file: one bad file is counted, never allowed to hide a readable marker
+            unreadable += 1
+            continue
         if info["state"] == "absent":
             continue                                       # vanished between the listing and the read: no marker, not a state
         if info["state"] in ("invalid", "unsafe"):
@@ -212,7 +222,7 @@ def observe_reclaim_marker(directory, now=None):
             newest = (key, ident, info)
     if newest is None:
         return {"id": "", "state": "none", "unreadable": unreadable}
-    return {"id": clean(newest[1], 60), "state": newest[2]["state"], "unreadable": unreadable}
+    return {"id": clean(newest[1], 64), "state": newest[2]["state"], "unreadable": unreadable}
 
 
 def gh_prs(repo):
