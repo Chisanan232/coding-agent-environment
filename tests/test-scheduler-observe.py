@@ -30,6 +30,7 @@ class Observe(unittest.TestCase):
         self.queue.mkdir()
         self.sup.mkdir()
         self.monitor = root / "monitor.json"
+        self.reclaim = root / "reclaim"                      # never created here: no marker, and never the owner's real directory
         self.failure_file = root / "failures.json"
         self.state_arg = str(self.state_dir / "last.json")
         self.extra_args = []
@@ -59,7 +60,7 @@ class Observe(unittest.TestCase):
 
     def run_once(self):
         argv = ["--state", self.state_arg, "--queue-dir", str(self.queue),
-                "--monitor-status", str(self.monitor), "--supervisor-dir", str(self.sup), *self.extra_args]
+                "--monitor-status", str(self.monitor), "--supervisor-dir", str(self.sup), "--reclaim-dir", str(self.reclaim), *self.extra_args]
         if self.failure_file is not None:
             argv += ["--failure-file", str(self.failure_file)]
 
@@ -365,7 +366,7 @@ class Observe(unittest.TestCase):
                     return [1]
                 out = io.StringIO()
                 argv = ["--state", self.state_arg, "--failure-file", str(self.failure_file), "--queue-dir", str(self.queue),
-                        "--monitor-status", str(self.monitor), "--supervisor-dir", str(self.sup), *extra]
+                        "--monitor-status", str(self.monitor), "--supervisor-dir", str(self.sup), "--reclaim-dir", str(self.reclaim), *extra]
                 with contextlib.redirect_stdout(out):
                     so.main(argv, environ=environ, pr_provider=spy)
                     so.main(argv, environ=environ, pr_provider=spy)
