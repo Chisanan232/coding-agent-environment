@@ -17,6 +17,7 @@ import os
 import platform
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -288,7 +289,8 @@ def opaque_id(value):
 
 def _append(env, row):
     """Best effort and bounded: O_APPEND, mode 0600, O_NOFOLLOW, a non-blocking exclusive flock around the size check and the write, and the
-    SERIALISED line plus the current length must stay within DECISIONS_MAX_BYTES. Contention, a full log, or any error skips the record; it never
+    SERIALISED line plus the current length must stay within DECISIONS_MAX_BYTES. The opened descriptor must be a regular file owned by this user
+    with no group or other permission bits (an existing file is never trusted just because open succeeded); otherwise the record is skipped. Contention, a full log, or any error skips the record; it never
     waits and never changes a build."""
     try:
         import fcntl
@@ -297,6 +299,9 @@ def _append(env, row):
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
+            meta = os.fstat(fd)
+            if not (stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and meta.st_mode & 0o077 == 0):
+                return   # an existing file that is not a regular, user-owned, owner-only file: skip observability; never repair it, never block the job
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             row['ts'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
             line = (json.dumps(row, sort_keys=True) + '\n').encode()
