@@ -245,7 +245,7 @@ def plan(command, workload_class, enrolment_path, original_target, label, owner_
         return None, 'external reservation %s: %s' % (doc.get('verdict', 'REFUSE'), doc.get('reason', 'unknown'))
     return {'target': target, 'proof': proof_path, 'enrolment': enrolment_path, 'label': label, 'owner_pid': owner_pid,
             'mount': mount, 'uuid': enrol['uuid'], 'da': da, 'original': os.path.realpath(original_target), 'class': workload_class,
-            'residual_bytes': OFFERED_RESIDUAL_GIB[workload_class] * GIB,
+            'residual_bytes': OFFERED_RESIDUAL_GIB[workload_class] * GIB, 'baseline': signature(target),
             'internal_bytes': internal_charge(workload_class, charge_bytes, da)}, None
 
 
@@ -264,10 +264,8 @@ def volume_present(plan_, da):
     return current is not None and current.lower() == plan_['uuid'].lower()
 
 
-def record_decision(label, workload_class, routed, why, original_target, env=None):
-    """Append one line saying whether this job was routed and, if not, the reason code, so an excluded or ineligible job is measurable later
-    (the queue entry only shows ext_target when routed). Holds no command line, environment, argv or path: the original target appears only as a
-    hash. Best effort, O_APPEND, mode 0600, bounded; any error is swallowed because this log must never change a build."""
+def _append(env, row):
+    """Best effort, O_APPEND, mode 0600, bounded, never follows a symlink; any error is swallowed because this log must never change a build."""
     try:
         env = os.environ if env is None else env
         path = env.get(DECISIONS_ENV) or DECISIONS_PATH
@@ -276,15 +274,25 @@ def record_decision(label, workload_class, routed, why, original_target, env=Non
         try:
             if os.fstat(fd).st_size >= DECISIONS_MAX_BYTES:
                 return
-            line = json.dumps({'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'label': str(label)[:80], 'class': workload_class,
-                               'routed': bool(routed), 'reason': None if routed else str(why)[:160],
-                               'target_sha': hashlib.sha256(str(original_target).encode()).hexdigest()[:16] if original_target else None},
-                              sort_keys=True) + '\n'
-            os.write(fd, line.encode())
+            row['ts'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            os.write(fd, (json.dumps(row, sort_keys=True) + '\n').encode())
         finally:
             os.close(fd)
     except Exception:  # noqa: BLE001 - observability only
         pass
+
+
+def record_decision(label, workload_class, routed, why, original_target, env=None):
+    """Append one line saying whether this job was ROUTED (the route choice, not what the build wrote) and, if not, the reason code, so an excluded or
+    ineligible job is measurable later (the queue entry only shows ext_target when routed). Holds no command line, environment, argv or path: the
+    original target appears only as a hash."""
+    _append(env, {'kind': 'route', 'label': str(label)[:80], 'class': workload_class, 'routed': bool(routed), 'reason': None if routed else str(why)[:160],
+                  'target_sha': hashlib.sha256(str(original_target).encode()).hexdigest()[:16] if original_target else None})
+
+
+def record_output(plan_, observation_, env=None):
+    """Append what was OBSERVED in the mirrored target after the job (observed | unknown | none), separately from the route choice."""
+    _append(env, {'kind': 'output', 'label': str(plan_.get('label'))[:80], 'class': plan_.get('class'), 'observation': observation_})
 
 
 def begin(command, workload_class, enrolment_path, original_target, label, owner_pid, charge_bytes, da, env=None, host=None, hdd_route=None,
@@ -457,9 +465,47 @@ class MountWatch:
                 self.paused = False
 
 
-def honoured(p):
-    """True when the build wrote into the planned external target (a Cargo build leaves at least one entry there)."""
+_SKIP_NAMES = {'.cargo-lock', '.cargo-build-lock', '.cargo-artifact-lock'}   # Cargo's own lock files: opening one is not output
+_SIG_MAX = 512
+
+
+def signature(target):
+    """Cheap, bounded fingerprint of a Cargo target directory: names (and, for files, mtimes) of its entries and the name and mtime of each entry below a profile
+    directory (the directories themselves, never their contents). It does not descend into deps/, .fingerprint/ or incremental/ (thousands of files), yet a build
+    that writes there still moves that directory's mtime. Returns {} for a missing or empty target."""
+    sig = {}
     try:
-        return bool(os.listdir(p['target']))
+        with os.scandir(target) as top:
+            for e1 in top:
+                if e1.name in _SKIP_NAMES or len(sig) >= _SIG_MAX:
+                    continue
+                is_dir = e1.is_dir(follow_symlinks=False)
+                sig[e1.name] = 0 if is_dir else e1.stat(follow_symlinks=False).st_mtime_ns   # a profile directory's own mtime moves when a lock file appears
+                if is_dir:
+                    with os.scandir(e1.path) as sub:
+                        for e2 in sub:
+                            if e2.name not in _SKIP_NAMES and len(sig) < _SIG_MAX:
+                                sig[e1.name + '/' + e2.name] = e2.stat(follow_symlinks=False).st_mtime_ns
     except OSError:
-        return False
+        return {}
+    return sig
+
+
+def observation(p):
+    """What the job left in the planned target compared with what was there BEFORE it: 'observed' (a new or changed entry, or output into a target
+    that was empty), 'unknown' (the target holds content but nothing changed: a valid no-op or fully warm build, or output elsewhere; content that
+    was already there is NOT attributed to this job) or 'none' (nothing there). Only 'observed' supports a claim that this job wrote on the volume."""
+    now = signature(p['target'])
+    if not now:
+        return 'none'
+    before = p.get('baseline')
+    if before is None:
+        return 'unknown'
+    if not before or now != before:
+        return 'observed'
+    return 'unknown'
+
+
+def honoured(p):
+    """True only when this job's own output was observed in the planned external target (see observation())."""
+    return observation(p) == 'observed'

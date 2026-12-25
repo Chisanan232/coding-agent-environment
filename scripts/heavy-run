@@ -589,9 +589,15 @@ def admitted_external(args, env, route):
                   file=sys.stderr)
             restore_legacy(args, env, route)
             return admitted(args, env)
-        if rc == 0 and not ext.honoured(plan):
-            print(f"heavy-run: WARNING the command succeeded but wrote nothing under {plan['target']}; it may set its own Cargo target, so its "
-                  "output could sit on the internal disk beyond the residual charge.", file=sys.stderr)
+        if rc == 0:
+            seen = ext.observation(plan)
+            ext.record_output(plan, seen, env)
+            if seen == "none":
+                print(f"heavy-run: WARNING the command succeeded but wrote nothing under {plan['target']}; it may set its own Cargo target, so its "
+                      "output could sit on the internal disk beyond the residual charge.", file=sys.stderr)
+            elif seen == "unknown":
+                print(f"heavy-run: note: nothing changed under {plan['target']} (a no-op or fully warm build, or output elsewhere); the content already "
+                      "there is not counted as this job's output.", file=sys.stderr)
         return rc
     finally:
         watch.stop()
