@@ -331,10 +331,15 @@ def marker_status(directory, auth_id, now):
     out = {'state': state, 'expires': m['expires'], 'remaining_s': remaining, 'started': m['started'], 'cap_gib': cap, 'root': root,
            'allow_release': m['allow_release'], 'min_idle_hours': float(m.get('min_idle_hours', 0)), 'notice_window_s': NOTICE_WINDOW_S}
     if state != 'valid':
-        out['renewal'] = ('renewal decision needed %s %s: an owner-written marker with a new authorization id (same cap %g GiB, root, allow_release %s, '
-                          'min_idle_hours %g) under the standing directive; this tool never writes, renews or extends a marker. Until then `apply` refuses with '
-                          'authorization-expired; `plan`, builds, admission and all other work are unaffected'
-                          % ('after' if state == 'expired' else 'before', m['expires'], cap, str(m['allow_release']).lower(), float(m.get('min_idle_hours', 0))))
+        scope = 'cap %g GiB, root %s, allow_release %s, min_idle_hours %g' % (cap, root, str(m['allow_release']).lower(), float(m.get('min_idle_hours', 0)))
+        ask = ('an owner-written marker with a new authorization id (same scope: %s) under the standing directive; this tool never writes, renews or extends a marker'
+               % scope)
+        if state == 'expiring':
+            out['renewal'] = ('renewal decision needed before %s: %s. The existing scope stays valid until that deadline; `apply` will refuse with authorization-expired '
+                              'at and after it. `plan`, builds, admission and all other work are unaffected' % (m['expires'], ask))
+        else:
+            out['renewal'] = ('renewal decision needed (expired at %s): %s. Until a renewed marker exists `apply` refuses with authorization-expired; `plan`, builds, '
+                              'admission and all other work are unaffected' % (m['expires'], ask))
     return out
 
 
