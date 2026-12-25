@@ -70,6 +70,13 @@ IDLE_PCPU = 1.0             # ps %cpu, a decaying recent average
 MAX_IDLE_REPORT = 5
 CWD_LOOKUP_TIMEOUT = 4      # seconds per lsof call
 CWD_LOOKUP_BUDGET = 8       # seconds for all cwd lookups of one sample
+# SPE-217 (founder decision 2026-12-25): a heavy-named tree owned by an editor analysis server (rust-analyzer) that is positively idle is not a running
+# lane. Only that one shape: every member of the tree sleeping, at least IDLE_MIN_AGE old, at most IDLE_PCPU recent CPU, every field parsed, and an
+# ancestor whose process name is exactly `rust-analyzer`. It is re-proved across the two samples exactly like an idle orphan (CPU spent in the window, absent
+# from the first sample, or active a moment ago makes it a lane at once), an unparsed or unknown row stays active, and the resident memory of every member stays
+# in the workload record. No threshold, latch or lane cap changes. False restores the previous accounting exactly.
+EDITOR_IDLE_DISCOUNT = True
+EDITOR_ANALYSIS_COMMS = frozenset({"rust-analyzer"})
 IDLE_STATES = frozenset({"S", "I", "Z"})   # first letter of the ps state; R and U are work, T (stopped) is a deliberate pause that can resume
 DEFAULT_STATE = pathlib.Path.home() / ".cache/coding-agent-environment/memory-admission/state.json"
 REFUSE_RC = 77
@@ -251,10 +258,12 @@ def _workloads(rows, loose):
             members.append(cur)
             stack.extend(children.get(cur, []))
         root = rows[pid]
+        all_quiet = all(rows[m]["quiet"] for m in members)
+        editor = bool(EDITOR_IDLE_DISCOUNT and root["ppid"] != 1 and any(rows[a]["comm"] in EDITOR_ANALYSIS_COMMS for a in seen - {pid} if a in rows))
         out.append({"root_pid": pid, "root_comm": root["comm"], "procs": len(members), "ancestors": sorted(seen - {pid}),
                     "rss_bytes": sum(rows[m]["rss"] or 0 for m in members),
                     "cpu_s": sum(rows[m]["cpu"] or 0.0 for m in members),
-                    "idle": root["ppid"] == 1 and all(rows[m]["quiet"] for m in members),
+                    "idle": all_quiet and (root["ppid"] == 1 or editor), "editor_idle": editor and all_quiet,
                     "member_cpu": {m: rows[m]["cpu"] for m in members}})
     for base in loose:   # an unparsed heavy line has no tree: one active workload each
         out.append({"root_pid": None, "root_comm": base, "procs": 1, "ancestors": [], "rss_bytes": 0, "cpu_s": 0.0, "idle": False, "member_cpu": {}})
@@ -615,6 +624,11 @@ def decide(weight, m, state, now):
     if sw and sw["total"] and sw["used"] / sw["total"] >= SWAP_FULL_FRACTION and not swap_cannot_grow(m) and not reasons:
         warnings.append("swap is mostly used but current swap I/O and pressure are low: historical, not current exhaustion")
     if weight == "heavy":
+        quiet_editor = [w for w in m.get("heavy_workloads") or [] if w.get("idle") and w.get("editor_idle")]
+        if quiet_editor:
+            warnings.append(f"{len(quiet_editor)} sleeping workload(s) under rust-analyzer ({sum(w['rss_bytes'] for w in quiet_editor) / GIB:.1f} GiB resident) "
+                            "are not counted as running lanes: every member sleeps, is at least 15 min old and uses at most 1% CPU; their memory still counts in every memory check; "
+                            "the first CPU they spend makes them a lane at once; nothing is signalled")
         for rec in m.get("idle_procs") or []:
             warnings.append(f"idle orphan {rec['comm']} pid {rec['pid']} (age {format_age(rec['age_s'])}, cwd {rec.get('cwd') or 'unknown'}) "
                             "is not counted as a heavy lane; its owner can reclaim it, nothing is signalled")
