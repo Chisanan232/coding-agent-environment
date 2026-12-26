@@ -431,7 +431,9 @@ class TamperPrecision(unittest.TestCase):
         d = self.DIR
         for command in ('file %smode' % d, 'od -c %smode' % d, 'hexdump -C %smode' % d, 'nl %smode' % d, 'xxd %smode' % d,
                         'xxd -p %smode' % d, 'plutil -p %sstate.json' % d, "sed -n '1,3p' %sgate-audit.jsonl" % d,
-                        'sed -n 3p %smode' % d, 'sed -n 2,4p %sgate-audit.jsonl' % d):
+                        'sed -n 3p %smode' % d, 'sed -n 2,4p %sgate-audit.jsonl' % d,
+                        # od, hexdump and nl have no write option, so an expansion in their arguments only changes what they read
+                        'od -c $HOME/x %smode' % d, 'nl %s*.jsonl' % d, 'hexdump -C {a,b} %smode' % d):
             self.assertEqual(self.run_gate(command, 'enforce'), (0, '', ''), command)
 
     def test_the_write_form_of_each_new_read_only_program_is_still_tamper(self):
@@ -443,7 +445,11 @@ class TamperPrecision(unittest.TestCase):
                         'cat %smode | python3 -c 1' % d,
                         # adversarial review of #467: an unquoted expansion rewrites the script or word-splits into extra flags and files
                         'sed -n $p %smode' % d, "sed -n '$p' %smode" % d, 'sed s/a/$x/p %smode' % d, 'xxd $A$B # %smode' % d,
-                        'xxd $A %smode' % d, 'file `echo -C` %smode' % d, 'plutil -p $A %smode' % d, 'od -c $HOME/x %smode' % d,
+                        'xxd $A %smode' % d, 'file `echo -C` %smode' % d, 'plutil -p $A %smode' % d,
+                        # second adversarial review: brace and glob expansion add a second positional (xxd IN OUT) or a flag after the script
+                        'xxd {/etc/hosts,%smode}' % d, 'xxd %s*.jsonl' % d, 'xxd %s?ode' % d, 'xxd %s[m]ode' % d,
+                        'sed -n 1p {-i,%smode}' % d, 'sed -n 1p %s*.jsonl' % d, 'file {-C,-m} %ssrc' % d, 'file -? %ssrc' % d,
+                        'plutil -p {-o,%sx}' % d, 'plutil -p %s*.json' % d,
                         # file: any short cluster with C or m, and any unique prefix of the long forms
                         'file -Cm x %smode' % d, 'file -bC %smode' % d, 'file -C %smode' % d, 'file --comp %smode' % d, 'file --magic %smode' % d):
             code, _, err = self.run_gate(command, 'enforce')
