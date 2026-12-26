@@ -12,6 +12,8 @@ from pathlib import Path
 from importlib.util import module_from_spec, spec_from_file_location
 import stat
 import tempfile
+import types
+import itertools
 import unittest
 from unittest.mock import patch
 
@@ -21,15 +23,40 @@ so = module_from_spec(_spec)
 _spec.loader.exec_module(so)
 
 
+# No-deletion policy: every test works in a fresh directory under BASE and nothing here removes it (no cleanup is registered, no
+# unlink/rmdir/rmtree is called by a test). Fixtures that used to delete a path move it aside to a distinct name instead, and the
+# product's own os.unlink calls (clearing the counter, discarding a failed temp file) go through a stand-in that records the call and
+# moves the path aside instead of deleting it, so the product sees the same "path is gone" result (and the same FileNotFoundError). Set SCHEDULER_OBSERVE_TEST_OUT to keep the roots somewhere chosen; the default is a new temp directory.
+BASE = os.environ.get("SCHEDULER_OBSERVE_TEST_OUT") or tempfile.mkdtemp(prefix="scheduler-observe-test-")
+_ASIDE = itertools.count()
+
+
+def set_aside(path):
+    """Replace deleting `path` (file, symlink, fifo or directory) with moving it to a distinct unused name beside it."""
+    path = Path(path)
+    target = path.with_name(f"{path.name}.aside-{next(_ASIDE)}")
+    os.rename(path, target)
+    return target
+
+
 class Observe(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
+        self.tmp = types.SimpleNamespace(name=tempfile.mkdtemp(prefix="obs-", dir=BASE))
+        self.unlinks = []                                    # product os.unlink calls observed (path basenames)
+
+        def moving_unlink(path, *args, **kwargs):
+            set_aside(path)                                  # raises FileNotFoundError / OSError exactly where unlink would
+            self.unlinks.append(Path(path).name)
+
+        patcher = patch.object(so.os, "unlink", side_effect=moving_unlink)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         root = Path(self.tmp.name)
         self.queue, self.sup, self.state_dir = root / "queue", root / "sup", root / "obs"
         self.queue.mkdir()
         self.sup.mkdir()
         self.monitor = root / "monitor.json"
+        self.reclaim = root / "reclaim"                      # never created here: no marker, and never the owner's real directory
         self.failure_file = root / "failures.json"
         self.state_arg = str(self.state_dir / "last.json")
         self.extra_args = []
@@ -55,11 +82,11 @@ class Observe(unittest.TestCase):
         if provider:
             marker.write_text("{}")
         elif marker.exists():
-            marker.unlink()
+            set_aside(marker)
 
     def run_once(self):
         argv = ["--state", self.state_arg, "--queue-dir", str(self.queue),
-                "--monitor-status", str(self.monitor), "--supervisor-dir", str(self.sup), *self.extra_args]
+                "--monitor-status", str(self.monitor), "--supervisor-dir", str(self.sup), "--reclaim-dir", str(self.reclaim), *self.extra_args]
         if self.failure_file is not None:
             argv += ["--failure-file", str(self.failure_file)]
 
@@ -263,9 +290,7 @@ class Observe(unittest.TestCase):
 
     def test_a_missing_queue_directory_never_crashes_the_caller(self):
         self.run_once()
-        for p in self.queue.iterdir():
-            p.unlink()
-        self.queue.rmdir()
+        set_aside(self.queue)
         self.assertIn(self.run_once(), ("QUIET", "NO_CHANGE"))
 
     # -- wrong-typed stored state (HIGH finding) -------------------------------------------------------
@@ -365,7 +390,7 @@ class Observe(unittest.TestCase):
                     return [1]
                 out = io.StringIO()
                 argv = ["--state", self.state_arg, "--failure-file", str(self.failure_file), "--queue-dir", str(self.queue),
-                        "--monitor-status", str(self.monitor), "--supervisor-dir", str(self.sup), *extra]
+                        "--monitor-status", str(self.monitor), "--supervisor-dir", str(self.sup), "--reclaim-dir", str(self.reclaim), *extra]
                 with contextlib.redirect_stdout(out):
                     so.main(argv, environ=environ, pr_provider=spy)
                     so.main(argv, environ=environ, pr_provider=spy)
@@ -424,16 +449,15 @@ class Observe(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.state_dir.stat().st_mode), 0o700)
 
     def test_a_planted_symlink_at_the_old_shared_temp_path_is_ignored_and_never_written(self):
-        old = Path(tempfile.gettempdir()) / f"scheduler-observe-failures-{os.getuid()}.json"
-        if old.exists() or old.is_symlink():
-            self.skipTest("the legacy path exists on this machine; not touching it")
+        shared = Path(tempfile.mkdtemp(prefix="shared-", dir=self.tmp.name))          # stands in for the shared temp directory
+        old = shared / f"scheduler-observe-failures-{os.getuid()}.json"
         decoy = Path(self.tmp.name) / "decoy.json"
         decoy.write_text(json.dumps({"class": "Evil", "count": 5}))
         old.symlink_to(decoy)
-        self.addCleanup(old.unlink)
         self.default_counter()
-        self.run_once()
-        self.assertEqual(self.fail_once(), "QUIET")                                  # the planted count of 5 was never consulted
+        with patch.object(tempfile, "gettempdir", return_value=str(shared)):
+            self.run_once()
+            self.assertEqual(self.fail_once(), "QUIET")                              # the planted count of 5 was never consulted
         self.assertEqual(json.loads(decoy.read_text()), {"class": "Evil", "count": 5})
         self.assertTrue(old.is_symlink())
 
@@ -452,12 +476,12 @@ class Observe(unittest.TestCase):
             with self.subTest(name):
                 so._MEMORY_FAILURE.clear()
                 if counter.exists() or counter.is_symlink():
-                    counter.unlink()
+                    set_aside(counter)
                 plant()
                 self.assertIsNone(so.read_failure(counter))
                 self.assertEqual(self.fail_once(), "QUIET")                          # a planted count of 5 would have printed CHANGE
                 if counter.exists() and not counter.is_symlink():
-                    counter.unlink()
+                    set_aside(counter)
 
     def test_a_counter_owned_by_someone_else_is_discarded(self):
         counter = self.default_counter()
