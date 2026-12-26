@@ -362,11 +362,13 @@ class Writer(Base):
         event = json.dumps({"session_id": SESSION, "stop_hook_active": False})
         env = dict(os.environ, CAE_CONTINUATION_DIR=self.dir)
         procs = [subprocess.Popen([sys.executable, str(ROOT / ".claude/hooks/stop-continue.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  text=True, env=env) for _ in range(6)]
-        outs = []
+                                  text=True, env=env) for _ in range(6)]       # all six are started and blocked on stdin before any event is written
         for proc in procs:
-            out, _ = proc.communicate(event, timeout=60)
-            outs.append(bool(out))
+            proc.stdin.write(event)
+            proc.stdin.close()                                                  # tight loop: the six hooks now run at nearly the same moment
+        outs = [bool(proc.stdout.read()) for proc in procs]
+        for proc in procs:
+            proc.wait(timeout=60)
         self.assertEqual(outs.count(True), 1)
         self.assertEqual(json.load(open(os.path.join(self.dir, SESSION + ".runtime.json")))["total"], 1)
 
@@ -390,6 +392,68 @@ class Writer(Base):
             self.assertEqual(self.run_tool("resume", "--session", SESSION)[0], 2)                              # no terminal: refused
         self.assertTrue(os.path.exists(os.path.join(self.dir, SESSION + ".stop")))
         self.assertIsNone(self.run_hook())
+
+    def test_every_command_refuses_a_malformed_session_before_touching_the_filesystem(self):
+        for session in ("../x", "a/b", "short", "x" * 100, ""):
+            for cmd in (["show"], ["manual-stop"], ["enroll", "--item", "a"], ["handoff", "--from", "a", "--to", "b", "--receipt", "r"], ["budget-reset"]):
+                self.assertEqual(self.run_tool(cmd[0], "--session", session, *cmd[1:])[0], 2, (session, cmd))
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_a_failed_handoff_writes_neither_state_nor_an_audit_line(self):
+        self.run_tool("enroll", "--session", SESSION, "--item", "a")
+        before = open(os.path.join(self.dir, SESSION + ".json")).read()
+        code, _, _ = self.run_tool("handoff", "--session", SESSION, "--from", "a", "--to", "bad id!", "--receipt", "r")
+        self.assertEqual(code, 2)
+        self.assertEqual(open(os.path.join(self.dir, SESSION + ".json")).read(), before)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "handoffs.jsonl")))
+
+    def test_handoff_writes_both_item_changes_in_one_write(self):
+        self.run_tool("enroll", "--session", SESSION, "--item", "a")
+        writes = []
+        real = tool.hook.write_atomic       # the writer loads its own copy of the hook module
+        with mock.patch.object(tool.hook, "write_atomic", side_effect=lambda path, doc: (writes.append(path), real(path, doc))[1]):
+            self.assertEqual(self.run_tool("handoff", "--session", SESSION, "--from", "a", "--to", "b", "--receipt", "r")[0], 0)
+        self.assertEqual(len([w for w in writes if w.endswith(SESSION + ".json")]), 1)
+
+    def test_a_stale_item_is_revived_only_by_explicitly_setting_it(self):
+        self.run_tool_at(NOW, "set", "--session", SESSION, "--item", "A", "--status", "actionable", "--expires-hours", "1")
+        self.run_tool_at(NOW + 3700, "set", "--session", SESSION, "--item", "B", "--status", "waiting")
+        self.assertIsNone(self.run_hook(now=NOW + 3710))
+        self.run_tool_at(NOW + 3720, "set", "--session", SESSION, "--item", "A", "--status", "actionable", "--expires-hours", "1")
+        self.assertIsNotNone(self.run_hook(now=NOW + 3730))
+
+    def test_budget_reset_needs_a_terminal_and_moves_the_counters_aside(self):
+        self.run_tool("set", "--session", SESSION, "--item", "a", "--status", "actionable")
+        self.assertIsNotNone(self.run_hook())
+        runtime = os.path.join(self.dir, SESSION + ".runtime.json")
+        with mock.patch.object(sys.stdin, "isatty", return_value=False):
+            self.assertEqual(self.run_tool("budget-reset", "--session", SESSION)[0], 2)
+        self.assertTrue(os.path.exists(runtime))
+        with mock.patch.object(sys.stdin, "isatty", return_value=True):
+            self.assertEqual(self.run_tool("budget-reset", "--session", SESSION)[0], 0)
+        self.assertFalse(os.path.exists(runtime))
+        self.assertTrue([n for n in os.listdir(self.dir) if ".runtime.json.reset-" in n])
+
+    def test_a_manual_stop_recorded_while_waiting_for_the_lock_is_honoured_and_a_stuck_lock_never_hangs_the_hook(self):
+        import fcntl
+        self.state([self.item()], limits={"dedup_s": 0})
+        held = os.open(os.path.join(self.dir, SESSION + ".lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with mock.patch.object(hook, "LOCK_WAIT_S", 0.2):
+            started = __import__("time").monotonic()
+            self.assertIsNone(self.run_hook())                                    # lock busy: fail open, session stops
+            self.assertLess(__import__("time").monotonic() - started, 5)
+        fcntl.flock(held, fcntl.LOCK_UN)
+        os.close(held)
+        pathlib.Path(self.dir, SESSION + ".stop").write_text("{}")
+        self.assertIsNone(self.run_hook(now=NOW + 10))
+
+    def test_a_planted_non_regular_lock_file_never_hangs_the_hook(self):
+        self.state([self.item()])
+        os.mkfifo(os.path.join(self.dir, SESSION + ".lock"))
+        started = __import__("time").monotonic()
+        self.assertIsNone(self.run_hook())
+        self.assertLess(__import__("time").monotonic() - started, 5)
 
     def test_manual_stop_blocks_the_hook_and_resume_moves_the_marker_aside(self):
         self.run_tool("set", "--session", SESSION, "--item", "a", "--status", "actionable")
