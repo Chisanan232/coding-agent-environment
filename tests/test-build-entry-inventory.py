@@ -51,6 +51,19 @@ class Inventory(unittest.TestCase):
         self.assertEqual((self.row("cargo, workspace")["internal_gib_unrouted"], self.row("cargo, workspace")["internal_gib_routed"]), (40, 6))
         self.assertEqual((self.row("Cargo job declaring")["internal_gib_unrouted"], self.row("Cargo job declaring")["internal_gib_routed"]), (20, 12))
 
+    def test_a_refused_shape_shows_no_routed_charge(self):
+        refused = self.row("cargo with its own")
+        self.assertEqual((refused["status"], refused["internal_gib_routed"]), ("NOT_ROUTED", None))
+        for row in self.rows.values():
+            if row["status"] in ("SELECTED", "SELECTED_BY_LA_CARGO", "EXPLICIT_ROUTE"):
+                self.assertIsNotNone(row["internal_gib_routed"], row["entry"])
+            else:
+                self.assertIsNone(row["internal_gib_routed"], row["entry"])
+
+    def test_explicit_routes_name_every_heavy_run_flag(self):
+        for prefix in ("cargo with RUSTFLAGS", "shell script with $VAR", "python wrapper", "git push"):
+            self.assertIn("--cargo-target-dir T", self.row(prefix)["explicit_route"], prefix)
+
     def test_shapes_that_cannot_be_routed_are_listed_with_a_reason_not_omitted(self):
         for prefix in ("Node / pnpm", "Python venv", "Docker image"):
             row = self.row(prefix)
