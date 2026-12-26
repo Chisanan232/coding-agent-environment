@@ -26,6 +26,7 @@ from pathlib import Path
 import pwd
 import re
 import shlex
+import shutil
 import sys
 import tempfile
 import time
@@ -403,9 +404,13 @@ def guard_health_state(live_p, dest, expected_sha, mode_file):
     """(state, reasons). `degraded`: the hook is missing, replaced or not wired, so nothing can block. `warn-only`: wired and intact but the
     mode file is not `enforce` (an absent file is warn), so the gate only advises. `enforcing`: wired, intact, mode enforce.
 
-    Limit: `enforcing` says the gate is installed and set to block; it cannot see inputs the hook itself lets through (it fails open on a
-    malformed payload in every mode)."""
+    Limits: only the live user settings file is read (a repo, local or managed settings layer that disables hooks is not seen); the hook
+    command needs `python3` on this process's PATH; and `enforcing` says the gate is installed and set to block, not that it blocks every
+    input (the hook fails open on a malformed payload in every mode). The expected hash defaults to this checkout's hook, so a recurring
+    caller should pass --expect-hook-sha of the merged revision."""
     reasons = []
+    if shutil.which('python3') is None:
+        reasons.append('python3 is not on PATH: the hook command cannot start, and a hook that fails to start does not block')
     try:
         live = load_settings(Path(live_p))[2]
     except SettingsError as exc:
@@ -435,7 +440,7 @@ def guard_health_state(live_p, dest, expected_sha, mode_file):
 def guard_health(args):
     expected = args.expect_hook_sha or rollout.sha(args.hook_src)
     state, reasons = guard_health_state(args.live, args.hook_dest, expected, args.mode_file)
-    print('guard-health: %s' % state)
+    print('guard-health: %s (live user settings only)' % state)
     for reason in reasons:
         print('  - %s' % reason)
     return 0 if state == 'enforcing' else 1
