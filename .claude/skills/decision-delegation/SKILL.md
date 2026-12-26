@@ -240,7 +240,7 @@ Classify every blocker as exactly one of:
 4. RESOURCE_WAIT: admission, disk floor, queue.
 5. UNVERIFIED: evidence is missing. It grants no new authority and is not a veto.
 
-Resolve against the original instructions and the standing authorization. A verified hold stays until its original record shows release
+Resolve against the original instructions and the standing authorization. A verified hold stays until its original record or a later located decision shows release
 or supersession, quoted with source and date; agent judgement never downgrades it. A claim the located original record contradicts (a prior turn's read-only
 scoping that the record states was never a hold, an agent summary the record contradicts) is a confirmed mislabel: reclassify it to a non-hold class and
 correct it, and any stale handoff, with a trace that quotes the record (Jira, memory note, handoff text). A claim with no locatable record, or only a record silent on it (a relay
