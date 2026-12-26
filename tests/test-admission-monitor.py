@@ -2771,5 +2771,58 @@ class IncidentReplay(MonitorBase):
         self.assertEqual(out['owner_action'], 'approve-memory-policy')
 
 
+class GuardHealthReport(MonitorBase):
+    """SPE-547 CE01-T04 (report half): the tick records the disk-admission gate's state in status.json and raises nothing."""
+
+    def tick_with_guard(self, guard):
+        self.clock.advance(60)
+        os.environ['ADMISSION_MONITOR_DIR'] = str(mon.monitor_dir(self.state_path))
+        env = self.env()
+        env.guard_health = guard
+        return mon.tick(env)
+
+    def test_the_state_is_recorded_and_no_alert_is_raised_for_a_warn_only_gate(self):
+        out = self.tick_with_guard(lambda: {'state': 'warn-only', 'reasons': ['mode file is absent']})
+        self.assertEqual(out['guard'], {'state': 'warn-only', 'reasons': ['mode file is absent']})
+        self.assertEqual(self.alerts, [])
+        status = json.loads((mon.monitor_dir(self.state_path) / 'status.json').read_text())
+        self.assertEqual(status['guard']['state'], 'warn-only')
+
+    def test_a_probe_that_raises_is_reported_unknown_and_the_tick_still_completes(self):
+        def boom():
+            raise OSError('no')
+        out = self.tick_with_guard(boom)
+        self.assertEqual(out['guard']['state'], 'unknown')
+        self.assertIn('primary', out)
+
+    def test_without_a_probe_status_carries_no_guard_field(self):
+        self.clock.advance(60)
+        os.environ['ADMISSION_MONITOR_DIR'] = str(mon.monitor_dir(self.state_path))
+        self.assertNotIn('guard', mon.tick(self.env()))
+
+    def probe_with(self, run):
+        """The probe with `subprocess.run` replaced by `run` (the harness's NoSpawn guard stays in place everywhere else)."""
+        guard = mon.subprocess
+        mon.subprocess = types.SimpleNamespace(run=run, DEVNULL=-3, SubprocessError=Exception)
+        try:
+            return mon.guard_health_probe()
+        finally:
+            mon.subprocess = guard
+
+    def test_the_probe_maps_the_command_answer_and_never_trusts_a_mismatched_exit(self):
+        def answer(stdout, code):
+            return self.probe_with(lambda *a, **k: types.SimpleNamespace(stdout=stdout, returncode=code))
+        self.assertEqual(answer('guard-health: enforcing (live user settings only)\n', 0), {'state': 'enforcing', 'reasons': []})
+        out = answer('guard-health: degraded (live user settings only)\n  - hook file is missing\n', 1)
+        self.assertEqual((out['state'], out['reasons']), ('degraded', ['hook file is missing']))
+        self.assertEqual(answer('guard-health: warn-only (live user settings only)\n  - mode file is absent\n', 1)['state'], 'warn-only')
+        self.assertEqual(answer('guard-health: enforcing\n', 1)['state'], 'unknown')       # an enforcing line with a failing exit is not believed
+        self.assertEqual(answer('', 0)['state'], 'unknown')
+
+        def missing(*a, **k):
+            raise OSError('x')
+        self.assertEqual(self.probe_with(missing)['state'], 'unknown')
+        self.assertEqual(self.spawned, [])
+
 if __name__ == '__main__':
     unittest.main()

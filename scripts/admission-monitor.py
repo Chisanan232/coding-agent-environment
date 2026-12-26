@@ -952,12 +952,31 @@ def sanitize_state(state):
 
 # ---- tick --------------------------------------------------------------------------------------------------------------
 
+GUARD_STATES = ('enforcing', 'warn-only', 'degraded')
+
+
+def guard_health_probe():
+    """The disk-admission gate's state from `hook-rollout.py guard-health` (read-only), as {'state', 'reasons'}; 'unknown' when it cannot be run
+    or read. Reported in status.json only: it raises no notification (a host that is deliberately warn-only would announce itself forever)."""
+    try:
+        done = subprocess.run([sys.executable, str(HERE / 'hook-rollout.py'), 'guard-health'], capture_output=True, text=True, timeout=20,
+                              stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return {'state': 'unknown', 'reasons': ['guard-health could not run']}
+    lines = [line.strip() for line in done.stdout.splitlines() if line.strip()]
+    head = lines[0] if lines else ''
+    state = next((name for name in GUARD_STATES if head.startswith('guard-health: ' + name)), None)
+    if state is None or (state == 'enforcing') != (done.returncode == 0):
+        return {'state': 'unknown', 'reasons': ['unreadable guard-health answer (exit %d)' % done.returncode]}
+    return {'state': state, 'reasons': [line.lstrip('- ').strip()[:160] for line in lines[1:5]]}
+
+
 class Env:
     """Everything a tick touches outside its own state, so tests substitute it."""
 
     def __init__(self, da, state_path, memory_state_path, limits, clock=None, mono=None, boot=None, table=None, memory=None,
                  free=None, advance=None, sample_memory=None, notify=None, clear=None, reservations=None, stamps=None, events=None, emit_incident=None, emit_recovered=None,
-                 owner_sessions=None, owner_process=None, owner_launcher=None, recovery_env=None, waiter_scripts=None):
+                 owner_sessions=None, owner_process=None, owner_launcher=None, recovery_env=None, waiter_scripts=None, guard_health=None):
         self.da, self.state_path, self.memory_state_path, self.limits = da, Path(state_path), Path(memory_state_path), limits
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.mono = mono or host_uptime
@@ -977,6 +996,7 @@ class Env:
         self.owner_launcher = owner_launcher or (lambda session: None)      # launcher metadata is not readable here: uninspectable, never gone
         self.recovery_env = recovery_env or self._recovery_env
         self.waiter_scripts = waiter_scripts or waiter_script_probe
+        self.guard_health = guard_health or (lambda: None)      # off unless the CLI passes the probe: tests and library callers never spawn it
         self.notify = notify or session_notify
         self.clear = clear or session_clear
 
@@ -1428,6 +1448,12 @@ def _tick_locked(env, directory, act, if_due, advance_only=False):
         else:
             tries = last_alert.get('clear_tries', 0) + 1
             last_alert.update(clear_tries=tries, clear_next=wall + min(300 * 2 ** (tries - 1), 3600))
+    try:
+        guard = env.guard_health()
+    except Exception as exc:
+        guard = {'state': 'unknown', 'reasons': [type(exc).__name__]}
+    if guard is not None:
+        result['guard'] = guard
     result['last_alert'] = state.get('last_alert')
     persist(directory, state, cpu_now, states_now, window, blocker, progress_at, wall, mono, boot)
     write_json(directory / 'status.json', result)
@@ -2080,10 +2106,11 @@ def main(argv=None):
         return 0
     if args.cmd == 'status':
         data = read_json(monitor_dir(state_path) / 'status.json', {'ran': False, 'why': 'no tick yet'})
-        print(json.dumps(data, indent=1, sort_keys=True) if args.json else '%s primary=%s waiting=%s stalled=%s owner-notice-undelivered=%d' % (
-            data.get('at'), data.get('primary'), data.get('waiting'), data.get('stalled'), len(data.get('owner_notice_undelivered') or [])))
+        print(json.dumps(data, indent=1, sort_keys=True) if args.json else '%s primary=%s waiting=%s stalled=%s owner-notice-undelivered=%d guard=%s' % (
+            data.get('at'), data.get('primary'), data.get('waiting'), data.get('stalled'), len(data.get('owner_notice_undelivered') or []),
+            (data.get('guard') or {}).get('state', 'not-checked')))
         return 0
-    env = Env(da, state_path, ma.DEFAULT_STATE, default_limits(da, ma))
+    env = Env(da, state_path, ma.DEFAULT_STATE, default_limits(da, ma), guard_health=guard_health_probe)
     if args.cmd == 'reconcile-incidents':
         out = reconcile_incidents(env, args.status_file, apply=args.apply)
         if args.json:
