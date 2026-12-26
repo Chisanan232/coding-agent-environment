@@ -119,6 +119,17 @@ class Registry(unittest.TestCase):
             self.assertEqual(self.run_cli("check", "--scope", bad)[0], 2, repr(bad))
         self.assertEqual(self.add(ident="bad", scope="a/../b")[0], 2)
 
+    def test_an_overlong_scope_is_refused_and_an_unreadable_stored_scope_fails_closed(self):
+        self.assertEqual(self.add(ident="long", scope="a/" * 200)[0], 2)                          # truncation would widen it to a different scope
+        self.assertEqual(self.run_cli("list", "--all")[1], "")
+        self.assertEqual(self.add(ident="ok", scope="queue/q1")[0], 0)
+        with open(os.path.join(self.dir, "ledger.jsonl"), "a") as handle:                        # a scope written by something other than `add`
+            handle.write(json.dumps({"event": "add", "id": "raw", "kind": "resource", "source": "s", "scope": "a/../b", "owner": "o",
+                                     "resume_condition": "r", "created": hr.stamp(NOW), "expires": hr.stamp(NOW + 3600), "at": hr.stamp(NOW)}) + "\n")
+        code, out, _ = self.run_cli("check", "--scope", "unrelated")
+        self.assertEqual(code, 1)
+        self.assertIn("unreadable scope", out)
+
     def test_only_an_explicit_owner_stop_may_have_no_expiry(self):
         base = ["add", "--source", "owner message", "--scope", "x", "--owner", "owner", "--resume-condition", "owner releases it", "--no-expiry"]
         self.assertEqual(self.run_cli(*base, "--kind", "resource")[0], 2)
