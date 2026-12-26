@@ -702,7 +702,8 @@ class InstalledHookCommand(unittest.TestCase):
     Whether a heavy command is admitted depends on this host's free space (the hook cannot be made to see a different disk), so these tests
     assert that the command runs and that its exit code, stderr and audit row agree, not that this host refuses. The refusal itself is covered
     in-process by test-disk-admission-gate.py. The hook finds its adapter next to a checkout or, as here, in the managed copy under the real home, so a
-    heavy command exercises that copy's revision.
+    heavy command exercises that copy's revision. The command is built from hr.with_gate, not read from the live settings file, so an unwired live
+    entry is caught by guard-health, not here.
     """
 
     def setUp(self):
@@ -722,7 +723,8 @@ class InstalledHookCommand(unittest.TestCase):
 
     def run_hook(self, bash_command):
         payload = json.dumps({'tool_name': 'Bash', 'tool_input': {'command': bash_command}})
-        return subprocess.run(['bash', '-c', self.command], input=payload, capture_output=True, text=True, timeout=60)
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')     # the managed adapter copy under the real home is loaded in-process
+        return subprocess.run(['bash', '-c', self.command], input=payload, capture_output=True, text=True, timeout=60, env=env)
 
     def audit(self):
         return [json.loads(line) for line in (self.sandbox / 'gate-audit.jsonl').read_text().splitlines()]
@@ -735,11 +737,12 @@ class InstalledHookCommand(unittest.TestCase):
         self.assertEqual(row['decision'], 'allow' if done.returncode == 0 else 'deny')
         self.assertEqual('BLOCKED' in done.stderr, done.returncode == 2)
 
-    def test_a_non_heavy_command_passes_silently_and_only_because_the_installed_hook_ran(self):
+    def test_a_non_heavy_command_passes_through_silently(self):
+        # No audit row exists for a non-heavy command, so this only shows the pass-through; the heavy and warn rows prove the hook ran, and the
+        # installed file is byte-identical to the shipped hook.
+        self.assertEqual(self.dest.read_bytes(), hr.HOOK_SRC.read_bytes())
         done = self.run_hook('git status')
         self.assertEqual((done.returncode, done.stdout, done.stderr), (0, '', ''))
-        self.dest.unlink()      # a non-heavy command leaves no audit row, so prove the command depends on the installed file instead
-        self.assertNotEqual(self.run_hook('git status').returncode, 0)
 
     def test_warn_mode_never_blocks_and_is_recorded_as_warn(self):
         (self.sandbox / 'mode').write_text('warn\n')
