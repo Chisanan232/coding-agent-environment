@@ -1584,6 +1584,26 @@ def run(repo, pr, head, evidence, allowlist, audit, dry_run, gh, clock=time.time
     return code, rec
 
 
+class _Once(argparse.Action):
+    """Store a value, but refuse a second occurrence however the option is spelled (`--opt v`, `--opt=v`). argparse otherwise lets the last
+    one win, and a prefix allow rule with a `*` can span a second `--repo`; exactly one of each option is the only shape a scoped rule can mean."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(f"{self.option_strings[0]} may be given only once")
+        setattr(namespace, self.dest, values)
+
+
+class _OnceFlag(argparse.Action):
+    def __init__(self, option_strings, dest, **kw):
+        super().__init__(option_strings, dest, nargs=0, default=False, **kw)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, False):
+            parser.error(f"{self.option_strings[0]} may be given only once")
+        setattr(namespace, self.dest, True)
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message):
         sys.stderr.write(f"usage error: {message}\n")
@@ -1592,11 +1612,11 @@ class _Parser(argparse.ArgumentParser):
 
 def main(argv=None, gh=None, allowlist=None, audit=None, clock=time.time):
     ap = _Parser(description="Guarded owner merge runner (merge commit only).", allow_abbrev=False)
-    ap.add_argument("--repo", required=True)
-    ap.add_argument("--pr", required=True)
-    ap.add_argument("--expect-head", required=True)
-    ap.add_argument("--review-evidence", required=True)
-    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--repo", required=True, action=_Once)
+    ap.add_argument("--pr", required=True, action=_Once)
+    ap.add_argument("--expect-head", required=True, action=_Once)
+    ap.add_argument("--review-evidence", required=True, action=_Once)
+    ap.add_argument("--dry-run", action=_OnceFlag)
     a = ap.parse_args(argv)
     if gh is None:
         try:

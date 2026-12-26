@@ -992,5 +992,138 @@ class Evidence(unittest.TestCase):
         self.assertEqual(json.loads(pathlib.Path(self.evidence_file).read_text())["local_ci"]["run_at"], rec.stamp(now - 23 * 3600))
 
 
+class ExternalCargoTarget(Recorder):
+    """SPE-217 opt-in `record --cargo-target-dir`: honoured only for the target a heavy-run external proof admitted."""
+    UUID = "11111111-2222-3333-4444-555555555555"
+
+    def setUp(self):
+        super().setUp()
+        base = os.path.realpath(self.tmp.name)
+        self.mount = os.path.join(base, "vol")
+        self.targets = os.path.join(self.mount, "ncc-build-outputs", "targets")
+        os.makedirs(self.targets)
+        self.target = os.path.join(self.targets, "wt-0123456789abcdef", "target")
+        self.enrol = os.path.join(base, "enrol.json")
+        pathlib.Path(self.enrol).write_text(json.dumps({"mount": self.mount, "uuid": self.UUID, "reservations": os.path.join(self.mount, "r")}))
+        os.chmod(self.enrol, 0o600)
+        self.resdir = os.path.join(self.mount, "r")
+        os.makedirs(self.resdir)
+        self.reserve(self.target, os.getpid())
+
+    def reserve(self, target, pid, name="job"):
+        path = os.path.join(self.resdir, name + ".res")
+        pathlib.Path(path).write_text(json.dumps({"id": name, "gib": 10, "pid": pid, "ts": time.time(), "target": target}))
+        os.chmod(path, 0o600)
+
+    def check(self, path=None, exported=None, uuid=None, enrol=None):
+        path = self.target if path is None else path
+        env = {"CARGO_TARGET_DIR": self.target if exported is None else exported}
+        return rec.external_cargo_target(path, env, enrol or self.enrol, uuid_of=lambda _mount: self.UUID if uuid is None else uuid)
+
+    def test_the_admitted_target_inside_the_enrolled_volume_is_accepted(self):
+        real, why = self.check()
+        self.assertIsNone(why)
+        self.assertEqual(real, os.path.realpath(self.target))
+
+    def test_every_other_target_is_refused_with_no_fallback(self):
+        cases = {
+            "relative": dict(path="target"),
+            "not what heavy-run exported": dict(exported=os.path.join(self.targets, "other", "target")),
+            "nothing exported": dict(exported=""),
+            "outside the volume": dict(path=os.path.join(self.tmp.name, "elsewhere", "target"), exported=os.path.join(self.tmp.name, "elsewhere", "target")),
+            "the targets directory itself": dict(path=self.targets, exported=self.targets),
+            "beside the targets directory": dict(path=os.path.join(self.mount, "ncc-build-outputs", "x", "target"),
+                                                 exported=os.path.join(self.mount, "ncc-build-outputs", "x", "target")),
+            "a protected name": dict(path=os.path.join(self.targets, "evidence-1", "target"), exported=os.path.join(self.targets, "evidence-1", "target")),
+            "another volume mounted": dict(uuid="99999999-0000-0000-0000-000000000000"),
+            "no volume mounted": dict(uuid=""),
+        }
+        for label, kwargs in cases.items():
+            if kwargs.get("uuid") == "":
+                real, why = rec.external_cargo_target(self.target, {"CARGO_TARGET_DIR": self.target}, self.enrol, uuid_of=lambda _m: None)
+            else:
+                real, why = self.check(**kwargs)
+            self.assertIsNone(real, label)
+            self.assertTrue(why, label)
+
+    def test_a_missing_or_disabled_enrolment_refuses(self):
+        self.assertIsNone(self.check(enrol=os.path.join(self.tmp.name, "absent.json"))[0])
+        pathlib.Path(self.enrol).write_text(json.dumps({"mount": self.mount, "uuid": self.UUID, "reservations": self.mount, "enabled": False}))
+        os.chmod(self.enrol, 0o600)
+        self.assertIsNone(self.check()[0])
+
+    def test_a_symlink_out_of_the_volume_is_refused(self):
+        outside = os.path.join(self.tmp.name, "internal")
+        os.makedirs(outside)
+        link = os.path.join(self.targets, "escape")
+        os.symlink(outside, link)
+        real, why = self.check(path=os.path.join(link, "target"), exported=os.path.join(link, "target"))
+        self.assertIsNone(real)
+        self.assertTrue(why)
+
+    def test_a_missing_dead_or_foreign_reservation_refuses(self):
+        os.unlink(os.path.join(self.resdir, "job.res"))
+        self.assertIsNone(self.check()[0])                                   # nothing reserved
+        self.reserve(self.target, 2 ** 22 + 12345)
+        self.assertIsNone(self.check()[0])                                   # owner process gone
+        self.reserve(os.path.join(self.targets, "other", "target"), os.getpid())
+        self.assertIsNone(self.check()[0])                                   # a hold for another target
+        self.reserve(self.target, os.getpid())
+        self.assertIsNone(self.check()[1])                                   # a live hold binding exactly this target is accepted
+
+    def test_dotdot_trailing_slash_and_prefix_lookalikes_are_refused(self):
+        for label, path in {"dotdot": os.path.join(self.targets, "wt-0123456789abcdef", "..", "..", "..", "x", "target"),
+                            "lookalike sibling": os.path.join(self.mount, "ncc-build-outputs", "targets-evil", "wt", "target")}.items():
+            real, why = self.check(path=path, exported=path)
+            self.assertIsNone(real, label)
+        real, why = self.check(path=self.target + "/")        # a trailing slash resolves to the same admitted directory
+        self.assertEqual(real, os.path.realpath(self.target))
+
+    def test_the_cli_refuses_with_exit_2_when_verification_itself_fails(self):
+        with mock.patch.object(rec, "external_cargo_target", side_effect=OSError("boom")):
+            code, _, err = self.record_from_cli(["--cargo-target-dir", self.target])
+        self.assertEqual(code, 2)
+        self.assertIn("could not be verified", err)
+        self.assertFalse(os.path.exists(self.marker))
+
+    def test_the_cli_runs_the_checks_in_the_admitted_target_when_everything_binds(self):
+        with mock.patch.object(rec, "external_cargo_target", return_value=(os.path.realpath(self.target), None)):
+            code, _, err = self.record_from_cli(["--cargo-target-dir", self.target])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.exists(self.marker))
+        self.assertIn("admitted external target", err)
+
+    def printed_target(self, **kwargs):
+        code, out, err = self.record(py("import os; print('T=' + os.environ['CARGO_TARGET_DIR'])"), **kwargs)
+        self.assertEqual(code, 0, err)
+        log = os.path.join(self.logs, [n for n in self.log_names()][0])
+        return pathlib.Path(log).read_text()
+
+    def test_without_the_flag_the_checks_still_build_in_the_worktree(self):
+        self.assertIn("T=" + os.path.join(self.wt, "target"), self.printed_target())
+
+    def test_with_the_flag_the_checks_build_in_the_admitted_external_target(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rec.record(REPO, 7, "main", self.wt, self.entry(py("import os; print('T=' + os.environ['CARGO_TARGET_DIR'])")), self.logs,
+                              cargo_target=os.path.realpath(self.target))
+        self.assertEqual(code, 0, err.getvalue())
+        text = pathlib.Path(os.path.join(self.logs, self.log_names()[0])).read_text()
+        self.assertIn("T=" + os.path.realpath(self.target), text)
+        self.assertNotIn(os.path.join(self.wt, "target"), text)
+        self.assertIn("admitted external target", err.getvalue())
+
+    def test_the_cli_refuses_before_running_anything_when_the_target_is_not_admitted(self):
+        code, _, err = self.record_from_cli(["--cargo-target-dir", os.path.join(self.tmp.name, "elsewhere", "target")])
+        self.assertEqual(code, 2)
+        self.assertIn("refused", err)
+        self.assertFalse(os.path.exists(self.marker))
+        self.assertEqual(self.gh_calls, [])
+
+
+for _inherited in [n for n in dir(Recorder) if n.startswith("test_")]:   # reuse Recorder's helpers without re-running its tests
+    setattr(ExternalCargoTarget, _inherited, None)
+
+
 if __name__ == "__main__":
     unittest.main()

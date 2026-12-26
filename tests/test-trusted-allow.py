@@ -66,6 +66,85 @@ class Candidate(unittest.TestCase):
         self.assertEqual(wsp.main(["render-settings", "--kind", "personal", "--trusted-allow", "--asks-only"]), 3)
 
 
+CLOUD = "Lightning-Dust-Mite/codebax-in-browser-cloud"
+NARROW = wsp.trusted_runner_rule(HOME, CLOUD)
+
+
+def runner_cmd(repo, extra=""):
+    return f"{HOME}/.claude/bin/owner-merge-runner --repo {repo} --pr 7 --expect-head {'a' * 40} --review-evidence /tmp/e.json{extra}"
+
+
+class RepositoryScopedRule(unittest.TestCase):
+    """The narrow variant: one literal repository, same argument order, no wildcard repo."""
+
+    def merged(self):
+        return cr.merge(live_with_ask_first(), wsp.trusted_allow_candidate(HOME, CLOUD))[0]
+
+    def test_the_rule_names_one_literal_repository_in_the_canonical_order(self):
+        self.assertEqual(NARROW, f"Bash({HOME}/.claude/bin/owner-merge-runner --repo {CLOUD} --pr * --expect-head * --review-evidence *)")
+        cand = wsp.trusted_allow_candidate(HOME, CLOUD)
+        self.assertEqual(cand["permissions"], {"allow": [NARROW], "deny": []})
+        self.assertEqual(wsp.lint_settings(cand), [])
+        self.assertEqual(wsp.TRUSTED_RUNNER_RULE_RE.fullmatch(NARROW).group(2), CLOUD)
+        self.assertEqual(wsp.trusted_allow_candidate(HOME)["permissions"]["allow"], [RULE], "no repository keeps the original wildcard rule")
+
+    def test_a_wildcard_or_malformed_repository_is_refused(self):
+        for bad in ("*", "*/*", "o/*", "o/r --pr 1", "o/r\n", "o", "", "o/r/x", "o r/x", "o/r;x", "o/r$(x)", "o/r*", "../..", "a/..", "a/.", "-a/b", ".a/b", "a_b/c"):
+            with self.assertRaises(ValueError, msg=bad):
+                wsp.trusted_runner_rule(HOME, bad)
+
+    def test_render_cli_scopes_the_rule_and_refuses_misuse(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = pathlib.Path(d) / "c.json"
+            self.assertEqual(wsp.main(["render-settings", "--kind", "personal", "--trusted-allow", "--trusted-allow-repo", CLOUD, "--out", str(out)]), 0)
+            self.assertEqual(json.loads(out.read_text())["permissions"]["allow"], [wsp.trusted_runner_rule(os.path.expanduser("~"), CLOUD)])
+        self.assertEqual(wsp.main(["render-settings", "--kind", "personal", "--trusted-allow", "--trusted-allow-repo", "*"]), 3)
+        self.assertEqual(wsp.main(["render-settings", "--kind", "personal", "--trusted-allow-repo", CLOUD]), 3)
+
+    def test_lint_rejects_a_widened_or_reordered_narrow_rule(self):
+        for bad in (NARROW.replace(CLOUD, "Lightning-Dust-Mite/*"), NARROW.replace(CLOUD, "*/codebax-in-browser-cloud"), NARROW.replace(CLOUD, f"{CLOUD} --repo x/y"),
+                    NARROW.replace("--pr * --expect-head *", "--expect-head * --pr *"), NARROW[:-2] + " --admin)"):
+            self.assertTrue(wsp.lint_settings({"permissions": {"allow": [bad], "deny": []}}), bad)
+
+    def test_only_the_cloud_runner_command_is_allowed_and_direct_merges_still_ask(self):
+        perms = self.merged()["permissions"]
+        self.assertEqual(cr.pr.static_decision(runner_cmd(CLOUD), perms), "allow")
+        for other in ("Chisanan232/horonom-website-next", "Chisanan232/other", "lightning-dust-mite/other", f"{CLOUD}-x", "o/r"):
+            self.assertNotEqual(cr.pr.static_decision(runner_cmd(other), perms), "allow", other)
+        for cmd in wsp.MERGE_SCOPE_COMMANDS + ["rtk " + c for c in wsp.MERGE_SCOPE_COMMANDS] + [PINNED, "rtk " + PINNED]:
+            self.assertEqual(cr.pr.static_decision(cmd, perms), "ask", cmd)
+
+    def test_the_planner_adds_one_allow_and_blocks_if_another_repository_would_be_allowed(self):
+        d = pathlib.Path(tempfile.mkdtemp(prefix="ta-narrow-"))
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        saved = os.environ.get("HOME")
+        os.environ["HOME"] = HOME
+        self.addCleanup(lambda: os.environ.__setitem__("HOME", saved) if saved is not None else os.environ.pop("HOME", None))
+        import io
+        from contextlib import redirect_stdout
+
+        def plan(cand):
+            (d / "live.json").write_text(json.dumps(live_with_ask_first()))
+            (d / "cand.json").write_text(json.dumps(cand))
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                cr.main(["plan", "--live", str(d / "live.json"), "--candidate", str(d / "cand.json")])
+            return json.loads(buf.getvalue())
+
+        p = plan(wsp.trusted_allow_candidate(HOME, CLOUD))
+        self.assertFalse(p["blocking"], p["compat"])
+        self.assertEqual((len(p["report"]["asks_added"]), p["report"]["allow_added"]), (0, [NARROW]))
+        # a live file that already carries a wildcard runner allow for another repo would make the merged result allow it: the planner must say so
+        live = live_with_ask_first()
+        live["permissions"]["allow"].append(f"Bash({HOME}/.claude/bin/owner-merge-runner --repo other-owner/other-repo --pr * --expect-head * --review-evidence *)")
+        (d / "live.json").write_text(json.dumps(live))
+        (d / "cand.json").write_text(json.dumps(wsp.trusted_allow_candidate(HOME, CLOUD)))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            cr.main(["plan", "--live", str(d / "live.json"), "--candidate", str(d / "cand.json")])
+        self.assertTrue(any("would also allow another repository" in f for f in json.loads(buf.getvalue())["compat"]))
+
+
 class Precedence(unittest.TestCase):
     def merged(self):
         live = live_with_ask_first()
@@ -245,6 +324,35 @@ class Scripts(unittest.TestCase):
         rc, out = self.sh("trusted-allow-apply.sh", "--rollback")
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.live.read_bytes(), self.original)
+
+    def test_scoped_env_path_plans_and_applies_exactly_one_narrow_rule(self):
+        self.sh("install-owner-merge-runner.sh")
+        env = {"TRUSTED_ALLOW_REPO": CLOUD}
+        rc, out = self.sh("trusted-allow-apply.sh", env=env)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("allow_added=1", out)
+        self.assertIn("refuses a repeated --repo", out)
+        self.assertEqual(self.live.read_bytes(), self.original)
+        rc, out = self.sh("trusted-allow-apply.sh", "--apply", env=env)
+        self.assertEqual(rc, 0, out)
+        applied = json.loads(self.live.read_text())
+        live = live_with_ask_first()
+        self.assertEqual(applied["permissions"]["allow"], live["permissions"]["allow"] + [wsp.trusted_runner_rule(str(self.home), CLOUD)])
+        self.assertEqual((applied["permissions"]["ask"], applied["permissions"]["deny"]), (live["permissions"]["ask"], live["permissions"]["deny"]))
+        rc, out = self.sh("trusted-allow-apply.sh", "--rollback", env=env)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.live.read_bytes(), self.original)
+
+    def test_scoped_env_value_is_validated_before_anything_runs(self):
+        self.sh("install-owner-merge-runner.sh")
+        for bad in ("*", "o/*", "o/r --owner-allow-file /tmp/x", "o/r;x", "../..", "a/..", "-a/b", "o", "o/r\nx", "$(id)/x"):
+            rc, out = self.sh("trusted-allow-apply.sh", env={"TRUSTED_ALLOW_REPO": bad})
+            self.assertNotEqual(rc, 0, bad)
+            self.assertIn("TRUSTED_ALLOW_REPO must be a literal OWNER/REPO", out, bad)
+        self.assertEqual(self.live.read_bytes(), self.original)
+        rc, out = self.sh("ask-first-apply.sh", env={"TRUSTED_ALLOW_REPO": CLOUD})
+        self.assertNotEqual(rc, 0)
+        self.assertIn("only valid for the trusted-allow kind", out)
 
     def test_plan_refuses_without_ask_first(self):
         cfg = live_with_ask_first()

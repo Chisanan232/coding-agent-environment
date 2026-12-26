@@ -85,6 +85,47 @@ class Apply(Case):
         self.assertEqual(a.bytes, 2 * G + 22 * G); self.assertEqual(json.load(open(os.path.join(self.e.res, 'job1.res')))['gib'], 32)
         b = hr.parse(['--label', 'job2', '--class', 'build-workspace', '--bytes', str(40 * G), '--', 'cargo', 'build', '--workspace']); route2, err = self.run_default(b, dict(self.env, CARGO_TARGET_DIR=self.e.orig + '2'))
         self.assertEqual(b.bytes, 6 * G, err)
+    def test_a_library_that_exits_at_import_is_the_legacy_path_not_a_silent_exit(self):
+        a = self.args()
+        def boom(path, name): raise SystemExit(0)
+        err = io.StringIO()
+        with unittest.mock.patch.object(hr, '_load_lib', boom), contextlib.redirect_stderr(err): route = hr.default_external(a, self.env)
+        self.assertIsNone(route); self.assertEqual(a.bytes, 10 * G); self.assertIn('external routing skipped', err.getvalue())
+    def test_main_runs_the_command_and_returns_its_real_rc_when_routing_fails(self):
+        """A routing library that exits at import must neither end heavy-run silently (false success) nor hide the command's own failure."""
+        def boom(path, name): raise SystemExit(0)
+        for command_rc in (0, 101):
+            with unittest.mock.patch.object(hr, '_load_lib', boom), unittest.mock.patch.object(hr, 'admitted', return_value=command_rc) as ran, \
+                 unittest.mock.patch.object(hr, 'classify_auto', return_value={'weight': 'heavy', 'class': 'build-crate', 'reason': 'x'}), \
+                 unittest.mock.patch.dict(os.environ, self.env), contextlib.redirect_stderr(io.StringIO()) as err:
+                rc = hr.main(['--label', 'job1', '--class', 'auto', '--bytes', str(10 * G), '--max-wait-s', '0', '--', 'cargo', 'build', '-p', 'x'])
+            self.assertEqual(rc, command_rc); ran.assert_called_once(); self.assertIn('external routing skipped', err.getvalue())
+            self.assertEqual((ran.call_args[0][0].external_proof, ran.call_args[0][0].bytes), ('', 10 * G))   # the unchanged internal declaration, full charge
+    def test_termination_during_routing_is_not_absorbed_and_the_import_exit_control_still_is(self):
+        import signal
+        self.addCleanup(hr._TERMINATING.clear); hr._TERMINATING.clear()
+        def killed(path, name): hr._terminate(signal.SIGTERM, None)          # the handler function, called directly: no real signal
+        a = self.args(); err = io.StringIO()
+        with unittest.mock.patch.object(hr, '_load_lib', killed), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as caught: hr.default_external(a, self.env)
+        self.assertEqual(caught.exception.code, 128 + signal.SIGTERM); self.assertNotIn('using the internal disk', err.getvalue()); self.assertEqual(a.bytes, 10 * G)
+        hr._TERMINATING.clear()
+        def boom(path, name): raise SystemExit(0)                              # control: an import-time exit with no signal is still the legacy path
+        b = self.args()
+        with unittest.mock.patch.object(hr, '_load_lib', boom), contextlib.redirect_stderr(io.StringIO()): self.assertIsNone(hr.default_external(b, self.env))
+    def test_a_stop_raised_inside_the_nested_writer_call_is_not_absorbed(self):
+        import signal
+        self.addCleanup(hr._TERMINATING.clear); hr._TERMINATING.clear()
+        real = hr._load_lib
+        def load(path, name):
+            mod = real(path, name)
+            if path == hr.HDD_ROUTE_LIB:
+                mod.main = lambda argv, da=None, out=None: hr._terminate(signal.SIGHUP, None)    # the handler function, called directly: no signal
+            return mod
+        a = self.args()
+        with unittest.mock.patch.object(hr, '_load_lib', load), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught: hr.default_external(a, self.env)
+        self.assertEqual(caught.exception.code, 128 + signal.SIGHUP); self.assertEqual(a.bytes, 10 * G); self.assertEqual(a.external_proof, '')
     def test_any_exception_is_legacy(self):
         self.e.da._cargo_target_dir = lambda *x, **k: (_ for _ in ()).throw(RuntimeError('x'))
         a = self.args(); route, err = self.run_default(a); self.assertIsNone(route); self.assertIn('skipped', err); self.assertEqual(a.bytes, 10 * G)

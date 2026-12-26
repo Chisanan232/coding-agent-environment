@@ -488,8 +488,15 @@ def _replaces(requeued, qid):
     return bool(requeued[0]) and requeued[2].get("requeue_of") == qid
 
 
+# Signals whose handler already ran. A SystemExit seen while this is non-empty is the requested termination, never a routing failure to absorb.
+_TERMINATING: "list[int]" = []
+
+
 def _terminate(signum, _frame):
-    raise SystemExit(128 + signum)
+    _TERMINATING.append(signum)
+    stop = SystemExit(128 + signum)
+    stop.cae_termination = True   # external_default._call re-raises only an exit carrying this mark
+    raise stop
 
 
 def class_disk_floor(name):
@@ -530,7 +537,9 @@ def default_external(args, env):
         original = da._cargo_target_dir(env, da.account_home(), os.getcwd(), args.command)
         plan, why = ext.begin(args.command, args.workload_class, enrolment, original, args.label, os.getpid(), args.bytes, da, env=env, hdd_route=hdd,
                               wait_s=args.max_wait_s, poll_s=POLL_S)
-    except Exception as exc:  # noqa: BLE001 - routing is an optimisation: any failure is the legacy path, never a failed job
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 - routing is an optimisation: any failure (even a library that exits at import) is the legacy path, never a failed or silently skipped job
+        if isinstance(exc, SystemExit) and _TERMINATING:
+            raise   # SIGTERM/SIGHUP asked this wrapper to stop: unwind (cancel/release), never start the internal path
         print(f"heavy-run: external routing skipped ({exc.__class__.__name__}); using the internal disk.", file=sys.stderr)
         return None
     if plan is None and str(why).startswith("pending-timeout"):

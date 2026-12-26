@@ -233,7 +233,9 @@ def external_route(args, env, label):
         ext, hdd, da = _load_lib(EXTERNAL_LIB, "external_default_la"), _load_lib(HDD_ROUTE_LIB, "hdd_route_la"), _load_lib(RUNNER, "disk_admission_la")
         plan, why = ext.begin(["cargo", *args], ADMISSION_CLASS, enrolment, TARGET, label, os.getpid(), ADMISSION_BYTES, da, env=env, hdd_route=hdd,
                               wait_s=_wait_s(), poll_s=POLL_S, notify=lambda m: print("la-cargo: " + m, file=sys.stderr))
-    except Exception as exc:  # noqa: BLE001 - routing is an optimisation: any failure is the unchanged internal path
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 - routing is an optimisation: any failure (even a library that exits at import) is the unchanged internal path, never a silent exit 0
+        if isinstance(exc, SystemExit) and _TERMINATING:
+            raise   # SIGTERM/SIGHUP asked this wrapper to stop: unwind (cancel/release), never start the internal path
         print(f"la-cargo: external routing skipped ({exc.__class__.__name__}); using the internal disk.", file=sys.stderr)
         return None, None
     if plan is None and str(why).startswith("pending-timeout"):
@@ -434,8 +436,15 @@ def _replaces(requeued, qid):
     return bool(requeued[0]) and requeued[2].get("requeue_of") == qid
 
 
+# Signals whose handler already ran. A SystemExit seen while this is non-empty is the requested termination, never a routing failure to absorb.
+_TERMINATING: "list[int]" = []
+
+
 def _terminate(signum, _frame):
-    raise SystemExit(128 + signum)
+    _TERMINATING.append(signum)
+    stop = SystemExit(128 + signum)
+    stop.cae_termination = True   # external_default._call re-raises only an exit carrying this mark
+    raise stop
 
 
 def run_heavy(args, env) -> int:

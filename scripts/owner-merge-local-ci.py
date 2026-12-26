@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Recorder for the local-first CI basis of owner-merge-gate.py (SPE-135).
 
-  owner-merge-local-ci.py record --repo OWNER/REPO --pr N --base BRANCH --worktree PATH [--evidence-host {claude,codex}] [--expect-head SHA] [--config FILE]
+  owner-merge-local-ci.py record --repo OWNER/REPO --pr N --base BRANCH --worktree PATH [--evidence-host {claude,codex}] [--expect-head SHA] [--config FILE] [--cargo-target-dir PATH]
   owner-merge-local-ci.py evidence --repo OWNER/REPO --pr N --head SHA [--key-file KEY] [--require NAME] [--from-pr-comment]   (docs/OWNER-MERGE-WORKFLOW.md)
 `record` also persists the printed line as local-ci-<repo>-<pr>-<head12>.record.json (0600) beside the logs; `evidence` builds the runner's review-evidence file from it.
 
@@ -17,6 +17,13 @@ CARGO_TARGET_DIR (<worktree>/target, so a host-wide cargo `build.target-dir` is 
 otherwise make a check differ from hosted CI. The owner's `env` map and the three PR-derived values ("context") are part of the record (the gate compares
 them with the trust file and the PR) and all kept names are printed to stderr. The clean-tree test uses `--untracked-files=all`, which does not see git-ignored files: ignored content (a venv, a cache, a
 build directory) can still influence a check and is not covered by the record.
+
+Opt-in `--cargo-target-dir PATH` (SPE-217): only for a run under heavy-run with an external proof (docs/RESOURCE-ADMISSION.md, "Opt-in external Cargo
+target accounting"). heavy-run exports the admitted external target as CARGO_TARGET_DIR, but the recorder replaces that value with <worktree>/target, so the
+build would land on the internal disk while only the external residual was charged. With the flag, PATH replaces <worktree>/target as the checks'
+CARGO_TARGET_DIR if and only if it equals the CARGO_TARGET_DIR heavy-run exported, lies under <enrolled mount>/ncc-build-outputs/targets, avoids the protected
+names, the enrolled volume (by UUID) is mounted and a live hdd_route reservation in the enrolled directory binds exactly that target; otherwise the recorder refuses (exit 2) and runs nothing. Nothing else changes: the scrubbed
+environment, the logs and evidence location (~/.claude/owner-merge-evidence/), the record and the clean-tree test are the same.
 """
 import argparse
 import hashlib
@@ -38,6 +45,65 @@ _spec.loader.exec_module(gate)
 _rspec = importlib.util.spec_from_file_location("owner_merge_runner", pathlib.Path(__file__).resolve().with_name("owner-merge-runner.py"))
 runner = importlib.util.module_from_spec(_rspec)
 _rspec.loader.exec_module(runner)
+
+def external_cargo_target(path, environ=None, enrolment=None, uuid_of=None):
+    """(realpath, None) or (None, why): `path` may replace the recorder's per-worktree CARGO_TARGET_DIR only when it is the target a heavy-run
+    external proof already admitted. heavy-run exports that target as CARGO_TARGET_DIR, so `path` must equal it; it must lie under the enrolled
+    volume's ncc-build-outputs/targets directory, avoid the protected-name patterns, and the enrolled volume (by UUID) must be mounted now. Anything
+    else refuses: there is no fallback, so a job charged only the external residual can never write its build output to the internal disk."""
+    environ = os.environ if environ is None else environ
+    here = pathlib.Path(__file__).resolve()
+    libs = []
+    for name, file in (("external_default_lc", "external_default.py"), ("disk_admission_lc", "disk-admission.py")):
+        spec = importlib.util.spec_from_file_location(name, here.with_name(file))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        libs.append(mod)
+    ext, da = libs
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return None, "--cargo-target-dir must be an absolute path"
+    exported = environ.get("CARGO_TARGET_DIR")
+    if not exported or os.path.realpath(exported) != os.path.realpath(path):
+        return None, "--cargo-target-dir is not the CARGO_TARGET_DIR heavy-run exported for this job (run the recorder under heavy-run with an external proof)"
+    doc, why = ext.load_enrolment(enrolment or ext.ENROLMENT_PATH, da.read_small_json_file)
+    if doc is None:
+        return None, why
+    real = os.path.realpath(path)
+    allowed = os.path.join(os.path.realpath(doc["mount"]), ext.BUILD_SUBDIR, "targets") + os.sep
+    if not real.startswith(allowed) or real == allowed.rstrip(os.sep):
+        return None, "--cargo-target-dir is not inside the enrolled volume's build-output targets directory"
+    if ext.DENY_RE.search(real):
+        return None, "--cargo-target-dir names a protected or private location"
+    current = (uuid_of or da.external_uuid_of)(doc["mount"])
+    if current is None or current.lower() != doc["uuid"].lower():
+        return None, "the enrolled volume is not mounted"
+    if not _reservation_binds(doc["reservations"], real, da):
+        return None, "no live external reservation in the enrolled reservation directory binds this target (reserve it with hdd_route.py first)"
+    return real, None
+
+
+def _reservation_binds(resdir, real, da):
+    """True when a `<label>.res` hold in `resdir` names exactly this target and its recorded owner process is still alive: the proof that
+    hdd_route.py reserved this target for a running job, not just that the exported variable and the path agree."""
+    try:
+        names = [n for n in os.listdir(resdir) if n.endswith(".res")]
+    except OSError:
+        return False
+    for name in names:
+        doc, why = da.read_small_json_file(os.path.join(resdir, name))
+        if why or not isinstance(doc, dict) or not isinstance(doc.get("target"), str) or os.path.realpath(doc["target"]) != real:
+            continue
+        pid = doc.get("pid")
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                pass   # EPERM: the process exists
+            return True
+    return False
+
 
 EVIDENCE_DIR = gate.LOCAL_EVIDENCE_DIRS["claude"]
 CODEX_EVIDENCE_DIR = gate.LOCAL_EVIDENCE_DIRS["codex"]
@@ -251,7 +317,7 @@ def run_check(worktree, name, argv, logs, head, tag, env=None, context=None, cap
     return result, path
 
 
-def record(repo, pr, base, worktree, entry, logs, expect_head=None, evidence_host="claude"):
+def record(repo, pr, base, worktree, entry, logs, expect_head=None, evidence_host="claude", cargo_target=None):
     """Run the configured checks and print the record. Returns the process exit code: 0 all passed, 1 a check failed, 2 refused."""
     def refuse(why):
         print(f"owner-merge-local-ci: refused: {why}", file=sys.stderr)
@@ -297,7 +363,9 @@ def record(repo, pr, base, worktree, entry, logs, expect_head=None, evidence_hos
         context = {**pr_context(repo, pr, head), "GIT_BASE": base_sha}
     except ValueError as e:
         return refuse(str(e))
-    check_context = {**context, "CARGO_TARGET_DIR": os.path.join(os.path.realpath(worktree), "target")}
+    check_context = {**context, "CARGO_TARGET_DIR": cargo_target or os.path.join(os.path.realpath(worktree), "target")}
+    if cargo_target:
+        print(f"owner-merge-local-ci: cargo target is the admitted external target {cargo_target}", file=sys.stderr)
     tag = f"{repo.replace('/', '__')}-{pr}"
     try:
         if evidence_host == "claude":
@@ -534,6 +602,7 @@ def main(argv=None, run=None):
     r.add_argument("--evidence-host", choices=EVIDENCE_HOSTS, default="claude",
                    help="host-owned private evidence directory (default: claude)")
     r.add_argument("--config", help=f"owner trust file; must live under the owner-config directory (default {gate.LOCAL_FIRST_DEFAULT})")
+    r.add_argument("--cargo-target-dir", help="opt-in: build into this heavy-run-admitted target on the enrolled external volume instead of <worktree>/target; must equal the CARGO_TARGET_DIR heavy-run exported and lie inside the enrolled volume, else the recorder refuses")
     e = sub.add_parser("evidence", help="build the runner's review-evidence file, with its local_ci block, from a recorded run")
     e.add_argument("--repo", required=True)
     e.add_argument("--pr", required=True)
@@ -568,8 +637,17 @@ def main(argv=None, run=None):
         print(f"owner-merge-local-ci: refused: {type(e).__name__}: {str(e)[:200]}", file=sys.stderr)
         return 2
     evidence_dir = EVIDENCE_DIR if a.evidence_host == "claude" else CODEX_EVIDENCE_DIR
+    cargo_target = None
+    if a.cargo_target_dir is not None:
+        try:
+            cargo_target, why = external_cargo_target(a.cargo_target_dir)
+        except Exception as exc:   # an unreadable helper or volume probe refuses: it never falls back to the default target
+            cargo_target, why = None, f"the external target could not be verified ({type(exc).__name__})"
+        if why:
+            print(f"owner-merge-local-ci: refused: {why}", file=sys.stderr)
+            return 2
     return record(a.repo, a.pr, a.base, os.path.realpath(a.worktree), entry, evidence_dir,
-                  a.expect_head, evidence_host=a.evidence_host)
+                  a.expect_head, evidence_host=a.evidence_host, cargo_target=cargo_target)
 
 
 if __name__ == "__main__":

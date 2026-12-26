@@ -70,6 +70,13 @@ IDLE_PCPU = 1.0             # ps %cpu, a decaying recent average
 MAX_IDLE_REPORT = 5
 CWD_LOOKUP_TIMEOUT = 4      # seconds per lsof call
 CWD_LOOKUP_BUDGET = 8       # seconds for all cwd lookups of one sample
+# SPE-217 (founder decision 2026-12-25): a heavy-named tree owned by an editor analysis server (rust-analyzer) that is positively idle is not a running
+# lane. Only that one shape: every member of the tree sleeping, at least IDLE_MIN_AGE old, at most IDLE_PCPU recent CPU, every field parsed, and an
+# ancestor whose process name is exactly `rust-analyzer`. It is re-proved across the two samples exactly like an idle orphan (CPU spent in the window, absent
+# from the first sample, or active a moment ago makes it a lane at once), an unparsed or unknown row stays active, and the resident memory of every member stays
+# in the workload record. No threshold, latch or lane cap changes. False restores the previous accounting exactly.
+EDITOR_IDLE_DISCOUNT = True
+EDITOR_ANALYSIS_COMMS = frozenset({"rust-analyzer"})
 IDLE_STATES = frozenset({"S", "I", "Z"})   # first letter of the ps state; R and U are work, T (stopped) is a deliberate pause that can resume
 DEFAULT_STATE = pathlib.Path.home() / ".cache/coding-agent-environment/memory-admission/state.json"
 REFUSE_RC = 77
@@ -140,6 +147,76 @@ def parse_vm_stat(text):
                 out[wanted[name.strip().strip('"')]] = int(digits)
     needed = {"compressor", "swapins", "swapouts"}
     return out if needed <= out.keys() else None
+
+
+CONSUMER_TOP = 5
+CONSUMER_VISIBILITY_MIN = 0.5   # diagnostic heuristic only: below this share of host-resident memory the process view is "limited"; never an admission threshold
+_SAFE_NAME = re.compile(r"[^A-Za-z0-9 ._+-]")
+
+
+def _safe_name(comm):
+    """Executable name only: the last path component of ps `comm`, reduced to a conservative character set. No arguments are ever read."""
+    base = os.path.basename((comm or "").strip())
+    base = re.split(r"\s-", base, maxsplit=1)[0]   # anything that looks like an option after the name is dropped, never shown
+    return _SAFE_NAME.sub("_", base).strip()[:40] or "unnamed"
+
+
+def summarize_consumers(ps_text, vm, top=CONSUMER_TOP):
+    """Largest resident consumers by executable name, from the same `ps -axo PS_FIELDS` text the gate already reads (no new access; the requested columns exclude
+    command-line arguments and user-identity columns; `comm` is the executable path, of which only a sanitised basename is kept, so no path component is
+    exported; the name is host-derived and can still carry host-specific naming). None when the list is unreadable. `visibility` compares the resident memory this view can see with the host's resident pages
+    (active + inactive + wired); it is "limited" below CONSUMER_VISIBILITY_MIN and "unknown" without a vm reading, and then the names are only a
+    lower bound: low visibility is never low usage. ps rss never includes compressed memory, so even a full view cannot attribute the compressor."""
+    if ps_text is None or not ps_text.strip():
+        return None
+    rows, unparsed, by_name = 0, 0, {}
+    for line in ps_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 7)
+        if len(parts) == 8 and parts[0].isdigit() and parts[1].isdigit() and parts[6].isdigit():
+            rows += 1
+            name = _safe_name(parts[7])
+            count, rss = by_name.get(name, (0, 0))
+            by_name[name] = (count + 1, rss + int(parts[6]) * 1024)   # ps reports KiB
+        else:
+            unparsed += 1
+    visible = sum(rss for _, rss in by_name.values())
+    host = None
+    if vm and all(k in vm for k in ("active", "inactive", "wired", "page_size")):
+        host = (vm["active"] + vm["inactive"] + vm["wired"]) * vm["page_size"]
+    if not host:
+        visibility, share = "unknown", None
+    else:
+        share = visible / host
+        visibility = "limited" if share < CONSUMER_VISIBILITY_MIN or unparsed else "full"   # a row that could not be read is a process the view missed
+    ranked = sorted(by_name.items(), key=lambda kv: (-kv[1][1], kv[0]))[:top]
+    return {"rows": rows, "unparsed": unparsed, "visible_rss": visible, "host_resident": host, "visible_share": share, "visibility": visibility,
+            "top": [{"name": n, "procs": c, "rss": r} for n, (c, r) in ranked]}
+
+
+def consumer_note(c, compressor_bytes=None):
+    """The reduce-load hint printed next to a pressure or compressor refusal. Pure text; it signals nothing."""
+    if not c or not c.get("rows"):
+        return ("reduce-load hint unavailable: the process list was empty or unreadable, so the holders of host memory are unknown "
+                "(that says nothing about how much memory is in use)")
+    names = "; ".join(f"{x['name']} x{x['procs']} {x['rss'] / GIB:.1f} GiB" for x in c["top"])
+    comp = f" The compressor holds {compressor_bytes / GIB:.1f} GiB, which ps does not attribute to a process." if compressor_bytes else ""
+    if c["visibility"] == "full":
+        return (f"reduce-load candidates by resident size (executable names only; summed process rss {c['visible_rss'] / GIB:.1f} GiB against "
+                f"{c['host_resident'] / GIB:.1f} GiB host-resident pages; rss counts shared pages once per process, so this is a coverage estimate, "
+                f"not proof the list is complete): {names}.{comp} Candidates, not proof; nothing is signalled")
+    seen = f"{c['visible_rss'] / GIB:.1f} GiB" + (f" of {c['host_resident'] / GIB:.1f} GiB host-resident" if c["host_resident"] else "")
+    if c["visibility"] == "unknown":
+        why = "the host-resident total could not be read"
+    elif c["unparsed"]:
+        why = f"{c['unparsed']} process row(s) could not be read"
+    else:
+        why = f"only {c['visible_share']:.0%} of host-resident memory is visible"
+    return (f"process view is LIMITED ({why}; {c['rows']} rows read, {c['unparsed']} unparsed): the names below are a lower bound and do NOT mean "
+            f"memory use is low; visible {seen}: {names}.{comp} Missing evidence: a process list that covers the host-resident memory, "
+            "or the host's own per-process memory report; nothing is signalled")
 
 
 def _run(cmd, run=subprocess.run, timeout=20):
@@ -251,10 +328,12 @@ def _workloads(rows, loose):
             members.append(cur)
             stack.extend(children.get(cur, []))
         root = rows[pid]
+        all_quiet = all(rows[m]["quiet"] for m in members)
+        editor = bool(EDITOR_IDLE_DISCOUNT and root["ppid"] != 1 and any(rows[a]["comm"] in EDITOR_ANALYSIS_COMMS for a in seen - {pid} if a in rows))
         out.append({"root_pid": pid, "root_comm": root["comm"], "procs": len(members), "ancestors": sorted(seen - {pid}),
                     "rss_bytes": sum(rows[m]["rss"] or 0 for m in members),
                     "cpu_s": sum(rows[m]["cpu"] or 0.0 for m in members),
-                    "idle": root["ppid"] == 1 and all(rows[m]["quiet"] for m in members),
+                    "idle": all_quiet and (root["ppid"] == 1 or editor), "editor_idle": editor and all_quiet,
                     "member_cpu": {m: rows[m]["cpu"] for m in members}})
     for base in loose:   # an unparsed heavy line has no tree: one active workload each
         out.append({"root_pid": None, "root_comm": base, "procs": 1, "ancestors": [], "rss_bytes": 0, "cpu_s": 0.0, "idle": False, "member_cpu": {}})
@@ -289,7 +368,10 @@ def take_sample(run=subprocess.run, now_fn=time.time, load_fn=os.getloadavg, cpu
             return None
     # None = the process list could not be read (unknown), never "no heavy process"; empty output from a successful ps is
     # not "nothing running" either, because a live system always has processes.
-    heavy, idle, cpus, active_pids, workloads = classify_heavy(_run([PS, "-axo", PS_FIELDS], run))
+    ps_text = _run([PS, "-axo", PS_FIELDS], run)
+    heavy, idle, cpus, active_pids, workloads = classify_heavy(ps_text)
+    vm = parse_vm_stat(_run([VM_STAT], run))
+    consumers = summarize_consumers(ps_text, vm)
     fill_cwds(idle or [], run)
     try:
         load1 = load_fn()[0]
@@ -304,7 +386,7 @@ def take_sample(run=subprocess.run, now_fn=time.time, load_fn=os.getloadavg, cpu
     except OSError:
         disk_free = None
     return {"time": now_fn(), "mono": mono_fn(), "ram": sysctl_int("hw.memsize"), "pressure_level": sysctl_int("kern.memorystatus_vm_pressure_level"),
-            "swap": parse_swapusage(_run([SYSCTL, "-n", "vm.swapusage"], run)), "vm": parse_vm_stat(_run([VM_STAT], run)),
+            "swap": parse_swapusage(_run([SYSCTL, "-n", "vm.swapusage"], run)), "vm": vm, "consumers": consumers,
             "load1": load1, "cpus": cpu_fn() or None, "disk_free": disk_free, "heavy_procs": heavy, "idle_procs": idle or [], "cpu_by_pid": cpus or {}, "active_pids": active_pids or [], "heavy_workloads": workloads}
 
 
@@ -355,6 +437,7 @@ def derive(s1, s2):
         else:
             d["idle_procs"].append(rec)
     d["heavy_workloads"] = _derive_workloads(s1, s2, before, d)
+    d["consumers"] = s2.get("consumers")
     key = "mono" if s1.get("mono") is not None and s2.get("mono") is not None else "time"   # monotonic: a wall-clock step must not dilute the rate
     dt = (s2.get(key) or 0) - (s1.get(key) or 0)
     v1, v2 = s1.get("vm"), s2.get("vm")
@@ -615,6 +698,14 @@ def decide(weight, m, state, now):
     if sw and sw["total"] and sw["used"] / sw["total"] >= SWAP_FULL_FRACTION and not swap_cannot_grow(m) and not reasons:
         warnings.append("swap is mostly used but current swap I/O and pressure are low: historical, not current exhaustion")
     if weight == "heavy":
+        quiet_editor = [w for w in m.get("heavy_workloads") or [] if w.get("idle") and w.get("editor_idle")]
+        if quiet_editor:
+            warnings.append(f"{len(quiet_editor)} sleeping workload(s) under rust-analyzer ({sum(w['rss_bytes'] for w in quiet_editor) / GIB:.1f} GiB resident) "
+                            "are not counted as running lanes: every member sleeps, is at least 15 min old and uses at most 1% CPU; their memory still counts in every memory check; "
+                            "the first CPU they spend makes them a lane at once; nothing is signalled")
+        if any("compressor" in r or "memory pressure" in r for r in reasons) and "consumers" in m:
+            comp_bytes = m["compressor_ratio"] * m["ram"] if m.get("compressor_ratio") is not None and m.get("ram") else None
+            warnings.append(consumer_note(m["consumers"], comp_bytes))
         for rec in m.get("idle_procs") or []:
             warnings.append(f"idle orphan {rec['comm']} pid {rec['pid']} (age {format_age(rec['age_s'])}, cwd {rec.get('cwd') or 'unknown'}) "
                             "is not counted as a heavy lane; its owner can reclaim it, nothing is signalled")

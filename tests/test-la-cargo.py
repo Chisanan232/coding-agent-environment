@@ -157,7 +157,8 @@ class LaCargoBase(unittest.TestCase):
                                          RUNNER=str(self.dir / 'runner.py'), POLL_S=0, JOBS='8',
                                          RECOVERY_LIB=str(self.dir / 'absent-recovery.py')),      # the wrapper registry stays off unless a test enables it
             unittest.mock.patch.dict(os.environ, {'PATH': '%s/bin:%s' % (self.dir, os.environ['PATH']), 'FAKE_DIR': str(self.dir),
-                                                  'FAKE_LOCK': self.lock, 'FAKE_CARGO_RC': '0'}),
+                                                  'FAKE_LOCK': self.lock, 'FAKE_CARGO_RC': '0',
+                                                  'CAE_EXTERNAL_ENROLMENT': str(self.dir / 'no-enrolment.json')}),   # these tests are about the legacy path, whatever this host enrols
             unittest.mock.patch.object(la, 'free_gib', lambda: self.free),
             unittest.mock.patch.object(la, 'target_gib', lambda: self.size),
             unittest.mock.patch.object(la, 'process_ancestors', lambda: set(self.ancestors)),

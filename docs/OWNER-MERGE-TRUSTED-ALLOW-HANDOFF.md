@@ -230,3 +230,14 @@ Remove an allowlist entry to stop the runner merging one repository without touc
   do not stop a process running as you from replacing it.
 - A public repository without branch protection is refused by default (step 3); waiving that removes GitHub-side enforcement for that repository.
 - Auto Mode's classifier is an extra, non-deterministic layer: it may still deny a call the rules allow. That is reported, never rerouted.
+
+## Repository-scoped rule (narrow variant)
+
+The stock rule uses `--repo *`, so every repository on the runner allowlist could merge without a prompt once it is applied. To scope the single allow rule to one literal repository, render and apply with the repository in the environment:
+
+```bash
+TRUSTED_ALLOW_REPO=OWNER/REPO scripts/trusted-allow-apply.sh            # plan only
+TRUSTED_ALLOW_REPO=OWNER/REPO scripts/trusted-allow-apply.sh --apply    # only when the plan is clean
+```
+
+The rendered rule is `Bash(<home>/.claude/bin/owner-merge-runner --repo OWNER/REPO --pr * --expect-head * --review-evidence *)`: same argument order, literal repository, no wildcard (a wildcard, space or extra character in the repository is refused). Because a `--pr *` wildcard can span further words, the runner now refuses any repeated option (a second `--repo`, `--pr`, `--expect-head`, `--review-evidence` or `--dry-run`, including the `--opt=value` form) with a usage error, so the rule cannot be stretched to another repository. The planner probes that the rule allows the named repository and no other, and blocks the plan otherwise. The runner allowlist still decides whether the runner may merge a repository; the rule only lets the program start for the named one. After this change, re-run `scripts/install-owner-merge-runner.sh --update` so the installed runner carries the repeated-option refusal.
