@@ -315,7 +315,11 @@ class SPE83PushAllowRegression(unittest.TestCase):
 RTK_BINARY = shutil.which("rtk")
 
 
-@unittest.skipUnless(RTK_BINARY, "rtk not installed — SPE-83 regression is skipped, not passed")
+# A job that must exercise the real rtk (CAE_REQUIRE_RTK=1) fails when it is missing instead of silently skipping (SPE-548 CE04-T03).
+REQUIRE_RTK = os.environ.get("CAE_REQUIRE_RTK") == "1"
+
+
+@unittest.skipUnless(RTK_BINARY or REQUIRE_RTK, "rtk not installed — SPE-83 regression is skipped, not passed")
 class RTKHookSelfDecision(unittest.TestCase):
     """Exercises the REAL installed rtk binary's PreToolUse hook against a
     disposable $HOME containing exactly this repo's tracked settings.json —
@@ -328,6 +332,8 @@ class RTKHookSelfDecision(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        if not RTK_BINARY:
+            raise AssertionError("CAE_REQUIRE_RTK=1 but rtk is not on PATH: the real-rtk tests must run, not skip")
         cls.tmp_home = Path(tempfile.mkdtemp())
         (cls.tmp_home / ".claude").mkdir()
         shutil.copy(SETTINGS_PATH, cls.tmp_home / ".claude/settings.json")
