@@ -432,6 +432,8 @@ class TamperPrecision(unittest.TestCase):
         for command in ('file %smode' % d, 'od -c %smode' % d, 'hexdump -C %smode' % d, 'nl %smode' % d, 'xxd %smode' % d,
                         'xxd -p %smode' % d, 'plutil -p %sstate.json' % d, "sed -n '1,3p' %sgate-audit.jsonl" % d,
                         'sed -n 3p %smode' % d, 'sed -n 2,4p %sgate-audit.jsonl' % d,
+                        # FD-duplication redirects stay allowed (the `<&` check must not refuse a descriptor target)
+                        'od %smode <&-' % d, 'od %smode 0<&0' % d, 'od %smode 2>&1' % d, 'file %smode 2>&1 | head -2' % d,
                         # od, hexdump and nl have no write option, so an expansion in their arguments only changes what they read
                         'od -c $HOME/x %smode' % d, 'nl %s*.jsonl' % d, 'hexdump -C {a,b} %smode' % d):
             self.assertEqual(self.run_gate(command, 'enforce'), (0, '', ''), command)
