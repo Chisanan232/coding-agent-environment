@@ -10,12 +10,15 @@
 
 The ledger is an append-only JSON-lines file (~/.cache/coding-agent-environment/holds/ledger.jsonl, mode 0600; CAE_HOLDS_DIR overrides it for tests). State is
 derived: the latest event per id wins. A hold WITHOUT an expiry exists only as an explicit owner stop (`--no-expiry --owner-stop`): the owner's own decision to
-stop something, kept until the owner releases it. Every other kind needs an expiry of at most 30 days, so a stale transient hold (a resource wait, a one-shot
+stop something, kept until the owner releases it; an owner stop can NOT carry an expiry, so it never lapses silently. The first add of an id wins and adds are
+serialised by a lock; `check` fails CLOSED when the ledger has a damaged line. Every other kind needs an expiry of at most 30 days, so a stale transient hold (a resource wait, a one-shot
 limit, a review gate, a host denial) lapses by itself and is rechecked rather than inherited. Kinds: owner_stop, one_shot, resource, review_gate, host_denial,
 policy. This tool records and reports holds; it grants no permission, changes no policy and never overrides a host denial or an owner stop.
 """
 import argparse
+import fcntl
 import json
+import posixpath
 import os
 import re
 import sys
@@ -48,22 +51,30 @@ def append(event, directory=None):
         handle.write(json.dumps(event, sort_keys=True) + "\n")
 
 
-def read_events(directory=None):
+def read_ledger(directory=None):
+    """(events, damaged line count). A line that does not parse, or is not an add or release event, is counted as damaged."""
     path = os.path.join(directory or ledger_dir(), "ledger.jsonl")
     try:
         with open(path) as handle:
             lines = handle.read().splitlines()
     except OSError:
-        return []
-    events = []
+        return [], 0
+    events, damaged = [], 0
     for line in lines:
         try:
             doc = json.loads(line)
         except ValueError:
+            damaged += 1
             continue
         if isinstance(doc, dict) and isinstance(doc.get("id"), str) and doc.get("event") in ("add", "release"):
             events.append(doc)
-    return events
+        else:
+            damaged += 1
+    return events, damaged
+
+
+def read_events(directory=None):
+    return read_ledger(directory)[0]
 
 
 def states(now, directory=None):
@@ -71,7 +82,7 @@ def states(now, directory=None):
     holds = {}
     for event in read_events(directory):
         if event["event"] == "add":
-            holds[event["id"]] = dict(event)
+            holds.setdefault(event["id"], dict(event))   # the FIRST add of an id wins: a later add can neither replace a hold nor clear its release
         elif event["id"] in holds:
             holds[event["id"]].update(released_at=event.get("at"), release_reason=event.get("reason"), released_by_claimed=event.get("by_claimed"))
     for hold in holds.values():
@@ -84,14 +95,32 @@ def states(now, directory=None):
     return holds
 
 
+def normalise_scope(scope):
+    """The scope with surrounding spaces and trailing slashes removed; None when it is empty, has a `..` or empty segment, or contains a control character."""
+    scope = scope.strip()
+    if scope == "*":
+        return scope
+    scope = scope.rstrip("/")
+    if not scope or TEXT_BAD.search(scope) or any(part in ("", "..", ".") for part in scope.split("/")):
+        return None
+    return posixpath.normpath(scope)
+
+
 def covers(hold_scope, scope):
-    return hold_scope == scope or hold_scope == "*" or scope.startswith(hold_scope.rstrip("/") + "/")
+    hold_scope, scope = normalise_scope(hold_scope), normalise_scope(scope)
+    if hold_scope is None or scope is None:
+        return False
+    return hold_scope == scope or hold_scope == "*" or scope.startswith(hold_scope + "/")
 
 
 def cmd_add(args, now):
     for name in ("source", "scope", "owner", "resume_condition"):
         if not clean(getattr(args, name) or ""):
             return refuse("%s is required" % name.replace("_", "-"))
+    if normalise_scope(args.scope) is None:
+        return refuse("the scope is empty or has a '..', '.' or empty segment")
+    if args.kind == "owner_stop" and not (args.no_expiry and args.owner_stop):
+        return refuse("an owner stop must be explicit and has no expiry (--kind owner_stop --no-expiry --owner-stop): it never lapses by itself")
     if args.no_expiry:
         if args.kind != "owner_stop" or not args.owner_stop:
             return refuse("only an explicit owner stop (--kind owner_stop --no-expiry --owner-stop) may have no expiry")
@@ -100,14 +129,20 @@ def cmd_add(args, now):
         if args.expires_hours is None or not 0 < args.expires_hours <= MAX_EXPIRY_HOURS:
             return refuse("an expiry of 0 to %d hours is required" % MAX_EXPIRY_HOURS)
         expires = stamp(now + args.expires_hours * 3600)
-    ident = args.id or "hold-%d" % int(now)
+    ident = args.id or "hold-%d-%s" % (int(now), os.urandom(3).hex())
     if not ID_RE.fullmatch(ident):
         return refuse("malformed id")
-    if ident in read_states_ids():
-        return refuse("id already exists")
     event = {"event": "add", "id": ident, "kind": args.kind, "source": clean(args.source), "scope": clean(args.scope), "owner": clean(args.owner),
              "resume_condition": clean(args.resume_condition), "created": stamp(now), "expires": expires, "at": stamp(now)}
-    append(event)
+    os.makedirs(ledger_dir(), mode=0o700, exist_ok=True)
+    lock = os.open(os.path.join(ledger_dir(), "ledger.lock"), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)   # the existence check and the append are one step
+        if ident in read_states_ids():
+            return refuse("id already exists")
+        append(event)
+    finally:
+        os.close(lock)
     print("hold-registry: %s recorded (%s, expires %s)" % (ident, args.kind, expires or "never (owner stop)"))
     return 0
 
@@ -117,6 +152,9 @@ def read_states_ids():
 
 
 def cmd_list(args, now):
+    damaged = read_ledger()[1]
+    if damaged:
+        print("hold-registry: warning: the ledger has %d damaged line(s)" % damaged, file=sys.stderr)
     shown = [h for h in states(now).values() if args.all or h["state"] == "active"]
     for hold in sorted(shown, key=lambda h: h["created"]):
         print(json.dumps({k: hold.get(k) for k in ("id", "state", "kind", "scope", "owner", "source", "expires", "resume_condition")}, sort_keys=True))
@@ -124,6 +162,12 @@ def cmd_list(args, now):
 
 
 def cmd_check(args, now):
+    if normalise_scope(args.scope) is None:
+        return refuse("malformed scope")
+    damaged = read_ledger()[1]
+    if damaged:
+        print("hold-registry: the ledger has %d damaged line(s); failing closed: treating %s as blocked until the ledger is repaired by the owner" % (damaged, args.scope))
+        return 1
     blocking = [h for h in states(now).values() if h["state"] == "active" and covers(h["scope"], args.scope)]
     for hold in blocking:
         print("hold-registry: %s (%s) blocks %s until %s; resume when: %s" % (hold["id"], hold["kind"], args.scope, hold["expires"] or "released by the owner", hold["resume_condition"]))
