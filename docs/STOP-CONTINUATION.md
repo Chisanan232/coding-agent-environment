@@ -19,7 +19,7 @@ writing or renewing one item never renews another, and there is no document-leve
 is written later; a state with no live item lets the session stop.
 
 ## Bounds
-`max_per_item` (default 3), `max_total` (10), `dedup_s` (30 s), `max_chain` (2, consecutive continuations while `stop_hook_active` is true) per session, lowered or raised only up to hard caps (10, 50, 3600 s, 5). A second
+`max_per_item` (default 3), `max_total` (10), `dedup_s` (30 s), `max_chain` (2: a first continuation plus up to two chained ones, so three consecutive at most, while `stop_hook_active` is true) per session, lowered or raised only up to hard caps (10, 50, 3600 s, 5). A second
 continuation of an item needs a changed `progress` token (for example a commit or CI run id), so an item that made no progress is not repeated, The spend is recorded **before** the answer, so a crash still counts, and the whole read-decide-spend step runs under a per-session lock so concurrent duplicate
 Stop events spend once. A runtime counter file that exists but is unreadable or not private stops the session (it never resets the budget). Counters live in
 `<session>.runtime.json`; each decision appends one line to `receipts.jsonl` (no prompt text).
@@ -38,8 +38,9 @@ The producer is the session's own authorised tooling, using `continuation-state.
 2. **Phase handoff:** `handoff --session ID --from PHASE_A --to PHASE_B --receipt "PR 446 merged at abc1234, verified"` makes A `done`, B `actionable`, and appends one line with the receipt's SHA-256 to `handoffs.jsonl`; `--from` must be a live actionable item.
 3. **Live dependency:** `set --item CI --status waiting` (never restarts the session); **owner decision:** `--status owner_only`.
 4. **Completion:** `set --status done` on the last item, or let the items expire: the session stops normally.
-5. **Manual stop:** `manual-stop` (hook stops and never restarts the session); `resume` needs a terminal.
-**Existing sessions** enrol the same way on their next turn boundary; until a session has a state file it is unaffected. Trust limit: the state is a same-user file, so
+5. **Budget:** `max_total` is a per-session lifetime cap (default 10, at most 50 via `set --max-total`); a multi-phase session raises it deliberately. `budget-reset` (terminal only) moves the counters aside, and is also the repair for a damaged counter file, which otherwise stops the session.
+6. **Manual stop:** `manual-stop` (hook stops and never restarts the session); `resume` needs a terminal.
+**Existing sessions** enrol the same way on their next turn boundary; until a session has a state file it is unaffected. The writer and the hook share one per-session lock (a busy or non-regular lock never hangs the hook: it stops the session). Trust limit: the state is a same-user file, so
 this bounds accidental loops and stale work; it is not a boundary against a compromised session.
 
 ## Activation is a separate, verified step
