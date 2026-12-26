@@ -336,6 +336,37 @@ def record_footprint(args, env, job, t0, t1, queue_id=None, deadline_s=None):
         print(f"heavy-run: footprint not recorded ({exc.__class__.__name__}).", file=sys.stderr)
 
 
+def submission_notes(args, env, job):
+    """Lines for the job that is about to queue: (1) how much of its internal charge is an estimate above the class default rather than the
+    measured residual of an externally routed build, (2) which queued, granted or claimed entries share its exclusion key (backfill never
+    overtakes on a shared key). Observation only: nothing is resized, rerouted or refused, and any failure yields no lines."""
+    lines = []
+    try:
+        admission = _load_lib(RUNNER, "disk_admission_notes")
+        route = getattr(args, "external_route", None)
+        if route and args.workload_class in admission.WORKLOAD_CLASSES:
+            plan, default = route["plan"], int(admission.WORKLOAD_CLASSES[args.workload_class]["disk_gib"]) * 2**30
+            declared, residual = int(route["saved"]["bytes"]), int(plan["residual_bytes"])
+            excess = max(0, declared - default)
+            if excess:
+                lines.append(f"heavy-run: note: internal charge {plan['internal_bytes'] // 2**30} GiB = measured residual {residual // 2**30} GiB + "
+                             f"{excess // 2**30} GiB of your {declared // 2**30} GiB estimate above the {default // 2**30} GiB class default; "
+                             "declare the measured need to lower it (nothing is resized for you).")
+        fields, error = admission.resolve_workload(args.workload_class, None, None, args.bytes, env=env, cwd=os.getcwd(), argv=job,
+                                                   cargo_target=not args.no_cargo_target)
+        mine = {"excl_keys": (fields or {}).get("excl_keys") or []}
+        if not error and mine["excl_keys"]:
+            mine_ids = admission._excl_id_set(mine)
+            entries, _ = admission._queue_entries(admission.default_state_path())
+            clash = [e for e in entries if e.get("state") in ("QUEUED", "GRANTED", "CLAIMED") and mine_ids & admission._excl_id_set(e)]
+            for entry in clash[:3]:
+                lines.append(f"heavy-run: note: shares exclusion key {mine['excl_keys'][0]} with {entry['id']} ({entry.get('label')}, {entry['state']}): "
+                             "backfill will not overtake it; a per-head --cargo-target-dir gives a distinct key.")
+    except Exception:  # noqa: BLE001 - a diagnostic never changes admission
+        return []
+    return lines
+
+
 def admitted(args, env, sleep=time.sleep, clock=time.monotonic):
     label = args.label
     session = f"heavy-run-{os.getpid()}-{int(time.time())}"
@@ -366,6 +397,11 @@ def admitted(args, env, sleep=time.sleep, clock=time.monotonic):
             print(f"heavy-run: the admission runner failed (exit {rc}) before starting the command; refusing (fail closed).", file=sys.stderr)
             return rc
         print("heavy-run: no heavy lane for this job right now; queueing for one.", file=sys.stderr)
+        try:
+            for note in submission_notes(args, env, job):
+                print(note, file=sys.stderr)
+        except Exception:  # noqa: BLE001 - a closed stderr must not change whether the job queues
+            pass
         return _queued(args, declare, run_extra, job, proof, session, env, sleep, clock)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
