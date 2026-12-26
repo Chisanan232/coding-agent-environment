@@ -454,5 +454,41 @@ class EndToEndTests(Base):
         self.assertEqual((code, rep['outcome']['result'], rep['outcome']['reclaimed_kb']), (0, 'DONE', 3 * KB_PER_GIB))
 
 
+class AllowlistContract(unittest.TestCase):
+    """SPE-548 CE02-T08: the command the recurring job sends must stay on the real maintenance allowlist, or it is refused at claim time."""
+    MIN_DAYS = 14
+
+    @classmethod
+    def setUpClass(cls):
+        spec = spec_from_file_location('disk_admission_for_lifecycle', ROOT / 'scripts/disk-admission.py')
+        cls.da = module_from_spec(spec)
+        spec.loader.exec_module(cls.da)
+        argv = lc.action_argv(ROOT, os.path.expanduser('~'), {})
+        cls.argv, cls.inner = argv, argv[argv.index('--') + 1:]
+
+    def test_the_inner_command_is_the_pinned_incremental_reclaim(self):
+        ident, _spec, reason = self.da.maintenance_match(self.inner)
+        self.assertEqual((ident, reason), ('reclaim-shared-incremental', None))
+
+    def test_the_allowlist_entry_does_not_expire_within_the_warning_window(self):
+        from datetime import datetime, timedelta, timezone
+        spec = self.da.MAINTENANCE_ALLOWLIST['reclaim-shared-incremental']
+        ends = self.da._parse_time(spec['not_after'])
+        self.assertGreater(ends, datetime.now(timezone.utc) + timedelta(days=self.MIN_DAYS),
+                           'the lifecycle job allowlist entry ends %s: renew it before the job starts being refused' % spec['not_after'])
+
+    def test_class_and_byte_request_agree_with_the_allowlist(self):
+        flags = dict(zip(self.argv[1:], self.argv[2:]))
+        self.assertEqual(flags['--class'], self.da.MAINTENANCE_CLASS)
+        self.assertGreaterEqual(int(flags['--bytes']), 1)
+        self.assertEqual(self.da.MAINTENANCE_ALLOWLIST['reclaim-shared-incremental']['target'], '.cargo/shared-target')
+        self.assertIn(os.path.join(os.path.expanduser('~'), '.cargo/shared-target'), self.argv)
+
+    def test_a_changed_inner_command_is_refused(self):
+        ident, _spec, reason = self.da.maintenance_match(self.inner + ['--extra'])
+        self.assertIsNone(ident)
+        self.assertIn('not on the maintenance allowlist', reason)
+
+
 if __name__ == '__main__':
     unittest.main()
