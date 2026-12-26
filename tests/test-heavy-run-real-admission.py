@@ -5,7 +5,8 @@ test-heavy-run.py drives heavy-run through a fake runner. These tests run the sh
 runner whose only two changes are the state directory (CAE_TEST_STATE, so the host's admission state is never touched) and a fixed 400 GiB of
 free space (so the result does not depend on this disk), plus the memory-gate precondition stubbed to admit (it reads host load, which would make
 the queued test depend on how busy this machine is, and it writes shared memory-gate state; its own tests live elsewhere). HOME and the wrapper
-registry directory point into the temp dir so nothing is written under the real home. The copy is made from the working tree each time, so a change to the runner's
+registry directory point into the temp dir so nothing is written under the real home (reads of the real account home, such as cargo config, remain). Not covered here: the
+exclusion-key conflict itself (the lane is held back for lack of a host sample), the memory gate, and external routing. The copy is made from the working tree each time, so a change to the runner's
 arguments, exit codes or queue fields reaches these tests.
 """
 import contextlib
@@ -54,8 +55,10 @@ class RealAdmission(unittest.TestCase):
         text = text.rstrip()[:-len(MAIN_ANCHOR)] + "if __name__ == '__main__':\n    raise SystemExit(run(free_fn=lambda: 400 * GIB))\n"
         (self.scripts / 'disk-admission.py').write_text(text)
         (root / 'home').mkdir()
+        (root / 'tmp').mkdir()
         self.env = dict(os.environ, CAE_TEST_STATE=str(self.state), CAE_EXTERNAL_ENROLMENT=str(root / 'no-enrolment'), HOME=str(root / 'home'),
-                        ADMISSION_WRAPPERS_DIR=str(root / 'wrappers'))
+                        ADMISSION_WRAPPERS_DIR=str(root / 'wrappers'), TMPDIR=str(root / 'tmp'),
+                        PYTHONDONTWRITEBYTECODE='1')
         self.env.pop('CAE_ADMISSION_HOLDER', None)
 
     def heavy_run(self, label, job, *extra, **popen):
@@ -70,7 +73,7 @@ class RealAdmission(unittest.TestCase):
         if proc.poll() is None:
             with contextlib.suppress(OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
+            proc.wait(timeout=30)
 
     def entries(self):
         out = subprocess.run([sys.executable, str(self.scripts / 'disk-admission.py'), 'queue', 'status', '--json'], env=self.env,
