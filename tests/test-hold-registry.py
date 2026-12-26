@@ -98,6 +98,19 @@ class Registry(unittest.TestCase):
         self.assertEqual(sorted(codes), [0] + [2] * 7)
         self.assertEqual(len([e for e in hr.read_events() if e["id"] == "dup"]), 1)
 
+    def test_an_unreadable_ledger_fails_closed_but_an_absent_one_is_simply_empty(self):
+        self.assertEqual(self.run_cli("check", "--scope", "x")[0], 0)                          # no ledger yet
+        os.mkdir(os.path.join(self.dir, "ledger.jsonl"))                                       # exists but cannot be read as a file
+        code, out, _ = self.run_cli("check", "--scope", "x")
+        self.assertEqual(code, 1)
+        self.assertIn("damaged", out)
+
+    def test_absolute_path_scopes_are_allowed_and_normalised(self):
+        self.add(scope="/Users/x/repo/")
+        self.assertEqual(self.run_cli("check", "--scope", "/Users/x/repo/sub")[0], 1)
+        self.assertEqual(self.run_cli("check", "--scope", "/Users/x/other")[0], 0)
+        self.assertEqual(self.run_cli("check", "--scope", "//Users")[0], 2)
+
     def test_scope_spellings_are_normalised_and_malformed_scopes_are_refused(self):
         self.add(scope="queue/q1/")
         self.assertEqual(self.run_cli("check", "--scope", "queue/q1")[0], 1)
