@@ -43,6 +43,12 @@ The producer is the session's own authorised tooling, using `continuation-state.
 **Existing sessions** enrol the same way on their next turn boundary; until a session has a state file it is unaffected. The writer and the hook share one per-session lock (a busy or non-regular lock never hangs the hook: it stops the session). Trust limit: the state is a same-user file, so
 this bounds accidental loops and stale work; it is not a boundary against a compromised session.
 
+## Installing (owner-run, reversible)
+`python3 scripts/stop-continue-rollout.py plan` prints the settings hash and the one Stop group it would add (nothing is written). `apply --expect-settings-sha <hash>` re-checks that hash,
+copies the hook into the hooks directory, writes a 0600 backup and a receipt, and changes only `hooks.Stop`; it refuses a changed settings file, an already installed hook or a different
+destination file. `verify` checks the installed group and file hash; `rollback --receipt <file>` restores the backup unless the settings were edited afterwards, and moves the hook aside. Running it
+edits live settings, so it is an owner or authorized step. The file is re-serialised: `plan` reports whether other bytes would be reformatted and `apply` then needs `--accept-reformat`; a symlinked or malformed settings file is refused; a session that is denied stops and reports.
+
 ## Activation is a separate, verified step
 Merging this change, running the CLI, or running on Darwin arm64 does **not** activate anything. The hook is active for a session only after (a) a rollout installs the single
 Stop group into that session's live settings (backed up, reversible) and (b) a real Stop event for that session produces a line in `receipts.jsonl`. Until both are observed the
