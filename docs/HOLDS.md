@@ -1,0 +1,21 @@
+# Holds: source, scope, owner, expiry, resume condition (SPE-217)
+
+A real blocker is a hold with a recorded **source** (who or what raised it, with time), **scope** (what it covers), **owner** (who can release it), an **expiry** and a
+**resume condition**. `scripts/hold-registry.py` keeps them in an append-only ledger (`~/.cache/coding-agent-environment/holds/ledger.jsonl`, 0600):
+
+| Kind | Typical source | Expiry |
+|---|---|---|
+| `owner_stop` | the owner's own instruction | none, only with `--no-expiry --owner-stop`; kept until the owner releases it |
+| `one_shot` | a one-attempt limit (a retry budget, a single rerun) | required, at most 30 days |
+| `resource` | a measured wait (disk floor, memory pressure) | required; rechecked when it lapses |
+| `review_gate` | an unmet independent-review or CI requirement | required |
+| `host_denial` | a recorded host ASK/DENY/classifier refusal | required; never bypassed by this tool |
+| `policy` | a standing policy limit | required |
+
+`check --scope X` exits 1 only while an ACTIVE hold covers the scope; an expired or released hold never blocks, so a transient hold is rechecked instead of inherited.
+Releasing appends an event and deletes nothing. The registry records and reports; it grants no permission, changes no policy and never overrides an owner stop or a host
+denial. A session that finds a stale ban in an instruction it was given should record what it actually is (kind, source, expiry, resume condition) rather than carry it
+silently: a blanket ban without an expiry is valid only as the owner's explicit stop.
+
+Verified for the shared prompt sources in this repository (`.claude`, `codex`, `docs`, `profiles`, `README.md`): no standing "relay only" or no-agents ban is written there,
+so there was nothing to remove; such bans existed only as session instructions.
