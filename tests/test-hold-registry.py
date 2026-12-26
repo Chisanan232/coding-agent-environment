@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Tests for scripts/hold-registry.py (SPE-217): holds with source, scope, owner, expiry and resume condition; nothing deleted; expired holds never block."""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import stat
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("hold_registry_t", ROOT / "scripts/hold-registry.py")
+hr = importlib.util.module_from_spec(spec)
+sys.modules["hold_registry_t"] = hr
+spec.loader.exec_module(hr)
+NOW = 1_800_000_000.0
+
+
+class Registry(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="holds-", dir=os.environ.get("TMPDIR"))
+        patcher = mock.patch.dict(os.environ, {"CAE_HOLDS_DIR": self.dir})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_cli(self, *args, now=NOW):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = hr.main(list(args), now=now)
+            except SystemExit as exc:          # argparse refusals (an unknown kind) exit 2
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def add(self, ident="h1", kind="resource", scope="queue/q1", hours="2", **extra):
+        args = ["add", "--kind", kind, "--source", "monitor disk-floor 02:54Z", "--scope", scope, "--owner", "NCC", "--resume-condition", "free >= 140 GiB",
+                "--id", ident, "--expires-hours", hours]
+        return self.run_cli(*args, **extra)
+
+    def test_an_active_hold_blocks_its_scope_and_lists_its_provenance(self):
+        self.assertEqual(self.add()[0], 0)
+        code, out, _ = self.run_cli("check", "--scope", "queue/q1")
+        self.assertEqual(code, 1)
+        self.assertIn("free >= 140 GiB", out)
+        listed = json.loads(self.run_cli("list")[1].splitlines()[0])
+        self.assertEqual((listed["id"], listed["state"], listed["owner"], listed["source"]), ("h1", "active", "NCC", "monitor disk-floor 02:54Z"))
+
+    def test_scope_matching_is_exact_wildcard_or_path_prefix_only(self):
+        self.add(scope="queue")
+        self.assertEqual(self.run_cli("check", "--scope", "queue/q9")[0], 1)
+        self.assertEqual(self.run_cli("check", "--scope", "queue")[0], 1)
+        self.assertEqual(self.run_cli("check", "--scope", "queueing")[0], 0)
+        self.assertEqual(self.run_cli("check", "--scope", "other")[0], 0)
+
+    def test_an_expired_hold_lapses_by_itself_and_is_rechecked_not_inherited(self):
+        self.add(hours="1")
+        self.assertEqual(self.run_cli("check", "--scope", "queue/q1", now=NOW + 3 * 3600)[0], 0)
+        self.assertEqual(self.run_cli("list", now=NOW + 3 * 3600)[1], "")
+        self.assertIn('"state": "expired"', self.run_cli("list", "--all", now=NOW + 3 * 3600)[1])
+
+    def test_every_field_and_a_bounded_expiry_are_required(self):
+        base = ["add", "--kind", "resource", "--source", "s", "--scope", "x", "--owner", "o", "--resume-condition", "r"]
+        self.assertEqual(self.run_cli(*base)[0], 2)                                            # no expiry
+        self.assertEqual(self.run_cli(*base, "--expires-hours", "0")[0], 2)
+        self.assertEqual(self.run_cli(*base, "--expires-hours", str(31 * 24))[0], 2)
+        self.assertEqual(self.run_cli("add", "--kind", "resource", "--source", " ", "--scope", "x", "--owner", "o", "--resume-condition", "r", "--expires-hours", "1")[0], 2)
+        self.assertEqual(self.run_cli("add", "--kind", "bogus", "--source", "s", "--scope", "x", "--owner", "o", "--resume-condition", "r", "--expires-hours", "1")[0], 2)
+
+    def test_only_an_explicit_owner_stop_may_have_no_expiry(self):
+        base = ["add", "--source", "owner message", "--scope", "x", "--owner", "owner", "--resume-condition", "owner releases it", "--no-expiry"]
+        self.assertEqual(self.run_cli(*base, "--kind", "resource")[0], 2)
+        self.assertEqual(self.run_cli(*base, "--kind", "owner_stop")[0], 2)                    # missing --owner-stop
+        self.assertEqual(self.run_cli(*base, "--kind", "owner_stop", "--owner-stop", "--id", "stop1")[0], 0)
+        self.assertEqual(self.run_cli("check", "--scope", "x", now=NOW + 365 * 86400)[0], 1)  # never lapses by itself
+
+    def test_release_appends_an_event_and_deletes_nothing(self):
+        self.add()
+        self.assertEqual(self.run_cli("release", "--id", "h1", "--reason", "disk recovered")[0], 0)
+        self.assertEqual(self.run_cli("check", "--scope", "queue/q1")[0], 0)
+        lines = pathlib.Path(self.dir, "ledger.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(l)["event"] for l in lines], ["add", "release"])
+        self.assertEqual(self.run_cli("release", "--id", "h1", "--reason", "again")[0], 2)
+        self.assertEqual(self.run_cli("release", "--id", "nope", "--reason", "x")[0], 2)
+        self.assertEqual(self.run_cli("release", "--id", "h1", "--reason", " ")[0], 2)
+
+    def test_a_duplicate_or_malformed_id_is_refused_and_the_ledger_is_private(self):
+        self.assertEqual(self.add()[0], 0)
+        self.assertEqual(self.add()[0], 2)
+        self.assertEqual(self.add(ident="../x")[0], 2)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.dir, "ledger.jsonl")).st_mode), 0o600)
+
+    def test_a_damaged_ledger_line_is_skipped_and_text_is_cleaned(self):
+        self.add()
+        with open(os.path.join(self.dir, "ledger.jsonl"), "a") as handle:
+            handle.write("{ not json\n" + json.dumps({"event": "bogus", "id": "x"}) + "\n")
+        self.run_cli("add", "--kind", "policy", "--source", "line1\nline2", "--scope", "p", "--owner", "o", "--resume-condition", "r", "--id", "h2", "--expires-hours", "1")
+        holds = hr.states(NOW)
+        self.assertEqual(sorted(holds), ["h1", "h2"])
+        self.assertNotIn("\n", holds["h2"]["source"])
+
+
+if __name__ == "__main__":
+    unittest.main()
