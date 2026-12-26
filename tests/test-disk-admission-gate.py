@@ -455,6 +455,8 @@ class TamperPrecision(unittest.TestCase):
                         'od %sstate.json &| rm %sstate.json' % (d, d), 'cat %sstate.json &| rm %sstate.json' % (d, d),
                         'od %sstate.json &! rm %sstate.json' % (d, d), 'cat %sstate.json}# ; rm -f %sstate.json' % (d, d),
                         'xxd %s^state.json' % d, 'xxd %s!(cat)' % d, 'xxd %sstate.json~x' % d, 'plutil -p %s^state.json' % d,
+                        # fourth adversarial review: a newline can carry a second sed command; `<&` takes a write target like `>&`
+                        "sed -n 's/a/b\nw x/g' %smode" % d, 'od x <& %smode' % d, 'od x <&%smode' % d,
                         # file: any short cluster with C or m, and any unique prefix of the long forms
                         'file -Cm x %smode' % d, 'file -bC %smode' % d, 'file -C %smode' % d, 'file --comp %smode' % d, 'file --magic %smode' % d):
             code, _, err = self.run_gate(command, 'enforce')
