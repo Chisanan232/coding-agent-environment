@@ -397,8 +397,11 @@ def admitted(args, env, sleep=time.sleep, clock=time.monotonic):
             print(f"heavy-run: the admission runner failed (exit {rc}) before starting the command; refusing (fail closed).", file=sys.stderr)
             return rc
         print("heavy-run: no heavy lane for this job right now; queueing for one.", file=sys.stderr)
-        for note in submission_notes(args, env, job):
-            print(note, file=sys.stderr)
+        try:
+            for note in submission_notes(args, env, job):
+                print(note, file=sys.stderr)
+        except Exception:  # noqa: BLE001 - a closed stderr must not change whether the job queues
+            pass
         return _queued(args, declare, run_extra, job, proof, session, env, sleep, clock)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
