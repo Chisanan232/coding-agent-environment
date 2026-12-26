@@ -590,7 +590,7 @@ class GuardHealth(unittest.TestCase):
 
     def test_a_wired_intact_enforcing_gate_is_healthy(self):
         code, text = self.run_cli()
-        self.assertEqual((code, text), (0, 'guard-health: enforcing\n'))
+        self.assertEqual((code, text), (0, 'guard-health: enforcing (live user settings only)\n'))
 
     def test_a_missing_mode_file_is_warn_only_and_not_healthy(self):
         self.mode.unlink()
@@ -659,6 +659,28 @@ class GuardHealth(unittest.TestCase):
             code = hr.main(['guard-health', '--live', str(self.live), '--hook-dest', str(self.dest), '--mode-file', str(self.mode),
                             '--expect-hook-sha', sha])
         self.assertEqual(code, 0)
+
+    def test_a_missing_python3_is_degraded_because_the_hook_cannot_start(self):
+        with mock.patch.object(hr.shutil, 'which', return_value=None):
+            code, text = self.run_cli()
+        self.assertEqual(code, 1)
+        self.assertIn('python3 is not on PATH', text)
+
+    def test_a_gate_entry_with_another_matcher_is_degraded(self):
+        live = json.loads(self.live.read_text())
+        live['hooks']['PreToolUse'][-1]['matcher'] = 'Bash|Write'
+        self.live.write_text(json.dumps(live))
+        code, text = self.run_cli()
+        self.assertEqual(code, 1)
+        self.assertIn('not the canonical', text)
+
+    def test_a_symlinked_mode_file_is_not_enforcing(self):
+        real = self.mode.with_name('real-mode')
+        self.mode.rename(real)
+        self.mode.symlink_to(real)
+        code, text = self.run_cli()
+        self.assertEqual(code, 1)
+        self.assertIn('guard-health: warn-only', text)
 
     def test_it_never_writes_anything(self):
         before = sorted((str(p), p.stat().st_mtime_ns) for p in Path(self.tmp.name).rglob('*'))
