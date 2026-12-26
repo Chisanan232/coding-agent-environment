@@ -121,8 +121,11 @@ def cmd_add(args, now):
     for name in ("source", "scope", "owner", "resume_condition"):
         if not clean(getattr(args, name) or ""):
             return refuse("%s is required" % name.replace("_", "-"))
-    if normalise_scope(args.scope) is None:
+    scope = normalise_scope(args.scope)
+    if scope is None:
         return refuse("the scope is empty or has a '..', '.' or empty segment")
+    if len(scope) > FIELD_MAX:
+        return refuse("the scope is longer than %d characters" % FIELD_MAX)   # clean() would truncate it into a different, broader scope
     if args.kind == "owner_stop" and not (args.no_expiry and args.owner_stop):
         return refuse("an owner stop must be explicit and has no expiry (--kind owner_stop --no-expiry --owner-stop): it never lapses by itself")
     if args.no_expiry:
@@ -136,7 +139,7 @@ def cmd_add(args, now):
     ident = args.id or "hold-%d-%s" % (int(now), os.urandom(3).hex())
     if not ID_RE.fullmatch(ident):
         return refuse("malformed id")
-    event = {"event": "add", "id": ident, "kind": args.kind, "source": clean(args.source), "scope": clean(args.scope), "owner": clean(args.owner),
+    event = {"event": "add", "id": ident, "kind": args.kind, "source": clean(args.source), "scope": scope, "owner": clean(args.owner),
              "resume_condition": clean(args.resume_condition), "created": stamp(now), "expires": expires, "at": stamp(now)}
     os.makedirs(ledger_dir(), mode=0o700, exist_ok=True)
     lock = os.open(os.path.join(ledger_dir(), "ledger.lock"), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -172,7 +175,12 @@ def cmd_check(args, now):
     if damaged:
         print("hold-registry: the ledger has %d damaged line(s); failing closed: treating %s as blocked until the ledger is repaired by the owner" % (damaged, args.scope))
         return 1
-    blocking = [h for h in states(now).values() if h["state"] == "active" and covers(h["scope"], args.scope)]
+    active = [h for h in states(now).values() if h["state"] == "active"]
+    unreadable = [h["id"] for h in active if normalise_scope(h["scope"]) is None]
+    if unreadable:   # a stored scope the checker cannot read must not silently stop covering anything
+        print("hold-registry: active hold(s) %s have an unreadable scope; failing closed: treating %s as blocked until the owner repairs the ledger" % (", ".join(unreadable), args.scope))
+        return 1
+    blocking = [h for h in active if covers(h["scope"], args.scope)]
     for hold in blocking:
         print("hold-registry: %s (%s) blocks %s until %s; resume when: %s" % (hold["id"], hold["kind"], args.scope, hold["expires"] or "released by the owner", hold["resume_condition"]))
     return 1 if blocking else 0
