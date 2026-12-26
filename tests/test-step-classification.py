@@ -72,7 +72,7 @@ class Classifier(unittest.TestCase):
 
     def test_node_launchers_that_can_run_another_package_or_unmeasured_tools_stay_unknown(self):
         for argv in (('npx', 'some-package'), ('npx', '-p', 'evil', 'vitest'), ('npx', '--yes', 'vitest'), ('npx', '--', 'vitest'), ('npx',),
-                     ('npm', 'exec', '--package=evil', 'vitest'), ('npm', 'exec', '--call=evil', 'vitest'), ('pnpm', 'exec', '--', 'evil'),
+                     ('npm', 'exec', '--package=evil', 'vitest'), ('npm', '--package=evil', 'exec', 'vitest'), ('pnpm', '--package=evil', 'exec', 'vitest'), ('yarn', '--package=evil', 'exec', 'vitest'), ('pnpm', '--filter=x', 'vitest', 'run'), ('npm', 'exec', '--call=evil', 'vitest'), ('pnpm', 'exec', '--', 'evil'),
                      ('pnpm', 'dlx', 'evil'), ('rtk', 'npx', 'some-pkg'),
                      ('npx', 'playwright', 'test'), ('pnpm', 'exec', 'playwright', 'test')):
             self.assertEqual(self.kind(*argv)[0], 'unknown', argv)

@@ -370,6 +370,10 @@ def _classify_core(tokens, notes, trust_file, depth):
         return _result(BUILD_CRATE, f"{base} is a native test/type gate (no docker, no cargo target)")
     if base == "npx":
         return _result(BUILD_CRATE, f"npx {args[0]} is a native test/type gate") if args and args[0] in NPX_TOOLS else _unknown("npx runs a package this table does not name first")
+    if base in ("npm", "pnpm", "yarn", "bun"):
+        lead = args[:next((i for i, t in enumerate(args) if not t.startswith("-")), len(args))]
+        if any("=" in t for t in lead):   # `npm --package=evil exec vitest`: a glued flag before the subcommand can change which package runs
+            return _unknown(f"{base} has a --name=value flag before its subcommand")
     if base in ("npm", "pnpm", "yarn", "bun") and args[:1] in (["exec"], ["dlx"], ["x"]):
         rest = args[1:][1:] if args[1:2] == ["--"] else args[1:]
         return _result(BUILD_CRATE, f"{base} {args[0]} {rest[0]} is a native test/type gate") if rest and rest[0] in NPX_TOOLS else _unknown(f"{base} {args[0]} runs a package this table does not name first")
