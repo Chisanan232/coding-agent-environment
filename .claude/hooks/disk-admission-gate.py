@@ -49,6 +49,10 @@ import subprocess
 import sys
 
 OPERATORS = {';', '&&', '||', '|', '&', '(', ')', '|&', ';;', '\n'}
+# shlex punctuation mode returns a run such as `&|` (zsh disown-background) as one token; only these are plain redirects, any other
+# punctuation-only token is treated as a command separator so the command after it is classified on its own.
+PUNCTUATION = frozenset(';&|()<>')
+REDIRECT_TOKENS = {'>', '>>', '>|', '&>', '&>>', '>&', '<&', '<>', '<', '<<', '<<<'}
 WRAPPERS = {'env', 'time', 'command', 'nohup', 'nice', 'exec', 'rtk', 'sudo', 'timeout', 'watch'}
 # Wrapper options that consume the next token.
 WRAPPER_VALUE_OPTIONS = {
@@ -105,7 +109,7 @@ def _normalize(command):
             else:
                 out.append(char + following)
             index += 1
-        elif char == '#' and (not out or out[-1] in ' \t\n;&|(){}'):
+        elif char == '#' and (not out or out[-1] in ' \t\n;&|()'):
             while index < len(command) and command[index] != '\n':
                 index += 1
             continue
@@ -146,7 +150,7 @@ def split_commands(command):
     lexer.commenters = ''
     commands, current = [], []
     for token in lexer:
-        if token in OPERATORS:
+        if token in OPERATORS or (token and set(token) <= PUNCTUATION and token not in REDIRECT_TOKENS):
             if current:
                 commands.append(current)
             current = []
@@ -577,9 +581,14 @@ READ_ONLY = {'cat', 'ls', 'head', 'tail', 'grep', 'egrep', 'fgrep', 'wc', 'stat'
 # Dump/print programs with no option that writes or runs a file (xxd, plutil and file are argument-checked in _read_only).
 DUMP_ONLY = {'od', 'hexdump', 'nl'}
 # These take positional OUT files or flags that write, so their token count must equal their word count: no argument may contain
-# anything the shell expands into other words ($, backtick, {a,b}, globs). `~` and quotes expand to one word and shlex mirrors them.
+# anything the shell expands into other words ($, backtick, {a,b}, globs, zsh ^ # ! and a mid-word ~). A leading `~` and quotes expand to one word.
 NEW_READERS = {'xxd', 'plutil', 'file'}
-EXPANDS = re.compile(r'[$`{}*?\[\]]')
+EXPANDS = re.compile(r'[$`{}*?\[\]^!#]')
+
+
+def _expands(argument):
+    """Could the shell turn this one token into other words? `~` only expands at the start of a word; anywhere else it is a zsh extended-glob operator."""
+    return EXPANDS.search(argument) is not None or '~' in argument[1:]
 XXD_DUMP_FLAGS = {'-p', '-b', '-u', '-i', '-E', '-plain', '-bits', '-include', '-ps', '-postscript'}
 FIND_WRITES = ('-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprint0', '-fprintf', '-fls')
 # Programs that change what later commands act on (cwd) or run what they are fed: suspect anywhere on the line.
@@ -619,12 +628,12 @@ def _read_only(tokens, words, needles):
         # brace or glob can add a `-i` after the script: any expansion character in a sed argument makes the line suspect.
         flags = [a for a in arguments if a.startswith('-')]
         rest = [a for a in arguments if not a.startswith('-')]
-        return bool(rest) and not any(EXPANDS.search(a) for a in arguments) and all(f in ('-n', '-E', '-r') for f in flags) and \
+        return bool(rest) and not any(_expands(a) for a in arguments) and all(f in ('-n', '-E', '-r') for f in flags) and \
             (re.fullmatch(r's/[^/\\]*/[^/\\]*/[gpiI0-9]*', rest[0]) is not None
              or re.fullmatch(r'\d+(,\d+)?p', rest[0]) is not None)
     flags = [a for a in arguments if a.startswith('-')]
     files = [a for a in arguments if not a.startswith('-')]
-    if program in NEW_READERS and any(EXPANDS.search(a) for a in arguments):
+    if program in NEW_READERS and any(_expands(a) for a in arguments):
         return False    # an expansion can add flags or files (`xxd $A$B`, `xxd {IN,OUT}`, `xxd DIR/*.jsonl` -> `xxd IN OUT`); the count below is of literal tokens
     if program == 'xxd':
         # `xxd -r` rebuilds a binary file and `xxd IN OUT` writes OUT: only a dump of one file with no value-taking or reverse flag.
