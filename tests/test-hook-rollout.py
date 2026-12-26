@@ -682,6 +682,13 @@ class GuardHealth(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('guard-health: warn-only', text)
 
+    def test_a_non_regular_mode_path_is_not_enforcing(self):
+        self.mode.unlink()
+        os.mkfifo(self.mode)
+        code, text = self.run_cli()
+        self.assertEqual(code, 1)
+        self.assertIn('guard-health: warn-only', text)
+
     def test_it_never_writes_anything(self):
         before = sorted((str(p), p.stat().st_mtime_ns) for p in Path(self.tmp.name).rglob('*'))
         self.run_cli()
