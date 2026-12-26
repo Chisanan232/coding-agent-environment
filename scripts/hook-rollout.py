@@ -27,6 +27,7 @@ import pwd
 import re
 import shlex
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -91,6 +92,8 @@ def mode_state(path=MODE_FILE):
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(descriptor, 'rb') as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return 'invalid'    # the gate hook reads a non-regular mode path as warn
             value = handle.read(64).decode('ascii', 'replace').strip()
     except FileNotFoundError:
         return 'absent'
