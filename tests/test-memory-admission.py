@@ -119,6 +119,40 @@ class Derivation(unittest.TestCase):
         self.assertIsNone(ma.derive(sample(5), sample(5))["swap_io_mib_s"])
 
 
+class CompressorSegments(unittest.TestCase):
+    """The panic's exhausted resource (kernel compressor segments) is watched; an unreadable gauge is no signal."""
+
+    def test_sample_reads_total_over_limit_and_derive_carries_it(self):
+        def run(cmd, **kw):
+            name = os.path.basename(cmd[0])
+            out = {"sysctl": {"vm.compressor.segment.total": "1258291", "vm.compressor.segment.limit": "2516582"}.get(cmd[-1], ""), "ps": "", "vm_stat": ""}[name]
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        s = ma.take_sample(run=run, now_fn=lambda: 1.0, load_fn=lambda: (0.0, 0.0, 0.0), cpu_fn=lambda: 4, disk_free_fn=lambda: 10 ** 12)
+        self.assertAlmostEqual(s["segment_fraction"], 0.5, places=3)
+        self.assertEqual(ma.derive(s, s)["segment_fraction"], s["segment_fraction"])
+
+    def test_unreadable_or_zero_limit_is_none_not_a_refusal(self):
+        for total, limit in (("", "5"), ("3", ""), ("3", "0"), ("-3", "5"), ("3", "-5")):
+            def run(cmd, total=total, limit=limit, **kw):
+                out = {"sysctl": {"vm.compressor.segment.total": total, "vm.compressor.segment.limit": limit}.get(cmd[-1], ""), "ps": "", "vm_stat": ""}[os.path.basename(cmd[0])]
+                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+            s = ma.take_sample(run=run, now_fn=lambda: 1.0, load_fn=lambda: (0.0, 0.0, 0.0), cpu_fn=lambda: 4, disk_free_fn=lambda: 10 ** 12)
+            self.assertIsNone(s["segment_fraction"], (total, limit))
+
+    def test_heavy_is_refused_at_half_the_limit_and_light_only_at_eighty_percent(self):
+        base = metrics(level=1, io=0.0, compressor=0.10, load=1.0)
+        for frac, heavy_refused, light_refused in ((0.49, False, False), (0.50, True, False), (0.79, True, False), (0.80, True, True), (1.0, True, True)):
+            m = dict(base, segment_fraction=frac)
+            hr = any("segments" in r for r in ma.refusal_reasons("heavy", m)[0])
+            lr = any("segments" in r for r in ma.refusal_reasons("light", m)[0])
+            self.assertEqual((hr, lr), (heavy_refused, light_refused), frac)
+
+    def test_a_missing_gauge_changes_nothing(self):
+        base = metrics(level=1, io=0.0, compressor=0.10, load=1.0)
+        self.assertIsNone(base["segment_fraction"])
+        self.assertFalse(any("segments" in r for r in ma.refusal_reasons("heavy", base)[0]))
+
+
 class Decisions(unittest.TestCase):
     def heavy(self, m, state=None, now=1000.0):
         return ma.decide("heavy", m, state, now)
