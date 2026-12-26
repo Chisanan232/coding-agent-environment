@@ -1006,6 +1006,14 @@ class ExternalCargoTarget(Recorder):
         self.enrol = os.path.join(base, "enrol.json")
         pathlib.Path(self.enrol).write_text(json.dumps({"mount": self.mount, "uuid": self.UUID, "reservations": os.path.join(self.mount, "r")}))
         os.chmod(self.enrol, 0o600)
+        self.resdir = os.path.join(self.mount, "r")
+        os.makedirs(self.resdir)
+        self.reserve(self.target, os.getpid())
+
+    def reserve(self, target, pid, name="job"):
+        path = os.path.join(self.resdir, name + ".res")
+        pathlib.Path(path).write_text(json.dumps({"id": name, "gib": 10, "pid": pid, "ts": time.time(), "target": target}))
+        os.chmod(path, 0o600)
 
     def check(self, path=None, exported=None, uuid=None, enrol=None):
         path = self.target if path is None else path
@@ -1052,6 +1060,38 @@ class ExternalCargoTarget(Recorder):
         real, why = self.check(path=os.path.join(link, "target"), exported=os.path.join(link, "target"))
         self.assertIsNone(real)
         self.assertTrue(why)
+
+    def test_a_missing_dead_or_foreign_reservation_refuses(self):
+        os.unlink(os.path.join(self.resdir, "job.res"))
+        self.assertIsNone(self.check()[0])                                   # nothing reserved
+        self.reserve(self.target, 2 ** 22 + 12345)
+        self.assertIsNone(self.check()[0])                                   # owner process gone
+        self.reserve(os.path.join(self.targets, "other", "target"), os.getpid())
+        self.assertIsNone(self.check()[0])                                   # a hold for another target
+        self.reserve(self.target, os.getpid())
+        self.assertIsNone(self.check()[1])                                   # a live hold binding exactly this target is accepted
+
+    def test_dotdot_trailing_slash_and_prefix_lookalikes_are_refused(self):
+        for label, path in {"dotdot": os.path.join(self.targets, "wt-0123456789abcdef", "..", "..", "..", "x", "target"),
+                            "lookalike sibling": os.path.join(self.mount, "ncc-build-outputs", "targets-evil", "wt", "target")}.items():
+            real, why = self.check(path=path, exported=path)
+            self.assertIsNone(real, label)
+        real, why = self.check(path=self.target + "/")        # a trailing slash resolves to the same admitted directory
+        self.assertEqual(real, os.path.realpath(self.target))
+
+    def test_the_cli_refuses_with_exit_2_when_verification_itself_fails(self):
+        with mock.patch.object(rec, "external_cargo_target", side_effect=OSError("boom")):
+            code, _, err = self.record_from_cli(["--cargo-target-dir", self.target])
+        self.assertEqual(code, 2)
+        self.assertIn("could not be verified", err)
+        self.assertFalse(os.path.exists(self.marker))
+
+    def test_the_cli_runs_the_checks_in_the_admitted_target_when_everything_binds(self):
+        with mock.patch.object(rec, "external_cargo_target", return_value=(os.path.realpath(self.target), None)):
+            code, _, err = self.record_from_cli(["--cargo-target-dir", self.target])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.exists(self.marker))
+        self.assertIn("admitted external target", err)
 
     def printed_target(self, **kwargs):
         code, out, err = self.record(py("import os; print('T=' + os.environ['CARGO_TARGET_DIR'])"), **kwargs)
