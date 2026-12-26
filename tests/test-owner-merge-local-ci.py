@@ -1002,7 +1002,7 @@ class ExternalCargoTarget(Recorder):
         self.mount = os.path.join(base, "vol")
         self.targets = os.path.join(self.mount, "ncc-build-outputs", "targets")
         os.makedirs(self.targets)
-        self.target = os.path.join(self.targets, "wt-0123456789abcdef", "target")
+        self.target = os.path.join(self.targets, rec.external_target_name(REPO, 7, self.head), "target")
         self.enrol = os.path.join(base, "enrol.json")
         pathlib.Path(self.enrol).write_text(json.dumps({"mount": self.mount, "uuid": self.UUID, "reservations": os.path.join(self.mount, "r")}))
         os.chmod(self.enrol, 0o600)
@@ -1112,6 +1112,35 @@ class ExternalCargoTarget(Recorder):
         self.assertIn("T=" + os.path.realpath(self.target), text)
         self.assertNotIn(os.path.join(self.wt, "target"), text)
         self.assertIn("admitted external target", err.getvalue())
+
+    def test_the_recorder_refuses_a_target_not_isolated_to_this_repository_pr_and_head(self):
+        other_head = os.path.join(self.targets, rec.external_target_name(REPO, 7, "f" * 40), "target")
+        other_pr = os.path.join(self.targets, rec.external_target_name(REPO, 8, self.head), "target")
+        other_repo = os.path.join(self.targets, rec.external_target_name("Chisanan232/other", 7, self.head), "target")
+        shared_mirror = os.path.join(self.targets, ".cargo-0e4212c25785fa2c", "target")      # what default routing derives from a host-wide shared target
+        for label, path in {"another head": other_head, "another PR": other_pr, "another repository": other_repo, "shared mirror": shared_mirror}.items():
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = rec.record(REPO, 7, "main", self.wt, self.entry(py(f"open({self.marker!r}, 'w')")), self.logs, cargo_target=os.path.realpath(path))
+            self.assertEqual(code, 2, label)
+            self.assertIn("directory of its own", err.getvalue(), label)
+            self.assertFalse(os.path.exists(self.marker), label)                               # nothing ran
+        self.assertTrue(rec.external_target_isolated(self.target, REPO, 7, self.head))
+
+    def test_two_worktrees_or_heads_never_share_an_external_target_name(self):
+        names = {rec.external_target_name(REPO, 7, "a" * 40), rec.external_target_name(REPO, 7, "b" * 40), rec.external_target_name(REPO, 8, "a" * 40),
+                 rec.external_target_name("Chisanan232/other", 7, "a" * 40)}
+        self.assertEqual(len(names), 4)
+        self.assertFalse(rec.external_target_isolated("/x/y/target", REPO, 7, "a" * 40))
+        self.assertFalse(rec.external_target_isolated(os.path.join("/x", rec.external_target_name(REPO, 7, "a" * 40), "target", "debug"), REPO, 7, "a" * 40))
+
+    def test_default_routing_maps_a_shared_original_target_to_one_mirror_which_is_why_the_recorder_needs_its_own_name(self):
+        spec = importlib.util.spec_from_file_location("ed_t", ROOT / "scripts/external_default.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        shared = "/Users/someone/.cargo/shared-target"
+        self.assertEqual(mod.external_target_for(shared, "/V/ncc-build-outputs"), mod.external_target_for(shared, "/V/ncc-build-outputs"))
+        self.assertFalse(rec.external_target_isolated(mod.external_target_for(shared, "/V/ncc-build-outputs"), REPO, 7, self.head))
 
     def test_the_cli_refuses_before_running_anything_when_the_target_is_not_admitted(self):
         code, _, err = self.record_from_cli(["--cargo-target-dir", os.path.join(self.tmp.name, "elsewhere", "target")])

@@ -22,7 +22,7 @@ Opt-in `--cargo-target-dir PATH` (SPE-217): only for a run under heavy-run with 
 target accounting"). heavy-run exports the admitted external target as CARGO_TARGET_DIR, but the recorder replaces that value with <worktree>/target, so the
 build would land on the internal disk while only the external residual was charged. With the flag, PATH replaces <worktree>/target as the checks'
 CARGO_TARGET_DIR if and only if it equals the CARGO_TARGET_DIR heavy-run exported, lies under <enrolled mount>/ncc-build-outputs/targets, avoids the protected
-names, the enrolled volume (by UUID) is mounted and a live hdd_route reservation in the enrolled directory binds exactly that target; otherwise the recorder refuses (exit 2) and runs nothing. Nothing else changes: the scrubbed
+names, is a directory of its own for this repository, PR and head (<repo>-pr<N>-<head12>/target), the enrolled volume (by UUID) is mounted and a live hdd_route reservation in the enrolled directory binds exactly that target; otherwise the recorder refuses (exit 2) and runs nothing. Nothing else changes: the scrubbed
 environment, the logs and evidence location (~/.claude/owner-merge-evidence/), the record and the clean-tree test are the same.
 """
 import argparse
@@ -45,6 +45,18 @@ _spec.loader.exec_module(gate)
 _rspec = importlib.util.spec_from_file_location("owner_merge_runner", pathlib.Path(__file__).resolve().with_name("owner-merge-runner.py"))
 runner = importlib.util.module_from_spec(_rspec)
 _rspec.loader.exec_module(runner)
+
+def external_target_name(repo, pr, head):
+    """Directory name an external recorder target must carry: one directory per repository, PR and head, so evidence from one worktree or head can never be
+    built on another's artifacts even when the job's original (host-wide) target is shared. Use <enrolled mount>/ncc-build-outputs/targets/<name>/target."""
+    return "%s-pr%s-%s" % (re.sub(r"[^A-Za-z0-9._-]", "_", repo), pr, head[:12])
+
+
+def external_target_isolated(path, repo, pr, head):
+    """True when `path` is <...>/<external_target_name>/target for exactly this repository, PR and head."""
+    parent, leaf = os.path.split(os.path.realpath(path))
+    return leaf == "target" and os.path.basename(parent) == external_target_name(repo, pr, head)
+
 
 def external_cargo_target(path, environ=None, enrolment=None, uuid_of=None):
     """(realpath, None) or (None, why): `path` may replace the recorder's per-worktree CARGO_TARGET_DIR only when it is the target a heavy-run
@@ -363,6 +375,9 @@ def record(repo, pr, base, worktree, entry, logs, expect_head=None, evidence_hos
         context = {**pr_context(repo, pr, head), "GIT_BASE": base_sha}
     except ValueError as e:
         return refuse(str(e))
+    if cargo_target and not external_target_isolated(cargo_target, repo, pr, head):
+        return refuse(f"the external target must be <enrolled targets>/{external_target_name(repo, pr, head)}/target: evidence is recorded in a "
+                      "directory of its own per repository, PR and head, never in one shared by worktrees or heads")
     check_context = {**context, "CARGO_TARGET_DIR": cargo_target or os.path.join(os.path.realpath(worktree), "target")}
     if cargo_target:
         print(f"owner-merge-local-ci: cargo target is the admitted external target {cargo_target}", file=sys.stderr)
