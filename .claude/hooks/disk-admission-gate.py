@@ -603,7 +603,7 @@ SAFE_SINKS = re.compile(r'\A(/dev/(null|stdout|stderr)|(/private)?/tmp/[^\s]*|/v
 def _redirects_ok(tokens, needles):
     """Every output redirect is a descriptor duplication or a normalized path in a scratch area."""
     for index, token in enumerate(tokens):
-        if token.startswith(('>', '&>')) or token == '<>':
+        if token.startswith(('>', '&>')) or token in ('<>', '<&'):
             target = tokens[index + 1] if index + 1 < len(tokens) else '$'
             if token in ('>&', '<&') and FD_DUP.match(target):
                 continue
@@ -628,7 +628,7 @@ def _read_only(tokens, words, needles):
         # brace or glob can add a `-i` after the script: any expansion character in a sed argument makes the line suspect.
         flags = [a for a in arguments if a.startswith('-')]
         rest = [a for a in arguments if not a.startswith('-')]
-        return bool(rest) and not any(_expands(a) for a in arguments) and all(f in ('-n', '-E', '-r') for f in flags) and \
+        return bool(rest) and not any(_expands(a) or '\n' in a or '\r' in a for a in arguments) and all(f in ('-n', '-E', '-r') for f in flags) and \
             (re.fullmatch(r's/[^/\\]*/[^/\\]*/[gpiI0-9]*', rest[0]) is not None
              or re.fullmatch(r'\d+(,\d+)?p', rest[0]) is not None)
     flags = [a for a in arguments if a.startswith('-')]
