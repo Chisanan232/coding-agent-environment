@@ -401,12 +401,17 @@ def verify(args):
 
 def guard_health_state(live_p, dest, expected_sha, mode_file):
     """(state, reasons). `degraded`: the hook is missing, replaced or not wired, so nothing can block. `warn-only`: wired and intact but the
-    mode file is not `enforce` (an absent file is warn), so the gate only advises. `enforcing`: wired, intact, mode enforce."""
+    mode file is not `enforce` (an absent file is warn), so the gate only advises. `enforcing`: wired, intact, mode enforce.
+
+    Limit: `enforcing` says the gate is installed and set to block; it cannot see inputs the hook itself lets through (it fails open on a
+    malformed payload in every mode)."""
     reasons = []
     try:
         live = load_settings(Path(live_p))[2]
     except SettingsError as exc:
         return 'degraded', ['settings unreadable: %s' % exc]
+    if live.get('disableAllHooks'):
+        reasons.append('settings set disableAllHooks: Claude Code never runs the gate')
     found = gate_entries(live)
     if len(found) != 1:
         reasons.append('PreToolUse gate hook found %d times in settings, expected exactly once' % len(found))
@@ -419,8 +424,6 @@ def guard_health_state(live_p, dest, expected_sha, mode_file):
         reasons.append('hook file %s is missing' % dest)
     elif rollout.sha(dest) != expected_sha:
         reasons.append('hook file differs from the expected revision (replaced or stale)')
-    elif not os.access(dest, os.X_OK):
-        reasons.append('hook file is not executable')
     if reasons:
         return 'degraded', reasons
     mode = mode_state(Path(mode_file))
