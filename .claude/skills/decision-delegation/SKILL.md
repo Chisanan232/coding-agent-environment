@@ -222,6 +222,31 @@ uncertainty are not packet items: decide, reuse the recorded decision, or invest
 
 Nothing here weakens a security, resource admission, review, merge or release requirement.
 
+### Owner-hold provenance (owner standing rule 2026-12-26, all dev sessions)
+
+Before claiming OWNER_HOLD (or any "owner hold", "founder-held", "owner push hold"), locate and verify the original owner instruction:
+its source or reference (session transcript path, Jira comment id, memory file, CLAUDE.md section), its date, the exact action it
+prohibits or requires, its scope (product, repo, ticket, branch, PR, head as relevant), its duration or release condition, and any
+later superseding decision. Record it briefly with the next allowed action. Recheck on resume, handoff, changed scope and gate completion.
+
+These never create a permanent owner veto: agent summaries, stale memory, Jira relays without provenance, a prior turn's
+read-only or no-push scoping, policy checks, denied tools, queue waits, missing evidence, CI outages.
+
+Classify every blocker as exactly one of:
+
+1. ACTUAL_OWNER_HOLD: a verified original instruction, in scope, not released or superseded.
+2. MISSING_AUTHORIZATION: an action needs approval that was never given. It is not a hold.
+3. TECHNICAL_OR_POLICY_GATE: review, CI, merge gate, guard, push gate.
+4. RESOURCE_WAIT: admission, disk floor, queue.
+5. UNVERIFIED: evidence is missing. It grants no new authority and is not a veto.
+
+Resolve against the original instructions and the standing authorization. Correct a confirmed mislabel or a stale handoff with a trace
+(Jira, memory note, handoff text). Resume already-authorized work immediately through the normal push, PR, review and exact-head merge
+gates. Preserve real holds and mandatory checks; isolate only the affected step and continue the next independent release task; ask
+once only when genuinely necessary. Phase done, watchers, queue release or idle are never proof of release readiness: check results
+and exit codes, wake missed completions, avoid duplicate jobs. Unchanged limits: no paid GitHub, release, production, live billing,
+new access or credentials, permission or trust broadening, or bypass of a mandatory check; the resource guard stays enforced.
+
 ## Resource and data safety
 
 Preserve active or ambiguously owned worktrees, branches, background processes,
