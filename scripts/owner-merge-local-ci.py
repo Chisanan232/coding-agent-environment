@@ -22,7 +22,7 @@ Opt-in `--cargo-target-dir PATH` (SPE-217): only for a run under heavy-run with 
 target accounting"). heavy-run exports the admitted external target as CARGO_TARGET_DIR, but the recorder replaces that value with <worktree>/target, so the
 build would land on the internal disk while only the external residual was charged. With the flag, PATH replaces <worktree>/target as the checks'
 CARGO_TARGET_DIR if and only if it equals the CARGO_TARGET_DIR heavy-run exported, lies under <enrolled mount>/ncc-build-outputs/targets, avoids the protected
-names, and the enrolled volume (by UUID) is mounted; otherwise the recorder refuses (exit 2) and runs nothing. Nothing else changes: the scrubbed
+names, the enrolled volume (by UUID) is mounted and a live hdd_route reservation in the enrolled directory binds exactly that target; otherwise the recorder refuses (exit 2) and runs nothing. Nothing else changes: the scrubbed
 environment, the logs and evidence location (~/.claude/owner-merge-evidence/), the record and the clean-tree test are the same.
 """
 import argparse
@@ -77,7 +77,32 @@ def external_cargo_target(path, environ=None, enrolment=None, uuid_of=None):
     current = (uuid_of or da.external_uuid_of)(doc["mount"])
     if current is None or current.lower() != doc["uuid"].lower():
         return None, "the enrolled volume is not mounted"
+    if not _reservation_binds(doc["reservations"], real, da):
+        return None, "no live external reservation in the enrolled reservation directory binds this target (reserve it with hdd_route.py first)"
     return real, None
+
+
+def _reservation_binds(resdir, real, da):
+    """True when a `<label>.res` hold in `resdir` names exactly this target and its recorded owner process is still alive: the proof that
+    hdd_route.py reserved this target for a running job, not just that the exported variable and the path agree."""
+    try:
+        names = [n for n in os.listdir(resdir) if n.endswith(".res")]
+    except OSError:
+        return False
+    for name in names:
+        doc, why = da.read_small_json_file(os.path.join(resdir, name))
+        if why or not isinstance(doc, dict) or not isinstance(doc.get("target"), str) or os.path.realpath(doc["target"]) != real:
+            continue
+        pid = doc.get("pid")
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                pass   # EPERM: the process exists
+            return True
+    return False
 
 
 EVIDENCE_DIR = gate.LOCAL_EVIDENCE_DIRS["claude"]
@@ -614,7 +639,10 @@ def main(argv=None, run=None):
     evidence_dir = EVIDENCE_DIR if a.evidence_host == "claude" else CODEX_EVIDENCE_DIR
     cargo_target = None
     if a.cargo_target_dir is not None:
-        cargo_target, why = external_cargo_target(a.cargo_target_dir)
+        try:
+            cargo_target, why = external_cargo_target(a.cargo_target_dir)
+        except Exception as exc:   # an unreadable helper or volume probe refuses: it never falls back to the default target
+            cargo_target, why = None, f"the external target could not be verified ({type(exc).__name__})"
         if why:
             print(f"owner-merge-local-ci: refused: {why}", file=sys.stderr)
             return 2
