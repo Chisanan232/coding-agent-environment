@@ -79,13 +79,29 @@ class Registry(unittest.TestCase):
 
     def test_release_appends_an_event_and_deletes_nothing(self):
         self.add()
-        self.assertEqual(self.run_cli("release", "--id", "h1", "--reason", "disk recovered")[0], 0)
+        self.assertEqual(self.run_cli("release", "--id", "h1", "--reason", "disk recovered", "--by", "NCC")[0], 0)
         self.assertEqual(self.run_cli("check", "--scope", "queue/q1")[0], 0)
         lines = pathlib.Path(self.dir, "ledger.jsonl").read_text().splitlines()
         self.assertEqual([json.loads(l)["event"] for l in lines], ["add", "release"])
-        self.assertEqual(self.run_cli("release", "--id", "h1", "--reason", "again")[0], 2)
-        self.assertEqual(self.run_cli("release", "--id", "nope", "--reason", "x")[0], 2)
-        self.assertEqual(self.run_cli("release", "--id", "h1", "--reason", " ")[0], 2)
+        self.assertEqual(self.run_cli("release", "--id", "h1", "--reason", "again", "--by", "NCC")[0], 2)
+        self.assertEqual(self.run_cli("release", "--id", "nope", "--reason", "x", "--by", "NCC")[0], 2)
+        self.assertEqual(self.run_cli("release", "--id", "h1", "--reason", " ", "--by", "NCC")[0], 2)
+
+    def test_an_owner_stop_or_host_denial_is_released_only_from_a_terminal_and_the_releaser_is_recorded(self):
+        for kind in ("owner_stop", "host_denial"):
+            ident = "k-" + kind
+            extra = ["--no-expiry", "--owner-stop"] if kind == "owner_stop" else ["--expires-hours", "5"]
+            self.run_cli("add", "--kind", kind, "--source", "s", "--scope", "x", "--owner", "owner", "--resume-condition", "r", "--id", ident, *extra)
+            with mock.patch.object(sys.stdin, "isatty", return_value=False):
+                self.assertEqual(self.run_cli("release", "--id", ident, "--reason", "agent says so", "--by", "agent")[0], 2, kind)
+            self.assertEqual(self.run_cli("check", "--scope", "x")[0], 1, kind)
+            with mock.patch.object(sys.stdin, "isatty", return_value=True):
+                self.assertEqual(self.run_cli("release", "--id", ident, "--reason", "owner decided", "--by", "owner")[0], 0, kind)
+        holds = hr.states(NOW)
+        self.assertEqual(holds["k-owner_stop"]["released_by"], "owner")
+        self.add(ident="plain")
+        self.assertEqual(self.run_cli("release", "--id", "plain", "--reason", "recovered", "--by", "NCC")[0], 0)   # a transient hold needs no terminal
+        self.assertEqual(self.run_cli("release", "--id", "k-host_denial", "--reason", "x", "--by", " ")[0], 2)
 
     def test_a_duplicate_or_malformed_id_is_refused_and_the_ledger_is_private(self):
         self.assertEqual(self.add()[0], 0)
