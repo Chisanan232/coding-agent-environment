@@ -3,11 +3,11 @@
 
   stop-continue-rollout.py plan      [--settings S] [--hooks-dir D]       print the exact change and the sha256 of both inputs; writes nothing
   stop-continue-rollout.py apply     --expect-settings-sha H --expect-hook-sha H [--settings S] [--hooks-dir D] [--backups B]
-  stop-continue-rollout.py verify    [--settings S] [--hooks-dir D]       the live state: hook file identical to source, exactly one Stop group, nothing else changed since the receipt
+  stop-continue-rollout.py verify    [--settings S] [--hooks-dir D]       the live install state: hook file identical to source and executable, exactly one Stop group of ours
   stop-continue-rollout.py rollback  --receipt R                          restores the saved settings.json and removes the installed hook file (moved aside, not deleted)
 
 What `apply` does, and nothing more: copy `.claude/hooks/stop-continue.py` (standard library only) to `<hooks-dir>/stop-continue.py` (0755), back up the settings file (exclusive create, 0600), and append ONE group `{"hooks": [{"type": "command", "command": "python3 <hooks-dir>/stop-continue.py"}]}`
-to `hooks.Stop`, preserving every other key, hook group and ordering; it writes atomically, preserves the file's mode, refuses when the settings file changed since `plan`
+to `hooks.Stop`, preserving every other key, hook group and ordering (the file is re-serialised as JSON: `plan` says whether that changes any other byte, and `apply` then needs --accept-reformat); it refuses a symlinked settings file, malformed settings or a `hooks` / `Stop` of the wrong type; it writes atomically, preserves the file's mode, refuses when the settings file changed since `plan`
 (the expected hashes), refuses when the hook is already installed, and refuses to touch `permissions`, `autoMode`, any other event or any other hook. It writes a
 receipt (JSON, 0600) beside the backups. It does NOT activate the hook for a session by itself: a session is covered only after it has a continuation state and a real Stop
 event produces a line in the receipts file; `verify` reports install state only and says so.
@@ -19,7 +19,7 @@ import hashlib
 import json
 import os
 import pathlib
-import shutil
+import shlex
 import stat
 import sys
 import tempfile
@@ -39,7 +39,7 @@ def sha_bytes(data):
 
 
 def group_for(hooks_dir):
-    return {"hooks": [{"type": "command", "command": "python3 %s/%s" % (hooks_dir, MARK)}]}
+    return {"hooks": [{"type": "command", "command": "python3 " + shlex.quote("%s/%s" % (hooks_dir, MARK))}]}
 
 
 def ours(group):
@@ -58,12 +58,15 @@ def installed_count(doc):
 def with_hook(doc, hooks_dir):
     out = json.loads(json.dumps(doc))
     hooks = out.setdefault("hooks", {})
-    hooks.setdefault("Stop", [])
+    if not isinstance(hooks, dict) or not isinstance(hooks.setdefault("Stop", []), list):
+        raise ValueError("settings hooks or hooks.Stop has an unexpected type")
     hooks["Stop"].append(group_for(hooks_dir))
     return out
 
 
 def load(path):
+    if os.path.islink(path):
+        raise ValueError("the settings file is a symlink; refusing to replace it (pass the real file with --settings)")
     raw = pathlib.Path(path).read_bytes()
     doc = json.loads(raw.decode("utf-8"))
     if not isinstance(doc, dict):
@@ -91,6 +94,8 @@ def write_exclusive(path, data, mode):
 
 
 def replace_atomic(path, data, mode):
+    if os.path.islink(path):
+        raise ValueError("refusing to replace a symlink")
     directory = os.path.dirname(path)
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-stop-rollout-")
     try:
@@ -109,7 +114,15 @@ def replace_atomic(path, data, mode):
 
 
 def paths(args):
-    return pathlib.Path(args.settings), pathlib.Path(args.hooks_dir), pathlib.Path(getattr(args, "backups", None) or BACKUPS)
+    absolute = lambda value: pathlib.Path(os.path.abspath(os.path.expanduser(str(value))))   # the hook command must not depend on the session's cwd
+    return absolute(args.settings), absolute(args.hooks_dir), absolute(getattr(args, "backups", None) or BACKUPS)
+
+
+def reformat_note(raw, doc):
+    """Re-serialising rewrites the whole file; say whether anything beyond the added group would change."""
+    if serialise(doc, raw) == raw:
+        return "re-serialising changes no other byte"
+    return "re-serialising REFORMATS other bytes of the file (semantics unchanged); apply needs --accept-reformat, the backup keeps the original"
 
 
 def cmd_plan(args):
@@ -124,7 +137,8 @@ def cmd_plan(args):
     if installed_count(doc):
         print("plan: already installed; apply would refuse")
         return 0
-    print("plan: append ONE group to hooks.Stop: %s" % json.dumps(group_for(hooks_dir)))
+    print("plan: append ONE group to hooks.Stop: %s" % json.dumps(group_for(str(hooks_dir))))
+    print("plan: " + reformat_note(raw, doc))
     print("plan: no other key, hook, permission or auto-mode entry changes")
     return 0
 
@@ -137,6 +151,8 @@ def cmd_apply(args):
         return refuse("an input changed since plan (hash mismatch)")
     if installed_count(doc):
         return refuse("the Stop hook is already installed")
+    if serialise(doc, raw) != raw and not args.accept_reformat:
+        return refuse(reformat_note(raw, doc))
     dest = hooks_dir / MARK
     if dest.exists() and dest.read_bytes() != hook_bytes:
         return refuse("a different file already exists at the hook destination; refusing to overwrite it")
@@ -165,11 +181,11 @@ def cmd_apply(args):
             installed_hook = True
         mode = stat.S_IMODE(os.stat(settings).st_mode)
         data = serialise(new_doc, raw)
-        replace_atomic(str(settings), data, mode)
         receipt = {"schema": 1, "at": stamp, "settings": str(settings), "settings_backup": str(backup), "settings_sha_before": sha_bytes(raw), "settings_sha_after": sha_bytes(data),
                    "hook": str(dest), "hook_sha": sha_bytes(hook_bytes), "hook_installed_by_apply": installed_hook, "command": group_for(str(hooks_dir))["hooks"][0]["command"]}
         receipt_path = backups / ("stop-continue-receipt-%s.json" % stamp)
-        write_exclusive(str(receipt_path), json.dumps(receipt, indent=1, sort_keys=True).encode(), 0o600)
+        write_exclusive(str(receipt_path), json.dumps(receipt, indent=1, sort_keys=True).encode(), 0o600)   # before the settings write: a failed write still leaves the record
+        replace_atomic(str(settings), data, mode)
     finally:
         os.close(lock)
     print("stop-continue-rollout: applied; receipt %s" % receipt_path)
@@ -229,10 +245,14 @@ def main(argv=None):
             p.add_argument("--expect-settings-sha", required=True)
             p.add_argument("--expect-hook-sha", required=True)
             p.add_argument("--backups")
+            p.add_argument("--accept-reformat", action="store_true")
     r = sub.add_parser("rollback")
     r.add_argument("--receipt", required=True)
     args = ap.parse_args(argv)
-    return {"plan": cmd_plan, "apply": cmd_apply, "verify": cmd_verify, "rollback": cmd_rollback}[args.cmd](args)
+    try:
+        return {"plan": cmd_plan, "apply": cmd_apply, "verify": cmd_verify, "rollback": cmd_rollback}[args.cmd](args)
+    except (ValueError, OSError, KeyError, AttributeError) as exc:
+        return refuse("%s: %s" % (type(exc).__name__, exc))
 
 
 if __name__ == "__main__":
