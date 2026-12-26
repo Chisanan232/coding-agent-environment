@@ -64,6 +64,7 @@ class Fake:
                 target[k] = v
 
     def __call__(self, *a):
+        omg.read_only(a)    # the gate's own allowlist applies to the stand-in too: a new read that is not listed fails here, as it does for real
         self.calls.append(a)
         if a[:2] == ("repo", "view"):
             return json.dumps(self.repo)
@@ -1572,10 +1573,21 @@ class LocalFirst(unittest.TestCase):
             self.assertEqual(json.loads(out.getvalue())["decision"]["outcome"], "DENY")
 
 
+class FakeAppliesTheReadOnlyList(unittest.TestCase):
+    """SPE-548 CE02-T07: a gh read the gate starts to make but forgot to list must fail in the tests, as it is refused for real."""
+
+    def test_an_unlisted_read_is_refused_by_the_stand_in(self):
+        with self.assertRaisesRegex(RuntimeError, "refused non-read-only gh call"):
+            Fake()("api", "repos/Chisanan232/r/some-new-read-nobody-listed")
+
+    def test_a_listed_read_is_still_answered(self):
+        self.assertEqual(Fake()("api", "user").strip(), "chisanan232")
+
+
 class Verify(unittest.TestCase):
     def fake(self, state="MERGED", parents=None, cmp="ahead"):
         f = Fake(parents=parents or [HEAD, "b" * 40], cmp=cmp)
-        f.pr = {"state": state, "mergeCommit": {"oid": "m" * 40} if state == "MERGED" else None, "baseRefName": "main"}
+        f.pr = {"state": state, "mergeCommit": {"oid": "e" * 40} if state == "MERGED" else None, "baseRefName": "main"}
         return f
 
     def test_merge_commit_with_reviewed_head_parent_verifies(self):
@@ -2124,12 +2136,17 @@ class TimelineCommentSource(unittest.TestCase):
         self.assertNotIn("comment_timeline", facts)
 
     def test_an_invalid_target_never_issues_the_timeline_read(self):
+        # Through merged_comments the gate's own read-only list refuses the REST read of an invalid target first (fail closed, error returned);
+        # the timeline helper's own target check is exercised directly.
         for repo, pr in (("Chisanan232/r x", 7), ("Chisanan232/r", 0), ("Chisanan232/r", "7 x"), ("Chisanan232", 7)):
             with self.subTest(repo=repo, pr=pr):
                 fake = Fake(comments=[], rest_comments=[self.rest_of([self.REVIEWED])[0]])
-                omg.merged_comments(fake, repo, pr, [], facts=(notes := {}))
+                with self.assertRaises(ValueError):
+                    omg._timeline_comments(fake, repo, pr)
                 self.assertEqual(getattr(fake, "timeline_reads", 0), 0)
-                self.assertIn("ignored", notes["comment_timeline"])
+                _, _, error = omg.merged_comments(fake, repo, pr, [], facts=(notes := {}))
+                self.assertEqual(getattr(fake, "timeline_reads", 0), 0)
+                self.assertTrue(error is not None or "ignored" in notes.get("comment_timeline", {}), (error, notes))
 
     def test_the_timeline_call_passes_the_read_only_filter_and_other_shapes_stay_refused(self):
         fake = self.disabled()
