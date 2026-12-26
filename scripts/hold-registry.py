@@ -105,9 +105,15 @@ def normalise_scope(scope):
     scope = scope.rstrip("/")
     lead = "/" if scope.startswith("/") else ""
     body = scope[1:] if lead else scope
-    if not body or TEXT_BAD.search(scope) or any(part in ("", "..", ".") for part in body.split("/")):
+    # a segment with edge whitespace would normalise differently on a second pass ("x /" -> "x"), so it is refused rather than silently reshaped
+    if not body or TEXT_BAD.search(scope) or any(part in ("", "..", ".") or part != part.strip() for part in body.split("/")):
         return None
-    return lead + posixpath.normpath(body)
+    result = lead + posixpath.normpath(body)
+    return result if normalise_scope_is_stable(result) else None
+
+
+def normalise_scope_is_stable(scope):
+    return scope == scope.strip() and not scope.endswith("/") or scope == "/"
 
 
 def covers(hold_scope, scope):
