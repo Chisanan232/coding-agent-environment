@@ -13,8 +13,11 @@ What this hook trusts, and what it never does:
   unreadable or malformed state, an unknown item status, an expired state, a manual stop, or a non-M3 host means the session stops
   normally.
 - It NEVER reads `transcript_path`, the prompt, or any model output, and never executes any text it is given. The text it feeds the
-  agent is a fixed template plus the item id and a title restricted to a conservative character set and length, taken from the
-  trusted state.
+  agent is a fixed template plus the item id (letters, digits, dot, dash and underscore only, at most 64 characters). Titles are for humans and
+  receipts and are never part of the text the agent receives.
+- Trust limit, stated plainly: the state is a same-user file. A session that can run shell commands as the same user could rewrite it, so this
+  is a bound on accidental loops and stale work, not a security boundary against a compromised session; `resume` (clearing a manual stop)
+  therefore needs a terminal, and the counters, expiry cap and chain limit are enforced by the hook, not by the writer.
 - It continues only an item whose status is `actionable`. `waiting` (a live dependency), `owner_only`, `unknown` and `done` items never
   restart a session; a state with no actionable item lets the session stop. Independent actionable work is continued even while another
   item waits.
@@ -26,6 +29,8 @@ What this hook trusts, and what it never does:
 
 Intel hosts and every other platform are out of scope: the hook does nothing unless it runs on Darwin arm64.
 """
+import calendar
+import fcntl
 import json
 import os
 import platform
@@ -42,8 +47,9 @@ ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 TITLE_BAD = re.compile(r"[^A-Za-z0-9 ._:/#,()+-]")
 PROGRESS_RE = re.compile(r"[A-Za-z0-9._:+/-]{0,64}")
 MAX_BYTES = 16 * 1024
-DEFAULT_LIMITS = {"max_per_item": 3, "max_total": 10, "dedup_s": 30}
-HARD_LIMITS = {"max_per_item": 10, "max_total": 50, "dedup_s": 3600}   # a state file can lower, never raise past these
+DEFAULT_LIMITS = {"max_per_item": 3, "max_total": 10, "dedup_s": 30, "max_chain": 2}
+HARD_LIMITS = {"max_per_item": 10, "max_total": 50, "dedup_s": 3600, "max_chain": 5}
+MAX_EXPIRY_S = 24 * 3600 + 300      # the writer caps expiry at 24 h; the hook enforces it too, so a hand-written state cannot last longer   # a state file can lower, never raise past these
 RECEIPT_MAX = 256 * 1024
 
 
@@ -94,18 +100,16 @@ def write_atomic(path, doc):
 
 def parse_time(text):
     try:
-        return time.mktime(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ")) - time.timezone
+        return calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ"))
     except (TypeError, ValueError):
         return None
 
 
 def validate_state(doc, session_id, now):
-    """(clean state, None) or (None, why). Anything not exactly understood is refused: an unknown status never restarts a session."""
-    if doc.get("schema") != 1 or doc.get("session") != session_id:
+    """(clean state, None) or (None, why). Expiry is PER ITEM: an item past its own expiry is stale and ignored, and writing or renewing one item never
+    revives another. Anything not exactly understood is refused: an unknown status never restarts a session."""
+    if doc.get("schema") != 2 or doc.get("session") != session_id:
         return None, "schema or session mismatch"
-    expires = parse_time(doc.get("expires"))
-    if expires is None or expires <= now:
-        return None, "state expired or has no valid expiry"
     items = doc.get("items")
     if not isinstance(items, list) or not 0 < len(items) <= 32:
         return None, "no items"
@@ -117,9 +121,18 @@ def validate_state(doc, session_id, now):
         if not isinstance(ident, str) or not ID_RE.fullmatch(ident) or ident in seen or not isinstance(progress, str) or not PROGRESS_RE.fullmatch(progress):
             return None, "malformed item"
         seen.add(ident)
+        expires = parse_time(item.get("expires"))
+        if expires is None:
+            return None, "item has no valid expiry"
+        if expires > now + MAX_EXPIRY_S:
+            return None, "item expiry is beyond the 24 hour cap"
+        if expires <= now:
+            continue   # stale: ignored, never an error and never revived by another item's renewal
         title = item.get("title", "")
         title = TITLE_BAD.sub("?", title if isinstance(title, str) else "")[:120]
-        clean.append({"id": ident, "title": title, "status": item["status"], "progress": progress})
+        clean.append({"id": ident, "title": title, "status": item["status"], "progress": progress, "expires": item["expires"]})
+    if not clean:
+        return None, "every item is stale"
     limits = dict(DEFAULT_LIMITS)
     for key, value in (doc.get("limits") or {}).items() if isinstance(doc.get("limits"), dict) else ():
         if key in limits and isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= HARD_LIMITS[key]:
@@ -129,7 +142,10 @@ def validate_state(doc, session_id, now):
 
 def decide(event, state, runtime, now):
     """(action, why, item, new_runtime): action is 'continue' or 'stop'. Pure."""
-    runtime = {"total": int(runtime.get("total", 0)), "items": dict(runtime.get("items") or {}), "last": float(runtime.get("last", 0))}
+    runtime = {"total": int(runtime.get("total", 0)), "items": dict(runtime.get("items") or {}), "last": float(runtime.get("last", 0)),
+               "chain": int(runtime.get("chain", 0))}
+    active = event.get("stop_hook_active") is True
+    runtime["chain"] = runtime["chain"] + 1 if active else 0
     if state["manual_stop"]:
         return "stop", "manual stop recorded", None, runtime
     actionable = [i for i in state["items"] if i["status"] == "actionable"]
@@ -140,6 +156,8 @@ def decide(event, state, runtime, now):
         return "stop", "session continuation budget spent", None, runtime
     if now - runtime["last"] < limits["dedup_s"]:
         return "stop", "continued too recently", None, runtime
+    if active and runtime["chain"] > limits["max_chain"]:
+        return "stop", "continuation chain limit reached", None, runtime
     for item in actionable:
         seen = runtime["items"].get(item["id"]) or {}
         count = int(seen.get("count", 0))
@@ -155,9 +173,9 @@ def decide(event, state, runtime, now):
 
 
 def reason_text(item):
-    return ("NCC continuation (item %s): the trusted local task state lists this item as actionable: %s. Continue it now and keep advancing "
+    return ("NCC continuation (item %s): the trusted local task state lists this item as actionable. Continue it now and keep advancing "
             "independent work. Stop only when it is done, waiting on a live dependency, or owner-only, and update the task state when its status "
-            "changes." % (item["id"], item["title"] or "(no title)"))
+            "changes." % item["id"])
 
 
 def receipt(directory, session_id, action, why, item):
@@ -190,12 +208,24 @@ def main(stdin=None, stdout=None, now=None):
         if state is None:
             receipt(directory, session_id, "stop", why, None)
             return 0
-        runtime, _ = read_small(os.path.join(directory, session_id + ".runtime.json"))
-        action, why, item, runtime = decide(event, state, runtime or {}, now)
+        runtime_path = os.path.join(directory, session_id + ".runtime.json")
+        lock = os.open(os.path.join(directory, session_id + ".lock"), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)   # concurrent duplicate Stop events serialise here: the second sees the first one's spend
+            if os.path.lexists(runtime_path):
+                runtime, why = read_small(runtime_path)
+                if runtime is None:
+                    receipt(directory, session_id, "stop", "runtime counters unreadable: " + why, None)
+                    return 0   # fail closed: a damaged counter file never resets the budget
+            else:
+                runtime = {}
+            action, why, item, runtime = decide(event, state, runtime, now)
+            write_atomic(runtime_path, runtime)   # spent (and the chain counter kept) BEFORE the answer: a crash still counts
+        finally:
+            os.close(lock)
         if action != "continue":
             receipt(directory, session_id, "stop", why, None)
             return 0
-        write_atomic(os.path.join(directory, session_id + ".runtime.json"), runtime)   # spent BEFORE the answer: a crash still counts
         receipt(directory, session_id, "continue", why, item)
         stdout.write(json.dumps({"decision": "block", "reason": reason_text(item)}))
         return 0
