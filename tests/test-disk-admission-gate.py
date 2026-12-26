@@ -431,7 +431,7 @@ class TamperPrecision(unittest.TestCase):
         d = self.DIR
         for command in ('file %smode' % d, 'od -c %smode' % d, 'hexdump -C %smode' % d, 'nl %smode' % d, 'xxd %smode' % d,
                         'xxd -p %smode' % d, 'plutil -p %sstate.json' % d, "sed -n '1,3p' %sgate-audit.jsonl" % d,
-                        "sed -n '$p' %sgate-audit.jsonl" % d, 'sed -n 3p %smode' % d):
+                        'sed -n 3p %smode' % d, 'sed -n 2,4p %sgate-audit.jsonl' % d):
             self.assertEqual(self.run_gate(command, 'enforce'), (0, '', ''), command)
 
     def test_the_write_form_of_each_new_read_only_program_is_still_tamper(self):
@@ -440,7 +440,12 @@ class TamperPrecision(unittest.TestCase):
                         'file -mx %smode' % d, 'plutil -convert json -o %smode x' % d, 'plutil -p %sa %sb' % (d, d), 'plutil -p -o %sa x' % d,
                         "sed -n 'w %smode' x" % d, 'sed -i s/a/b/ %smode' % d, 'od -c x > %smode' % d, 'hexdump -C x >> %smode' % d,
                         'nl x | tee %smode' % d, 'sort -o %smode x' % d, 'awk "NR<3" %smode' % d, 'python3 -m json.tool %smode' % d,
-                        'cat %smode | python3 -c 1' % d):
+                        'cat %smode | python3 -c 1' % d,
+                        # adversarial review of #467: an unquoted expansion rewrites the script or word-splits into extra flags and files
+                        'sed -n $p %smode' % d, "sed -n '$p' %smode" % d, 'sed s/a/$x/p %smode' % d, 'xxd $A$B # %smode' % d,
+                        'xxd $A %smode' % d, 'file `echo -C` %smode' % d, 'plutil -p $A %smode' % d, 'od -c $HOME/x %smode' % d,
+                        # file: any short cluster with C or m, and any unique prefix of the long forms
+                        'file -Cm x %smode' % d, 'file -bC %smode' % d, 'file -C %smode' % d, 'file --comp %smode' % d, 'file --magic %smode' % d):
             code, _, err = self.run_gate(command, 'enforce')
             self.assertEqual(code, 2, command)
             self.assertIn('tamper-suspect', err, command)
