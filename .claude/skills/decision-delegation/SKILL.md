@@ -241,9 +241,11 @@ Classify every blocker as exactly one of:
 5. UNVERIFIED: evidence is missing. It grants no new authority and is not a veto.
 
 Resolve against the original instructions and the standing authorization. A verified hold stays until its original record shows release
-or supersession, quoted with source and date; agent judgement never downgrades it. A claim the record does not support (a prior turn's read-only
-scoping, an agent summary, a relay without provenance) is a confirmed mislabel: reclassify it and correct it, and any stale handoff, with a trace
-(Jira, memory note, handoff text). Resume already-authorized work immediately through the normal push, PR, review and exact-head merge
+or supersession, quoted with source and date; agent judgement never downgrades it. A claim whose located original record contradicts it (a prior turn's read-only
+scoping that the record never made a hold, an agent summary the record does not match) is a confirmed mislabel: reclassify it to a non-hold class and
+correct it, and any stale handoff, with a trace that quotes the record (Jira, memory note, handoff text). A claim with no locatable record (a relay
+without provenance, stale memory) is UNVERIFIED: it is no veto and grants no new authority, so already-authorized work resumes through the normal gates
+and anything that needs approval stays blocked until approved. Record the sources searched either way. Resume already-authorized work immediately through the normal push, PR, review and exact-head merge
 gates. Preserve real holds and mandatory checks; isolate only the affected step and continue the next independent release task; ask
 once only when genuinely necessary. Phase done, watchers, queue release or idle are never proof of release readiness: check results
 and exit codes, wake missed completions, avoid duplicate jobs. Unchanged limits: no paid GitHub, release, production, live billing,
