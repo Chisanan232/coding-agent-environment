@@ -13,7 +13,7 @@ A real blocker is a hold with a recorded **source** (who or what raised it, with
 | `policy` | a standing policy limit | required |
 
 `check --scope X` exits 1 only while an ACTIVE hold covers the scope; an expired or released hold never blocks, so a transient hold is rechecked instead of inherited.
-Releasing appends an event and deletes nothing. The registry records and reports; it grants no permission, changes no policy and never overrides an owner stop or a host
+Releasing appends an event (with the reason and who released it) and deletes nothing; an `owner_stop` or `host_denial` hold can be released only from a terminal, so a tool call without one cannot lift the owner's stop or a host refusal. The registry records and reports; it grants no permission, changes no policy and never overrides an owner stop or a host
 denial. A session that finds a stale ban in an instruction it was given should record what it actually is (kind, source, expiry, resume condition) rather than carry it
 silently: a blanket ban without an expiry is valid only as the owner's explicit stop.
 
