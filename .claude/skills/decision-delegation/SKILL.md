@@ -224,6 +224,9 @@ Nothing here weakens a security, resource admission, review, merge or release re
 
 ### Owner-hold provenance (owner standing rule 2026-12-26, all dev sessions)
 
+Source: the owner's instruction of 2026-12-26 (about 14:00Z), relayed by the Command Center from ChatGPT at the owner's request; authoritative copy
+`~/.claude/fleet/owner-hold-rule.md`. This subsection is that rule, not a restatement of an agent summary.
+
 Before claiming OWNER_HOLD (or any "owner hold", "founder-held", "owner push hold"), locate and verify the original owner instruction:
 its source or reference (session transcript path, Jira comment id, memory file, CLAUDE.md section), its date, the exact action it
 prohibits or requires, its scope (product, repo, ticket, branch, PR, head as relevant), its duration or release condition, and any
@@ -240,8 +243,8 @@ Classify every blocker as exactly one of:
 4. RESOURCE_WAIT: admission, disk floor, queue.
 5. UNVERIFIED: evidence is missing. It grants no new authority and is not a veto.
 
-Resolve against the original instructions and the standing authorization. A verified hold stays until its original record or a later located decision shows release
-or supersession, quoted with source and date; agent judgement never downgrades it. A claim the located original record contradicts (a prior turn's read-only
+Resolve against the original instructions and the standing authorization. A verified hold stays until its recorded duration or release condition is met, or its original record or a later owner-authored decision, located
+with source and date, shows release or supersession; agent summaries, agent-produced records and agent judgement never release or downgrade it. A claim the located original record contradicts (a prior turn's read-only
 scoping that the record states was never a hold, an agent summary the record contradicts) is a confirmed mislabel: reclassify it to a non-hold class and
 correct it, and any stale handoff, with a trace that quotes the record (Jira, memory note, handoff text). A claim with no locatable record, or only a record silent on it (a relay
 without provenance, stale memory), is UNVERIFIED: it is no veto and grants no new authority, so already-authorized work resumes through the normal gates
