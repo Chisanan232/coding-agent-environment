@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -693,6 +694,58 @@ class GuardHealth(unittest.TestCase):
         before = sorted((str(p), p.stat().st_mtime_ns) for p in Path(self.tmp.name).rglob('*'))
         self.run_cli()
         self.assertEqual(sorted((str(p), p.stat().st_mtime_ns) for p in Path(self.tmp.name).rglob('*')), before)
+
+
+class InstalledHookCommand(unittest.TestCase):
+    """SPE-548 CE02-T02: run the command the settings file holds, with the installed hook file, the way the host does (`bash -c`, JSON on stdin).
+
+    Whether a heavy command is admitted depends on this host's free space (the hook cannot be made to see a different disk), so these tests
+    assert that the command runs and that its exit code, stderr and audit row agree, not that this host refuses. The refusal itself is covered
+    in-process by test-disk-admission-gate.py.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name).resolve()
+        self.dest = root / '.claude/hooks' / hr.HOOK_NAME
+        self.dest.parent.mkdir(parents=True)
+        self.dest.write_bytes(hr.HOOK_SRC.read_bytes())
+        self.dest.chmod(0o755)
+        self.sandbox = root / 'sandbox'
+        self.sandbox.mkdir()
+        (self.sandbox / 'mode').write_text('enforce\n')
+        live = hr.with_gate(LIVE, hr.command_for(self.dest))
+        gate = live['hooks']['PreToolUse'][-1]['hooks'][0]['command']
+        self.command = '%s --admission-dir %s' % (gate, self.sandbox)
+
+    def run_hook(self, bash_command):
+        payload = json.dumps({'tool_name': 'Bash', 'tool_input': {'command': bash_command}})
+        return subprocess.run(['bash', '-c', self.command], input=payload, capture_output=True, text=True, timeout=60)
+
+    def audit(self):
+        return [json.loads(line) for line in (self.sandbox / 'gate-audit.jsonl').read_text().splitlines()]
+
+    def test_a_heavy_command_is_decided_by_the_installed_hook_and_the_three_records_agree(self):
+        done = self.run_hook('cargo build')
+        self.assertIn(done.returncode, (0, 2), done.stderr)
+        row = self.audit()[-1]
+        self.assertEqual((row['classification'], row['mode'], row['tool']), ('heavy', 'enforce', 'cargo'))
+        self.assertEqual(row['decision'], 'allow' if done.returncode == 0 else 'deny')
+        self.assertEqual('BLOCKED' in done.stderr, done.returncode == 2)
+
+    def test_a_non_heavy_command_passes_silently_through_the_same_command(self):
+        done = self.run_hook('git status')
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, '', ''))
+
+    def test_warn_mode_never_blocks_through_the_same_command(self):
+        (self.sandbox / 'mode').write_text('warn\n')
+        self.assertEqual(self.run_hook('cargo build').returncode, 0)
+
+    def test_a_broken_install_is_visible_not_silent(self):
+        self.dest.unlink()
+        done = self.run_hook('cargo build')
+        self.assertNotEqual(done.returncode, 0)       # python3 cannot open the file; the host treats this as a hook error
 
 
 if __name__ == '__main__':
