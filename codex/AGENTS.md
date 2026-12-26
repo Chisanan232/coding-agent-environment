@@ -38,6 +38,7 @@ Standing contract (universal; specialised procedure loads only when it applies):
 - Delegated agents and QA runs carry this contract: put the relevant obligations and acceptance criteria in their prompt; do not assume a subagent loaded your skills. Use `qa-handoff.py` for traceable Codex QA dispatch and record its run id and verdict.
 - Load `engineering-workflow` for branch, review, merge and cleanup mechanics, `decision-delegation` for who decides, `acceptance-validation` when planning or reporting verification.
 - Secrets are opaque capabilities: use them, verify presence only, never print or log a value.
+- Owner standing rule 2026-12-26, all M3 sessions: 「禁止過度工程或是設計。先有後強。先求有再求好。沒有存在意義或是解決特定問題的工程設計都是垃圾不需要存在。」 Deliver the smallest working end-to-end outcome first and verify its real effect; prefer existing components; a change must solve an identified problem or an explicit requirement. Speculative abstraction, extra architecture, nonessential review of deferred work and unrelated enhancement stay PENDING until concrete evidence shows need or the owner reprioritizes; optional design never blocks core delivery. Correctness, security, tests, independent review, CI, user stops and rollback stay required. This adds no framework, gate, config layer or paperwork.
 <!-- coding-agent-environment:baseline:standing-contract:end -->
 
 <!-- coding-agent-environment:baseline:campaign-completion:start -->
