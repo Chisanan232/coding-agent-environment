@@ -251,15 +251,33 @@ class Observer(unittest.TestCase):
         write_marker(directory, dict(STANDING, authorization_id='horo2679-standing-2027-01', started='2026-12-31T00:00:00Z', expires='2027-02-01T00:00:00Z'))
         self.assertEqual(self.observe(directory, 3 * DAY)['id'], 'horo2679-standing-2027-01')
 
-    def test_a_directory_whose_only_marker_has_an_unorderable_started_gives_none_with_a_count(self):
-        directory = fresh(); write_marker(directory, dict(STANDING, started=777))
+    def test_a_directory_whose_only_marker_has_a_truthy_unrankable_started_still_reports_its_deadline_state(self):
+        # apply only needs a truthy started, so such a marker is honored by apply; the observer must not report it as absent.
+        for bad in (777, 'yesterday', '2026-12-23T00:00:61Z', ['x'], '\u0662\u0660\u0669\u0669-12-31T23:59:59Z'):
+            for ahead, state in ((20 * DAY, 'valid'), (3 * DAY, 'expiring'), (-DAY, 'expired')):
+                directory = fresh(); write_marker(directory, dict(STANDING, started=bad))
+                got = self.observe(directory, ahead)
+                self.assertEqual(got, {'id': 'horo2679-standing-2026-12', 'state': state, 'unreadable': 1}, (bad, state))
+                self.assertTrue(so.valid_fingerprint({'reclaim': got}))
+
+    def test_an_unreadable_only_directory_is_still_none_with_a_count(self):
+        directory = fresh()
+        path = os.path.join(directory, 'target-reclaim-consumed-broken.json')
+        with open(path, 'w') as f:
+            f.write('{not json')
+        os.chmod(path, 0o600)
         self.assertEqual(self.observe(directory, 3 * DAY), {'id': '', 'state': 'none', 'unreadable': 1})
+
+    def test_the_unreadable_phrase_does_not_claim_apply_rejects_an_unrankable_started(self):
+        text = so.unreadable_phrase({'unreadable': 1})
+        self.assertNotIn('never used by apply', text)
+        self.assertIn('unrankable', text); self.assertIn('apply may still accept', text); self.assertNotIn('/', text)
 
     def test_a_full_run_still_reports_the_readable_markers_expiry_beside_an_unorderable_one(self):
         h = Harness(self, ahead=3 * DAY)
         write_marker(h.directory, dict(STANDING, authorization_id='weird', started=['x']))
         first = h.run()
-        self.assertIn(EXPIRING, first); self.assertIn('reclaim marker file(s) unreadable (1)', first)
+        self.assertIn(EXPIRING, first); self.assertIn('reclaim marker file(s) unreadable or unrankable (1)', first)
         self.assertEqual((h.run(), h.run()), ('NO_CHANGE', 'NO_CHANGE'))
 
     def test_only_unreadable_markers_give_none_with_a_count(self):
@@ -292,7 +310,7 @@ class Observer(unittest.TestCase):
     def test_a_rising_unreadable_count_is_reported_once_and_an_unchanged_one_is_quiet(self):
         base = {'id': 'horo2679-standing-2026-12', 'state': 'valid'}
         notify, _ = so.delta({'reclaim': dict(base, unreadable=0)}, {'reclaim': dict(base, unreadable=1)})
-        self.assertEqual(notify, ['reclaim marker file(s) unreadable (1): corrupt or unsafe, never used by apply'])
+        self.assertEqual(notify, [so.unreadable_phrase({'unreadable': 1})])
         self.assertEqual(so.delta({'reclaim': dict(base, unreadable=1)}, {'reclaim': dict(base, unreadable=1)}), ([], []))
         self.assertEqual(so.delta({'reclaim': base}, {'reclaim': dict(base, unreadable=0)}), ([], []))      # an older state without the field counts as 0
 
@@ -400,7 +418,7 @@ class RunAndMigration(unittest.TestCase):
         with open(path, 'w') as f: f.write('{}')
         os.chmod(path, 0o644)
         first = h.run()
-        self.assertIn(EXPIRING, first); self.assertIn('reclaim marker file(s) unreadable (1)', first)
+        self.assertIn(EXPIRING, first); self.assertIn('reclaim marker file(s) unreadable or unrankable (1)', first)
         self.assertEqual((h.run(), h.run()), ('NO_CHANGE', 'NO_CHANGE'))
         h.ahead = -DAY                                                                                  # the readable marker lapses: still reported once despite the leftover file
         self.assertIn(EXPIRED, h.run()); self.assertEqual(h.run(), 'NO_CHANGE')
