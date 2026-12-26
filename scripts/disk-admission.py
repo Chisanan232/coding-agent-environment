@@ -3881,11 +3881,11 @@ def budget_decision(host, reservations, request, caps):
 # Banded per-job caps (SPE-150 PR6, SPE-160). The one place the budget touches a job: a declared Cargo class gets its granted jobs and
 # test threads exported to the child (class minimum when RED, declared figures when the budget is unavailable).
 # Which variables a class exports is "what the class says": build classes cap Cargo and libtest; the workspace classes also cap
-# nextest. Classes without an entry (light, remote, container-suite) export nothing, and so do legacy runs (no class).
+# nextest. VITEST_MAX_WORKERS rides with the test threads so an admitted `pnpm test` cannot fan out to the CPU count (SPE-581). Classes without an entry (light, remote, container-suite) export nothing, and so do legacy runs (no class).
 GRANT_ENV = {
-    'build-crate': ('CARGO_BUILD_JOBS', ('RUST_TEST_THREADS',)),
-    'build-workspace': ('CARGO_BUILD_JOBS', ('RUST_TEST_THREADS', 'NEXTEST_TEST_THREADS')),
-    'build-cold-isolated': ('CARGO_BUILD_JOBS', ('RUST_TEST_THREADS', 'NEXTEST_TEST_THREADS')),
+    'build-crate': ('CARGO_BUILD_JOBS', ('RUST_TEST_THREADS', 'VITEST_MAX_WORKERS')),
+    'build-workspace': ('CARGO_BUILD_JOBS', ('RUST_TEST_THREADS', 'NEXTEST_TEST_THREADS', 'VITEST_MAX_WORKERS')),
+    'build-cold-isolated': ('CARGO_BUILD_JOBS', ('RUST_TEST_THREADS', 'NEXTEST_TEST_THREADS', 'VITEST_MAX_WORKERS')),
 }
 
 
