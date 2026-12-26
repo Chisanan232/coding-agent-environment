@@ -21,7 +21,7 @@ da = load('disk_admission', 'scripts/disk-admission.py')
 shadow = load('shadow_budget_tests', 'tests/test-shadow-budget.py')
 queue_tests = load('admission_queue_tests', 'tests/test-admission-queue.py')
 GIB = 1024 ** 3
-VARS = ('CARGO_BUILD_JOBS', 'RUST_TEST_THREADS', 'NEXTEST_TEST_THREADS')
+VARS = ('CARGO_BUILD_JOBS', 'RUST_TEST_THREADS', 'NEXTEST_TEST_THREADS', 'VITEST_MAX_WORKERS')
 
 
 def fields(name='build-crate'):
@@ -37,24 +37,24 @@ def budget(name='build-crate', band='GREEN', **kw):
 
 class GrantEnv(unittest.TestCase):
     def test_green_exports_the_full_class_defaults(self):
-        self.assertEqual(da.grant_env(budget(), fields(), {}), {'CARGO_BUILD_JOBS': '4', 'RUST_TEST_THREADS': '4'})
+        self.assertEqual(da.grant_env(budget(), fields(), {}), {'CARGO_BUILD_JOBS': '4', 'RUST_TEST_THREADS': '4', 'VITEST_MAX_WORKERS': '4'})
         self.assertEqual(da.grant_env(budget('build-workspace'), fields('build-workspace'), {}),
-                         {'CARGO_BUILD_JOBS': '8', 'RUST_TEST_THREADS': '8', 'NEXTEST_TEST_THREADS': '8'})
+                         {'CARGO_BUILD_JOBS': '8', 'RUST_TEST_THREADS': '8', 'NEXTEST_TEST_THREADS': '8', 'VITEST_MAX_WORKERS': '8'})
         self.assertIn('NEXTEST_TEST_THREADS', da.grant_env(budget('build-cold-isolated'), fields('build-cold-isolated'), {}))
 
     def test_amber_reduces_to_the_class_minimum(self):
-        self.assertEqual(da.grant_env(budget(band='AMBER'), fields(), {}), {'CARGO_BUILD_JOBS': '2', 'RUST_TEST_THREADS': '2'})
+        self.assertEqual(da.grant_env(budget(band='AMBER'), fields(), {}), {'CARGO_BUILD_JOBS': '2', 'RUST_TEST_THREADS': '2', 'VITEST_MAX_WORKERS': '2'})
         self.assertEqual(da.grant_env(budget('build-workspace', 'AMBER'), fields('build-workspace'), {})['CARGO_BUILD_JOBS'], '4')
 
     def test_red_grants_the_class_minimum(self):
-        self.assertEqual(da.grant_env(budget(band='RED'), fields(), {}), {'CARGO_BUILD_JOBS': '2', 'RUST_TEST_THREADS': '2'})
+        self.assertEqual(da.grant_env(budget(band='RED'), fields(), {}), {'CARGO_BUILD_JOBS': '2', 'RUST_TEST_THREADS': '2', 'VITEST_MAX_WORKERS': '2'})
         self.assertEqual(da.grant_env(budget('build-workspace', 'RED'), fields('build-workspace'), {})['CARGO_BUILD_JOBS'], '4')
 
     def test_an_unavailable_budget_exports_the_declared_figures(self):
         down = da.budget_decision(None, [], None, shadow.CAPS)
-        self.assertEqual(da.grant_env(down, fields(), {}), {'CARGO_BUILD_JOBS': '4', 'RUST_TEST_THREADS': '4'})
+        self.assertEqual(da.grant_env(down, fields(), {}), {'CARGO_BUILD_JOBS': '4', 'RUST_TEST_THREADS': '4', 'VITEST_MAX_WORKERS': '4'})
         self.assertEqual(da.grant_env({'status': 'unavailable'}, fields('build-workspace'), {'CARGO_BUILD_JOBS': '3'}),
-                         {'CARGO_BUILD_JOBS': '3', 'RUST_TEST_THREADS': '8', 'NEXTEST_TEST_THREADS': '8'})
+                         {'CARGO_BUILD_JOBS': '3', 'RUST_TEST_THREADS': '8', 'NEXTEST_TEST_THREADS': '8', 'VITEST_MAX_WORKERS': '8'})
         self.assertEqual(da.grant_env(down, {}, {}), {})
 
     def test_no_budget_and_a_state_only_budget_change_nothing(self):
@@ -69,9 +69,15 @@ class GrantEnv(unittest.TestCase):
             self.assertEqual(da.grant_env(budget(), fields(name), {}), {}, name)
 
     def test_an_explicit_setting_is_respected_and_only_ever_lowered(self):
-        env = {'CARGO_BUILD_JOBS': '2', 'RUST_TEST_THREADS': '16'}
-        self.assertEqual(da.grant_env(budget(), fields(), env), {'CARGO_BUILD_JOBS': '2', 'RUST_TEST_THREADS': '4'})
+        env = {'CARGO_BUILD_JOBS': '2', 'RUST_TEST_THREADS': '16', 'VITEST_MAX_WORKERS': '16'}
+        self.assertEqual(da.grant_env(budget(), fields(), env), {'CARGO_BUILD_JOBS': '2', 'RUST_TEST_THREADS': '4', 'VITEST_MAX_WORKERS': '4'})
         self.assertEqual(da.grant_env(budget(), fields(), {'CARGO_BUILD_JOBS': '4'})['CARGO_BUILD_JOBS'], '4')
+
+    def test_vitest_workers_follow_the_test_threads_and_are_only_ever_lowered(self):
+        self.assertEqual(da.grant_env(budget(), fields(), {})['VITEST_MAX_WORKERS'], '4')
+        self.assertEqual(da.grant_env(budget(), fields(), {'VITEST_MAX_WORKERS': '64'})['VITEST_MAX_WORKERS'], '4')
+        self.assertNotEqual(da.grant_env(budget(), fields(), {'VITEST_MAX_WORKERS': '1'}).get('VITEST_MAX_WORKERS'), '4')
+        self.assertEqual(da.grant_env(budget(band='RED'), fields(), {})['VITEST_MAX_WORKERS'], '2')
 
     def test_unset_and_empty_take_the_grant(self):
         for value in (None, '', '   '):
@@ -80,7 +86,7 @@ class GrantEnv(unittest.TestCase):
 
     def test_a_setting_that_is_not_a_positive_integer_is_never_touched(self):
         for bad in ('0', '-1', 'default', 'num-cpus-2', 'abc', '2.5', '+3', '\u0663'):
-            env = {'CARGO_BUILD_JOBS': bad, 'RUST_TEST_THREADS': bad, 'NEXTEST_TEST_THREADS': bad}
+            env = {'CARGO_BUILD_JOBS': bad, 'RUST_TEST_THREADS': bad, 'NEXTEST_TEST_THREADS': bad, 'VITEST_MAX_WORKERS': bad}
             self.assertEqual(da.grant_env(budget('build-workspace'), fields('build-workspace'), env), {}, bad)
 
     def test_an_oversized_integer_is_lowered_and_never_raises(self):
@@ -91,7 +97,7 @@ class GrantEnv(unittest.TestCase):
 
     def test_only_the_unusable_variable_is_left_alone(self):
         out = da.grant_env(budget(), fields(), {'CARGO_BUILD_JOBS': '-1'})
-        self.assertEqual(out, {'RUST_TEST_THREADS': '4'})
+        self.assertEqual(out, {'RUST_TEST_THREADS': '4', 'VITEST_MAX_WORKERS': '4'})
 
     def test_the_cap_is_two_lanes(self):
         self.assertEqual(da.HEAVY_LANES, {'emergency': 0, 'low': 0, 'stable': 2, 'wide': 2})
@@ -117,7 +123,7 @@ class RunEnv(queue_tests.QueueBase):
 
     def test_green_and_amber_runs_export_their_band(self):
         self.assertEqual(self.run_job(fields(), self.host_fn()), 0)
-        self.assertEqual(self.seen[-1], {'CARGO_BUILD_JOBS': '4', 'RUST_TEST_THREADS': '4', 'NEXTEST_TEST_THREADS': None})
+        self.assertEqual(self.seen[-1], {'CARGO_BUILD_JOBS': '4', 'RUST_TEST_THREADS': '4', 'NEXTEST_TEST_THREADS': None, 'VITEST_MAX_WORKERS': '4'})
         da.release('job', self.path)
         for name in VARS:
             os.environ.pop(name, None)
