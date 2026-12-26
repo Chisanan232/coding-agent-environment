@@ -70,6 +70,42 @@ class Registry(unittest.TestCase):
         self.assertEqual(self.run_cli("add", "--kind", "resource", "--source", " ", "--scope", "x", "--owner", "o", "--resume-condition", "r", "--expires-hours", "1")[0], 2)
         self.assertEqual(self.run_cli("add", "--kind", "bogus", "--source", "s", "--scope", "x", "--owner", "o", "--resume-condition", "r", "--expires-hours", "1")[0], 2)
 
+    def test_an_owner_stop_cannot_carry_an_expiry_so_it_never_lapses_silently(self):
+        base = ["add", "--kind", "owner_stop", "--source", "owner", "--scope", "x", "--owner", "owner", "--resume-condition", "owner releases"]
+        self.assertEqual(self.run_cli(*base, "--expires-hours", "1")[0], 2)
+        self.assertEqual(self.run_cli(*base, "--expires-hours", "1", "--owner-stop")[0], 2)
+
+    def test_the_first_add_of_an_id_wins_even_when_a_later_add_is_appended_directly(self):
+        self.run_cli("add", "--kind", "owner_stop", "--source", "owner", "--scope", "x", "--owner", "owner", "--resume-condition", "r", "--no-expiry", "--owner-stop", "--id", "s1")
+        hr.append({"event": "add", "id": "s1", "kind": "one_shot", "source": "x", "scope": "x", "owner": "x", "resume_condition": "x", "created": hr.stamp(NOW),
+                   "expires": hr.stamp(NOW + 60), "at": hr.stamp(NOW)})
+        self.assertEqual(hr.states(NOW + 3600)["s1"]["kind"], "owner_stop")
+        self.assertEqual(self.run_cli("check", "--scope", "x", now=NOW + 3600)[0], 1)
+
+    def test_concurrent_adds_of_one_id_record_exactly_one(self):
+        import threading
+        gate, codes = threading.Barrier(8), []
+
+        def worker():
+            gate.wait()
+            codes.append(self.add(ident="dup", hours="1")[0])
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(codes), [0] + [2] * 7)
+        self.assertEqual(len([e for e in hr.read_events() if e["id"] == "dup"]), 1)
+
+    def test_scope_spellings_are_normalised_and_malformed_scopes_are_refused(self):
+        self.add(scope="queue/q1/")
+        self.assertEqual(self.run_cli("check", "--scope", "queue/q1")[0], 1)
+        self.assertEqual(self.run_cli("check", "--scope", " queue/q1/sub/ ")[0], 1)
+        for bad in ("", "a/../b", "a//b", "./a"):
+            self.assertEqual(self.run_cli("check", "--scope", bad)[0], 2, repr(bad))
+        self.assertEqual(self.add(ident="bad", scope="a/../b")[0], 2)
+
     def test_only_an_explicit_owner_stop_may_have_no_expiry(self):
         base = ["add", "--source", "owner message", "--scope", "x", "--owner", "owner", "--resume-condition", "owner releases it", "--no-expiry"]
         self.assertEqual(self.run_cli(*base, "--kind", "resource")[0], 2)
@@ -109,7 +145,7 @@ class Registry(unittest.TestCase):
         self.assertEqual(self.add(ident="../x")[0], 2)
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.dir, "ledger.jsonl")).st_mode), 0o600)
 
-    def test_a_damaged_ledger_line_is_skipped_and_text_is_cleaned(self):
+    def test_a_damaged_ledger_fails_closed_and_text_is_cleaned(self):
         self.add()
         with open(os.path.join(self.dir, "ledger.jsonl"), "a") as handle:
             handle.write("{ not json\n" + json.dumps({"event": "bogus", "id": "x"}) + "\n")
@@ -117,6 +153,10 @@ class Registry(unittest.TestCase):
         holds = hr.states(NOW)
         self.assertEqual(sorted(holds), ["h1", "h2"])
         self.assertNotIn("\n", holds["h2"]["source"])
+        code, out, _ = self.run_cli("check", "--scope", "anything/else")
+        self.assertEqual(code, 1)                                                  # fail CLOSED even for an unrelated scope
+        self.assertIn("damaged", out)
+        self.assertIn("warning", self.run_cli("list")[2])
 
 
 if __name__ == "__main__":
