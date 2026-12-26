@@ -40,6 +40,10 @@ PRESSURE_NORMAL, PRESSURE_WARN, PRESSURE_CRITICAL = 1, 2, 4          # kern.memo
 ENTER = {"swap_io_mib_s_heavy": 16.0, "swap_io_mib_s_light": 128.0,   # swapins + swapouts over the window
          "compressor_ratio_heavy": 0.35, "compressor_ratio_light": 0.50,  # compressor bytes / physical RAM
          "load_per_core_heavy": 4.0}
+# The 2026-12-26 M3 panic was a watchdog timeout with the compressor at "100% of segments limit" while only 38% of the page limit was used.
+# vm.compressor.segment.total / .limit are readable without root; a heavy job is refused before that fraction gets near the limit. The
+# thresholds are a judgement (the panic gives only the 100% point), not a measured knee; a gauge the host does not expose is no signal.
+SEGMENT_ENTER = {"heavy": 0.50, "light": 0.80}
 EXIT = {"swap_io_mib_s": 4.0, "compressor_ratio": 0.25, "load_per_core": 2.0}
 EXIT_SAMPLES = 3          # consecutive good checks needed to leave a heavy refusal
 # SPE-177. P1: only memory reasons latch the gate; a lane reason (lanes full, a second lane needing a quiet host) still refuses each
@@ -385,7 +389,9 @@ def take_sample(run=subprocess.run, now_fn=time.time, load_fn=os.getloadavg, cpu
         disk_free = disk_free_fn()
     except OSError:
         disk_free = None
-    return {"time": now_fn(), "mono": mono_fn(), "ram": sysctl_int("hw.memsize"), "pressure_level": sysctl_int("kern.memorystatus_vm_pressure_level"),
+    seg_total, seg_limit = sysctl_int("vm.compressor.segment.total"), sysctl_int("vm.compressor.segment.limit")
+    segment_fraction = seg_total / seg_limit if seg_total is not None and seg_limit else None
+    return {"time": now_fn(), "mono": mono_fn(), "segment_fraction": segment_fraction, "ram": sysctl_int("hw.memsize"), "pressure_level": sysctl_int("kern.memorystatus_vm_pressure_level"),
             "swap": parse_swapusage(_run([SYSCTL, "-n", "vm.swapusage"], run)), "vm": vm, "consumers": consumers,
             "load1": load1, "cpus": cpu_fn() or None, "disk_free": disk_free, "heavy_procs": heavy, "idle_procs": idle or [], "cpu_by_pid": cpus or {}, "active_pids": active_pids or [], "heavy_workloads": workloads}
 
@@ -438,6 +444,7 @@ def derive(s1, s2):
             d["idle_procs"].append(rec)
     d["heavy_workloads"] = _derive_workloads(s1, s2, before, d)
     d["consumers"] = s2.get("consumers")
+    d["segment_fraction"] = s2.get("segment_fraction")
     key = "mono" if s1.get("mono") is not None and s2.get("mono") is not None else "time"   # monotonic: a wall-clock step must not dilute the rate
     dt = (s2.get(key) or 0) - (s1.get(key) or 0)
     v1, v2 = s1.get("vm"), s2.get("vm")
@@ -579,6 +586,9 @@ def refusal_reasons(weight, m, stock_ok=False):
         unknown.append("compressor size unreadable")
     elif cr >= lim and not (weight == "heavy" and stock_waived(m, stock_ok)):
         r.append(f"compressor holds {cr:.0%} of RAM >= {lim:.0%}")
+    sf = m.get("segment_fraction")
+    if sf is not None and sf >= SEGMENT_ENTER[weight]:
+        r.append(f"compressor segments at {sf:.0%} of the kernel limit >= {SEGMENT_ENTER[weight]:.0%} (the 2026-12-26 panic was at 100%)")
     if weight == "heavy":
         lpc = m.get("load_per_core")
         if lpc is None:
