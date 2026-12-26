@@ -222,6 +222,40 @@ uncertainty are not packet items: decide, reuse the recorded decision, or invest
 
 Nothing here weakens a security, resource admission, review, merge or release requirement.
 
+### Owner-hold provenance (owner standing rule 2026-12-26, all dev sessions)
+
+Source: the owner's instruction of 2026-12-26 (about 14:00Z), relayed by the Command Center from ChatGPT at the owner's request; authoritative copy
+`~/.claude/fleet/owner-hold-rule.md`. This subsection is that rule, not a restatement of an agent summary.
+
+Before claiming OWNER_HOLD (or any "owner hold", "founder-held", "owner push hold"), locate and verify the original owner instruction:
+its source or reference (session transcript path, Jira comment id, memory file, CLAUDE.md section), its date, the exact action it
+prohibits or requires, its scope (product, repo, ticket, branch, PR, head as relevant), its duration or release condition, and any
+later superseding decision. Record it briefly with the next allowed action. Recheck on resume, handoff, changed scope and gate completion.
+
+These never create a permanent owner veto: agent summaries, stale memory, Jira relays without provenance, a prior turn's
+read-only or no-push scoping, policy checks, denied tools, queue waits, missing evidence, CI outages.
+
+Classify every blocker as exactly one of:
+
+1. ACTUAL_OWNER_HOLD: a verified original instruction, in scope, not released or superseded.
+2. MISSING_AUTHORIZATION: an action needs approval that was never given. It is not a hold, and the action stays blocked until approval is given; ask once, only when genuinely necessary.
+3. TECHNICAL_OR_POLICY_GATE: review, CI, merge gate, guard, push gate.
+4. RESOURCE_WAIT: admission, disk floor, queue.
+5. UNVERIFIED: evidence is missing. It grants no new authority and is not a veto.
+
+Resolve against the original instructions and the standing authorization. A verified hold stays until its recorded duration or release condition is met, or its original record or a later owner-authored decision, located
+with source and date, shows release or supersession; agent summaries, agent-produced records and agent judgement never release or downgrade it. A claim the located original record contradicts (a prior turn's read-only
+scoping that the record states was never a hold, an agent summary the record contradicts) is a confirmed mislabel: reclassify it to a non-hold class and
+correct it, and any stale handoff, with a trace that quotes the record (Jira, memory note, handoff text). A claim with no locatable record, or only a record silent on it (a relay
+without provenance, stale memory), is UNVERIFIED: it is no veto and grants no new authority, so already-authorized work resumes through the normal gates
+and anything that needs approval stays blocked until approved. "Already authorized" means authorized by a located instruction or the standing
+contract and not prohibited by any located instruction: an unlocated claim neither authorizes nor blocks an action, and actions outside the standing
+contract (release, deploy, paid GitHub, new access or credentials) stay MISSING_AUTHORIZATION. Record the sources searched either way. Resume already-authorized work immediately through the normal push, PR, review and exact-head merge
+gates. Preserve real holds and mandatory checks; isolate only the affected step and continue the next independent release task; ask
+once only when genuinely necessary. Phase done, watchers, queue release or idle are never proof of release readiness: check results
+and exit codes, wake missed completions, avoid duplicate jobs. Unchanged limits: no paid GitHub, release, production, live billing,
+new access or credentials, permission or trust broadening, or bypass of a mandatory check; the resource guard stays enforced.
+
 ## Resource and data safety
 
 Preserve active or ambiguously owned worktrees, branches, background processes,
