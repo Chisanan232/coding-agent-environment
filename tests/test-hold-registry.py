@@ -130,6 +130,13 @@ class Registry(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("unreadable scope", out)
 
+    def test_normalisation_is_idempotent_so_a_stored_scope_matches_what_was_checked(self):
+        for bad in ("x /", "* /", "/ /", "a/ b", "a /b"):
+            self.assertEqual(self.add(ident="i", scope=bad)[0], 2, repr(bad))
+        self.assertEqual(self.add(ident="ok", scope="  a/b/ ")[0], 0)
+        stored = json.loads(self.run_cli("list")[1].splitlines()[0])["scope"]
+        self.assertEqual((stored, hr.normalise_scope(stored)), ("a/b", "a/b"))
+
     def test_only_an_explicit_owner_stop_may_have_no_expiry(self):
         base = ["add", "--source", "owner message", "--scope", "x", "--owner", "owner", "--resume-condition", "owner releases it", "--no-expiry"]
         self.assertEqual(self.run_cli(*base, "--kind", "resource")[0], 2)
