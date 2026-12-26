@@ -27,8 +27,13 @@ def load(name, file):
     return mod
 
 
+OFFLINE = "offline example only: no run of this shape was observed here"
+
+
 def shapes(scratch):
-    """(name, class, declared GiB or None, representative argv or None, explicit route, note). `scratch` holds throwaway script fixtures (never executed)."""
+    """(name, class or None, declared GiB or None, representative argv or None, explicit route, note, evidence). `scratch` holds throwaway script fixtures (never executed).
+    The class is the one docs/RESOURCE-ADMISSION.md assigns to the shape (a `--workspace` or selector-less cargo step is build-workspace, a `-p crate` step is
+    build-crate). A shape with no recognised class is None: it is never defaulted to `light`, and no charge is claimed for it."""
     def script(name, text):
         path = os.path.join(scratch, name)
         with open(path, "w") as handle:
@@ -37,27 +42,35 @@ def shapes(scratch):
     plain = script("plain.sh", "cargo test --workspace\ncargo clippy --workspace\n")
     withvar = script("withvar.sh", 'T="$CARGO_TARGET_DIR"\ncargo test -p "$1"\n')
     return [
-        ("cargo build/test/clippy/doc/nextest (direct)", "build-crate", None, ["cargo", "test", "--workspace"], None, ""),
-        ("cargo, workspace-wide build", "build-workspace", None, ["cargo", "build", "--workspace"], None, ""),
-        ("cargo behind env/time/nohup/rtk", "build-crate", None, ["rtk", "cargo", "doc", "--no-deps"], None, ""),
-        ("cargo with RUSTFLAGS/RUSTDOCFLAGS/CARGO_* assignment", "build-crate", None, ["env", "RUSTDOCFLAGS=-D warnings", "cargo", "doc"],
-         "hdd_route.py reserve + heavy-run --external-proof P --external-enrolment E --cargo-target-dir T (the exported CARGO_TARGET_DIR is honoured by cargo)", "default routing refuses a compiler or cargo environment assignment"),
-        ("cargo with its own --target-dir/CARGO_TARGET_DIR", "build-crate", None, ["cargo", "build", "--target-dir", "/x"], None,
-         "refused by design: the command picks its own target, so routing cannot know where it writes"),
-        ("shell script of plain cargo lines", "build-crate", None, ["bash", plain], None, ""),
+        ("cargo build/test/clippy/doc/nextest -p crate (direct)", "build-crate", None, ["cargo", "test", "-p", "demo"], None, "", OFFLINE),
+        ("cargo test/clippy --workspace (direct)", "build-workspace", None, ["cargo", "clippy", "--workspace"], None, "", OFFLINE),
+        ("cargo behind env/time/nohup/rtk", "build-crate", None, ["rtk", "cargo", "doc", "-p", "demo", "--no-deps"], None, "", OFFLINE),
+        ("cargo with RUSTFLAGS/RUSTDOCFLAGS/CARGO_* assignment", "build-crate", None, ["env", "RUSTDOCFLAGS=-D warnings", "cargo", "doc", "-p", "demo"],
+         "hdd_route.py reserve + heavy-run --class build-crate --external-proof P --external-enrolment E --cargo-target-dir T (the exported CARGO_TARGET_DIR is honoured by cargo)",
+         "default routing refuses a compiler or cargo environment assignment", OFFLINE),
+        ("cargo with its own --target-dir/CARGO_TARGET_DIR", "build-crate", None, ["cargo", "build", "-p", "demo", "--target-dir", "/x"], None,
+         "refused by design: the command picks its own target, so routing cannot know where it writes", OFFLINE),
+        ("shell script of plain cargo lines (workspace-wide)", "build-workspace", None, ["bash", plain], None,
+         "a script whose text builds or tests with --workspace may not be declared build-crate", OFFLINE),
         ("shell script with $VAR, pipes or redirects", "build-crate", None, ["bash", withvar],
-         "hdd_route.py reserve + heavy-run --external-proof P --external-enrolment E --cargo-target-dir T", "default routing refuses a word the shell could expand; the explicit route works when the script builds into the exported target"),
+         "hdd_route.py reserve + heavy-run --class build-crate --external-proof P --external-enrolment E --cargo-target-dir T",
+         "default routing refuses a word the shell could expand; the explicit route works when the script builds into the exported target", OFFLINE),
         ("python wrapper: owner-merge-local-ci.py record", "build-crate", None, ["python3", "owner-merge-local-ci.py", "record"],
-         "hdd_route.py reserve --target <targets>/<owner>_<repo>-pr<N>-<head12>/target + heavy-run --external-proof P --external-enrolment E --cargo-target-dir T + record --cargo-target-dir (needs a checkout that has #445/#448)",
-         "the recorder forces <worktree>/target unless --cargo-target-dir is given; evidence needs a per-repo/PR/head directory"),
+         "hdd_route.py reserve --target <targets>/<owner>_<repo>-pr<N>-<head12>/target + heavy-run --class build-crate --external-proof P --external-enrolment E --cargo-target-dir T + record --cargo-target-dir (needs a checkout that has #445/#448)",
+         "the recorder forces <worktree>/target unless --cargo-target-dir is given; evidence needs a per-repo/PR/head directory; the wrapper must declare the class explicitly (LocalAgent #188 needed --class build-crate)",
+         "owner-reported for the LocalAgent #188 wrapper (--class build-crate was required); not re-run here"),
         ("git push with a lefthook pre-push cargo doc (resource-lock wrapper)", "build-workspace", None, ["git", "push", "origin", "HEAD"],
-         "hdd_route.py reserve + heavy-run --external-proof P --external-enrolment E --cargo-target-dir T (git, lefthook and the wrapper pass the exported CARGO_TARGET_DIR through to cargo)", "reported working by the AASM session for two pushes (not re-verified here)"),
-        ("la-cargo (Local Agent)", "build-crate", None, None, "la-cargo routes eligible builds itself (opt out with LA_CARGO_EXTERNAL=off)", "uses the same shared adapter"),
-        ("Cargo job declaring more than the class default", "build-crate", 20, ["cargo", "test"], None, "the part of an explicit estimate above the class default stays internal"),
-        ("Node / pnpm / npm install, build or cache (node_modules, .next, dist, store)", "light", None, None, None,
-         "NOT_SUPPORTED: only Cargo target output is routable today; these keep their full internal charge (rebuildable, but no tooling reserves or verifies them)"),
-        ("Python venv / pip / uv cache", "light", None, None, None, "NOT_SUPPORTED: same reason; reclaim is the separate lifecycle tooling"),
-        ("Docker image/layer/volume use", "container-suite", None, None, None, "NOT_SUPPORTED: Docker data lives in its VM disk; never routed or pruned here"),
+         "hdd_route.py reserve + heavy-run --class build-workspace --external-proof P --external-enrolment E --cargo-target-dir T (git, lefthook and the wrapper pass the exported CARGO_TARGET_DIR through to cargo)",
+         "", "reported working by the AASM session for two pushes; not re-verified here"),
+        ("la-cargo (Local Agent)", "build-crate", None, None, "la-cargo routes eligible builds itself (opt out with LA_CARGO_EXTERNAL=off)", "uses the same shared adapter", OFFLINE),
+        ("Cargo job declaring more than the class default", "build-crate", 20, ["cargo", "test", "-p", "demo"], None,
+         "the part of an explicit estimate above the class default stays internal", OFFLINE),
+        ("Node / pnpm / npm install or cache (node_modules, .next, dist, store)", None, None, None, None,
+         "NOT_SUPPORTED: only Cargo target output is routable today, and an install or cache step has no recognised class (npm/pnpm test or build is a documented build-crate native gate, not an install); "
+         "the caller declares its class, it is never defaulted to light, and no charge is claimed here", OFFLINE),
+        ("Python venv / pip / uv cache", None, None, None, None,
+         "NOT_SUPPORTED: same reason; an unrecognised step is declared by the caller, never defaulted to light; reclaim is the separate lifecycle tooling", OFFLINE),
+        ("Docker image/layer/volume use", "container-suite", None, None, None, "NOT_SUPPORTED: Docker data lives in its VM disk; never routed or pruned here", OFFLINE),
     ]
 
 
@@ -65,10 +78,11 @@ def rows():
     ed, da = load("external_default_inv", "external_default.py"), load("disk_admission_inv", "disk-admission.py")
     scratch = tempfile.mkdtemp(prefix="build-entry-inventory-")
     out = []
-    for name, cls, declared, argv, explicit, note in shapes(scratch):
-        default_gib = int(da.WORKLOAD_CLASSES[cls].get("disk_gib", 0))
+    for name, cls, declared, argv, explicit, note, evidence in shapes(scratch):
+        classified = cls is not None
+        default_gib = int(da.WORKLOAD_CLASSES[cls].get("disk_gib", 0)) if classified else None
         declared_gib = declared if declared is not None else default_gib
-        cargo_class = cls in ed.OFFERED_RESIDUAL_GIB
+        cargo_class = classified and cls in ed.OFFERED_RESIDUAL_GIB
         if argv is None:
             default, why = ("not applicable", None)
         else:
@@ -80,7 +94,7 @@ def rows():
         # a routed charge is shown only where routing applies (default selection, la-cargo's own routing, or the explicit route); a refused shape keeps its full charge
         routed = ed.internal_charge(cls, declared_gib * ed.GIB, da) / ed.GIB if cargo_class and status in ("SELECTED", "SELECTED_BY_LA_CARGO", "EXPLICIT_ROUTE") else None
         out.append({"entry": name, "class": cls, "declared_gib": declared_gib, "default_routing": default, "why": why, "status": status, "explicit_route": explicit,
-                    "internal_gib_unrouted": declared_gib, "internal_gib_routed": routed, "note": note})
+                    "internal_gib_unrouted": declared_gib, "internal_gib_routed": routed, "note": note, "evidence": evidence})
     return out
 
 
@@ -93,9 +107,10 @@ def main(argv=None):
         print(json.dumps(data, indent=1, sort_keys=True))
         return 0
     for row in data:
-        charge = "%s -> %s GiB internal" % (row["internal_gib_unrouted"], "%g" % row["internal_gib_routed"] if row["internal_gib_routed"] is not None else "unchanged")
-        print("%-22s %-14s %s | %s" % (row["status"], row["class"], row["entry"], charge))
-        for label, key in (("default", "why"), ("explicit", "explicit_route"), ("note", "note")):
+        charge = ("%s -> %s GiB internal" % (row["internal_gib_unrouted"], "%g" % row["internal_gib_routed"] if row["internal_gib_routed"] is not None else "unchanged")
+                  if row["class"] is not None else "no recognised class: no charge claimed")
+        print("%-22s %-14s %s | %s" % (row["status"], row["class"] or "undeclared", row["entry"], charge))
+        for label, key in (("default", "why"), ("explicit", "explicit_route"), ("note", "note"), ("evidence", "evidence")):
             if row[key]:
                 print("%24s%s: %s" % ("", label, row[key]))
     return 0
