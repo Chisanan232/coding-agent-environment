@@ -176,6 +176,7 @@ jobs:
           python3 tests/test-hook-rollout.py
           python3 tests/test-owner-merge-gate.py
           python3 tests/test-owner-merge-gate-local.py
+          python3 tests/test-shipped-settings-merge-contract.py
           python3 tests/test-owner-merge-local-ci.py
           python3 tests/test-engineering-constitution.py
           python3 tests/test-constitution-behavior-matrix.py
