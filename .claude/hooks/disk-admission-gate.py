@@ -49,6 +49,10 @@ import subprocess
 import sys
 
 OPERATORS = {';', '&&', '||', '|', '&', '(', ')', '|&', ';;', '\n'}
+# shlex punctuation mode returns a run such as `&|` (zsh disown-background) as one token; only these are plain redirects, any other
+# punctuation-only token is treated as a command separator so the command after it is classified on its own.
+PUNCTUATION = frozenset(';&|()<>')
+REDIRECT_TOKENS = {'>', '>>', '>|', '&>', '&>>', '>&', '<&', '<>', '<', '<<', '<<<'}
 WRAPPERS = {'env', 'time', 'command', 'nohup', 'nice', 'exec', 'rtk', 'sudo', 'timeout', 'watch'}
 # Wrapper options that consume the next token.
 WRAPPER_VALUE_OPTIONS = {
@@ -105,7 +109,7 @@ def _normalize(command):
             else:
                 out.append(char + following)
             index += 1
-        elif char == '#' and (not out or out[-1] in ' \t\n;&|(){}'):
+        elif char == '#' and (not out or out[-1] in ' \t\n;&|()'):
             while index < len(command) and command[index] != '\n':
                 index += 1
             continue
@@ -146,7 +150,7 @@ def split_commands(command):
     lexer.commenters = ''
     commands, current = [], []
     for token in lexer:
-        if token in OPERATORS:
+        if token in OPERATORS or (token and set(token) <= PUNCTUATION and token not in REDIRECT_TOKENS):
             if current:
                 commands.append(current)
             current = []
@@ -574,6 +578,18 @@ TAMPER_NOTE = ('command appears to modify the disk-admission state directory (mo
 READ_ONLY = {'cat', 'ls', 'head', 'tail', 'grep', 'egrep', 'fgrep', 'wc', 'stat', 'jq', 'diff', 'cmp', 'shasum',
              'sha256sum', 'md5', 'md5sum', 'strings', 'cut', 'tr', 'du', 'df', 'realpath', 'readlink', 'basename',
              'dirname', 'echo', 'printf', 'true', 'false', ':', 'test', '[', 'pwd'}
+# Dump/print programs with no option that writes or runs a file (xxd, plutil and file are argument-checked in _read_only).
+DUMP_ONLY = {'od', 'hexdump', 'nl'}
+# These take positional OUT files or flags that write, so their token count must equal their word count: no argument may contain
+# anything the shell expands into other words ($, backtick, {a,b}, globs, zsh ^ # ! and a mid-word ~). A leading `~` and quotes expand to one word.
+NEW_READERS = {'xxd', 'plutil', 'file'}
+EXPANDS = re.compile(r'[$`{}*?\[\]^!#]')
+
+
+def _expands(argument):
+    """Could the shell turn this one token into other words? `~` only expands at the start of a word; anywhere else it is a zsh extended-glob operator."""
+    return EXPANDS.search(argument) is not None or '~' in argument[1:]
+XXD_DUMP_FLAGS = {'-p', '-b', '-u', '-i', '-E', '-plain', '-bits', '-include', '-ps', '-postscript'}
 FIND_WRITES = ('-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprint0', '-fprintf', '-fls')
 # Programs that change what later commands act on (cwd) or run what they are fed: suspect anywhere on the line.
 CWD_CHANGERS = {'cd', 'pushd', 'popd', 'chdir', 'xargs', 'parallel', 'source', '.', 'builtin'}
@@ -587,7 +603,7 @@ SAFE_SINKS = re.compile(r'\A(/dev/(null|stdout|stderr)|(/private)?/tmp/[^\s]*|/v
 def _redirects_ok(tokens, needles):
     """Every output redirect is a descriptor duplication or a normalized path in a scratch area."""
     for index, token in enumerate(tokens):
-        if token.startswith(('>', '&>')) or token == '<>':
+        if token.startswith(('>', '&>')) or token in ('<>', '<&'):
             target = tokens[index + 1] if index + 1 < len(tokens) else '$'
             if token in ('>&', '<&') and FD_DUP.match(target):
                 continue
@@ -607,12 +623,28 @@ def _read_only(tokens, words, needles):
     if program == 'find':
         return not any(a.startswith(FIND_WRITES) for a in arguments)
     if program == 'sed':
-        # Only a plain substitution: no -i, no -f, no w/e flags or commands that write or run something.
+        # Only a plain substitution or a line print (`-n 1,3p`): no -i, no -f, no w/e flags or commands that write or run something.
+        # shlex removes the quotes, so `'$p'` and an unquoted `$p` look alike and the shell may rewrite the latter into `1p;w FILE`, and a
+        # brace or glob can add a `-i` after the script: any expansion character in a sed argument makes the line suspect.
         flags = [a for a in arguments if a.startswith('-')]
         rest = [a for a in arguments if not a.startswith('-')]
-        return bool(rest) and all(f in ('-n', '-E', '-r') for f in flags) and \
-            re.fullmatch(r's/[^/\\]*/[^/\\]*/[gpiI0-9]*', rest[0]) is not None
-    return program in READ_ONLY
+        return bool(rest) and not any(_expands(a) or '\n' in a or '\r' in a for a in arguments) and all(f in ('-n', '-E', '-r') for f in flags) and \
+            (re.fullmatch(r's/[^/\\]*/[^/\\]*/[gpiI0-9]*', rest[0]) is not None
+             or re.fullmatch(r'\d+(,\d+)?p', rest[0]) is not None)
+    flags = [a for a in arguments if a.startswith('-')]
+    files = [a for a in arguments if not a.startswith('-')]
+    if program in NEW_READERS and any(_expands(a) for a in arguments):
+        return False    # an expansion can add flags or files (`xxd $A$B`, `xxd {IN,OUT}`, `xxd DIR/*.jsonl` -> `xxd IN OUT`); the count below is of literal tokens
+    if program == 'xxd':
+        # `xxd -r` rebuilds a binary file and `xxd IN OUT` writes OUT: only a dump of one file with no value-taking or reverse flag.
+        return len(files) <= 1 and all(f in XXD_DUMP_FLAGS for f in flags)
+    if program == 'plutil':
+        return flags == ['-p'] and len(files) == 1      # -convert/-replace/-insert/-remove/-extract and -o all write
+    if program == 'file':
+        # -C compiles and writes a magic.mgc, -m names the magic file: refuse any short cluster with C or m and any prefix of the long forms
+        return not any((f.startswith('--') and ('--compile'.startswith(f) or '--magic-file'.startswith(f)))
+                       or (not f.startswith('--') and ('C' in f or 'm' in f)) for f in flags)
+    return program in READ_ONLY | DUMP_ONLY
 
 
 def _mentions(command, needles):
