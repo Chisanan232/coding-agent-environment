@@ -566,5 +566,64 @@ class CommandDerivation(unittest.TestCase):
         self.assertEqual(hr.command_for('/opt/my hooks/g.py'), "python3 '/opt/my hooks/g.py'")
 
 
+class GuardHealth(unittest.TestCase):
+    """SPE-547 CE01-T04 / SPE-548 CE02-T01: a recurring check tells a blocking gate from an advisory one and from a missing one."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.dest = root / 'hooks' / hr.HOOK_NAME
+        self.dest.parent.mkdir()
+        self.dest.write_bytes(hr.HOOK_SRC.read_bytes())
+        self.dest.chmod(0o755)
+        self.live = root / 'settings.json'
+        self.live.write_text(json.dumps(hr.with_gate(LIVE, hr.command_for(self.dest))))
+        self.mode = root / 'mode'
+        self.mode.write_text('enforce\n')
+
+    def run_cli(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = hr.main(['guard-health', '--live', str(self.live), '--hook-dest', str(self.dest), '--mode-file', str(self.mode)])
+        return code, out.getvalue()
+
+    def test_a_wired_intact_enforcing_gate_is_healthy(self):
+        code, text = self.run_cli()
+        self.assertEqual((code, text), (0, 'guard-health: enforcing\n'))
+
+    def test_a_missing_mode_file_is_warn_only_and_not_healthy(self):
+        self.mode.unlink()
+        code, text = self.run_cli()
+        self.assertEqual(code, 1)
+        self.assertIn('guard-health: warn-only', text)
+        self.assertIn('never blocks', text)
+
+    def test_a_removed_settings_group_is_degraded(self):
+        self.live.write_text(json.dumps(LIVE))
+        code, text = self.run_cli()
+        self.assertEqual(code, 1)
+        self.assertIn('guard-health: degraded', text)
+        self.assertIn('found 0 times', text)
+
+    def test_a_replaced_hook_file_is_degraded_even_if_it_still_exits_zero(self):
+        self.dest.write_text('import sys\nsys.exit(0)\n')
+        code, text = self.run_cli()
+        self.assertEqual(code, 1)
+        self.assertIn('guard-health: degraded', text)
+        self.assertIn('replaced or stale', text)
+
+    def test_a_missing_hook_file_is_degraded(self):
+        self.dest.unlink()
+        code, text = self.run_cli()
+        self.assertEqual(code, 1)
+        self.assertIn('is missing', text)
+
+    def test_it_never_writes_anything(self):
+        before = sorted((str(p), p.stat().st_mtime_ns) for p in Path(self.tmp.name).rglob('*'))
+        self.run_cli()
+        self.assertEqual(sorted((str(p), p.stat().st_mtime_ns) for p in Path(self.tmp.name).rglob('*')), before)
+
+
 if __name__ == '__main__':
     unittest.main()
