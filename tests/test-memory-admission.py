@@ -132,7 +132,7 @@ class CompressorSegments(unittest.TestCase):
         self.assertEqual(ma.derive(s, s)["segment_fraction"], s["segment_fraction"])
 
     def test_unreadable_or_zero_limit_is_none_not_a_refusal(self):
-        for total, limit in (("", "5"), ("3", ""), ("3", "0")):
+        for total, limit in (("", "5"), ("3", ""), ("3", "0"), ("-3", "5"), ("3", "-5")):
             def run(cmd, total=total, limit=limit, **kw):
                 out = {"sysctl": {"vm.compressor.segment.total": total, "vm.compressor.segment.limit": limit}.get(cmd[-1], ""), "ps": "", "vm_stat": ""}[os.path.basename(cmd[0])]
                 return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")

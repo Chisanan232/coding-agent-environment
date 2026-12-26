@@ -390,7 +390,7 @@ def take_sample(run=subprocess.run, now_fn=time.time, load_fn=os.getloadavg, cpu
     except OSError:
         disk_free = None
     seg_total, seg_limit = sysctl_int("vm.compressor.segment.total"), sysctl_int("vm.compressor.segment.limit")
-    segment_fraction = seg_total / seg_limit if seg_total is not None and seg_limit else None
+    segment_fraction = seg_total / seg_limit if seg_total is not None and seg_total >= 0 and seg_limit and seg_limit > 0 else None
     return {"time": now_fn(), "mono": mono_fn(), "segment_fraction": segment_fraction, "ram": sysctl_int("hw.memsize"), "pressure_level": sysctl_int("kern.memorystatus_vm_pressure_level"),
             "swap": parse_swapusage(_run([SYSCTL, "-n", "vm.swapusage"], run)), "vm": vm, "consumers": consumers,
             "load1": load1, "cpus": cpu_fn() or None, "disk_free": disk_free, "heavy_procs": heavy, "idle_procs": idle or [], "cpu_by_pid": cpus or {}, "active_pids": active_pids or [], "heavy_workloads": workloads}
