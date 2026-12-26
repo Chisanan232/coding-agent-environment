@@ -6,6 +6,7 @@ Modes (nothing is written except by `apply` and `rollback`):
   apply     back up, install the hook file, add ONE PreToolUse(Bash) group; needs both expected hashes
   verify    check the live install: hook present once, file hash, mode file state, no deny added
   rollback  restore the files saved by `apply` from its receipt, hash-exact
+  guard-health  read-only: `enforcing` (exit 0), `warn-only` or `degraded` (exit 1), with the reasons; for a recurring check
 
 Staged rollout: the installed hook starts in WARN (an absent mode file is warn).
 `apply` refuses when the mode file already says `enforce` unless --allow-enforce
@@ -163,7 +164,7 @@ def dest_problem(value):
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('mode', choices=['plan', 'apply', 'verify', 'rollback'])
+    parser.add_argument('mode', choices=['plan', 'apply', 'verify', 'rollback', 'guard-health'])
     parser.add_argument('--live', default=str(LIVE))
     parser.add_argument('--hook-src', default=str(HOOK_SRC))
     parser.add_argument('--hook-dest', default=str(HOOK_DEST))
@@ -398,6 +399,45 @@ def verify(args):
     return 1 if problems else 0
 
 
+def guard_health_state(live_p, dest, expected_sha, mode_file):
+    """(state, reasons). `degraded`: the hook is missing, replaced or not wired, so nothing can block. `warn-only`: wired and intact but the
+    mode file is not `enforce` (an absent file is warn), so the gate only advises. `enforcing`: wired, intact, mode enforce."""
+    reasons = []
+    try:
+        live = load_settings(Path(live_p))[2]
+    except SettingsError as exc:
+        return 'degraded', ['settings unreadable: %s' % exc]
+    found = gate_entries(live)
+    if len(found) != 1:
+        reasons.append('PreToolUse gate hook found %d times in settings, expected exactly once' % len(found))
+    elif gate_state(live, command_for(dest)) != 'installed':
+        reasons.append('the gate entry in settings is not the canonical PreToolUse Bash group')
+    dest = Path(dest)
+    if redirected(dest):
+        reasons.append('hook destination is redirected by a symlink')
+    elif not dest.exists():
+        reasons.append('hook file %s is missing' % dest)
+    elif rollout.sha(dest) != expected_sha:
+        reasons.append('hook file differs from the expected revision (replaced or stale)')
+    elif not os.access(dest, os.X_OK):
+        reasons.append('hook file is not executable')
+    if reasons:
+        return 'degraded', reasons
+    mode = mode_state(Path(mode_file))
+    if mode == 'enforce':
+        return 'enforcing', []
+    return 'warn-only', ['mode file is %s: the gate warns but never blocks' % mode]
+
+
+def guard_health(args):
+    expected = args.expect_hook_sha or rollout.sha(args.hook_src)
+    state, reasons = guard_health_state(args.live, args.hook_dest, expected, args.mode_file)
+    print('guard-health: %s' % state)
+    for reason in reasons:
+        print('  - %s' % reason)
+    return 0 if state == 'enforcing' else 1
+
+
 def rollback(args):
     if not args.receipt:
         print('rollback needs --receipt')
@@ -446,7 +486,7 @@ def rollback(args):
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    handlers = {'plan': plan, 'apply': apply, 'verify': verify, 'rollback': rollback}
+    handlers = {'plan': plan, 'apply': apply, 'verify': verify, 'rollback': rollback, 'guard-health': guard_health}
     problem = dest_problem(args.hook_dest) if args.mode != 'rollback' else None
     if problem:
         print('REFUSING: %s' % problem)
