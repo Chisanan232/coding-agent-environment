@@ -50,7 +50,9 @@ CARGO_HEAVY = {"build", "b", "test", "t", "nextest", "clippy", "check", "c", "be
 DOCKER_LIGHT = {"ps", "inspect", "version", "info", "logs", "images", "ls", "stats", "port"}   # only as the FIRST argument, no global flag before
 DOCKER_BINARIES = {"docker", "podman", "nerdctl", "docker-compose", "podman-compose"}
 NATIVE_GATE = {"pytest", "py.test", "mypy", "pyright", "tox", "nox", "pip-audit", "pip_audit", "coverage", "tsc", "vitest", "jest", "mvn", "gradle", "gradlew"}
-NODE_HEAVY = {"test", "build", "ci", "install", "i", "e2e", "typecheck", "compile"}
+NODE_HEAVY = {"test", "build", "ci", "install", "i", "e2e", "typecheck", "compile", "vitest", "jest", "tsc"}
+# Playwright is left out on purpose: its browser processes are not measured (docs/RESOURCE-ADMISSION.md), so it stays "declare the class yourself".
+NPX_TOOLS = {"vitest", "jest", "tsc"}   # `npx|npm exec TOOL ...` with the tool as the FIRST argument; any flag before it (--package=evil) can change what runs
 GO_HEAVY = {"build", "test", "vet", "install"}
 MAKE_HEAVY = {"test", "build", "all", "check", "ci", "docker"}
 GIT_LIGHT = {"status", "diff", "log", "show", "rev-parse", "ls-files", "describe", "blame", "cat-file", "rev-list", "for-each-ref"}
@@ -366,6 +368,15 @@ def _classify_core(tokens, notes, trust_file, depth):
         return _mypy(args)
     if base in NATIVE_GATE:
         return _result(BUILD_CRATE, f"{base} is a native test/type gate (no docker, no cargo target)")
+    if base == "npx":
+        return _result(BUILD_CRATE, f"npx {args[0]} is a native test/type gate") if args and args[0] in NPX_TOOLS else _unknown("npx runs a package this table does not name first")
+    if base in ("npm", "pnpm", "yarn", "bun"):
+        lead = args[:next((i for i, t in enumerate(args) if not t.startswith("-")), len(args))]
+        if any("=" in t for t in lead):   # `npm --package=evil exec vitest`: a glued flag before the subcommand can change which package runs
+            return _unknown(f"{base} has a --name=value flag before its subcommand")
+    if base in ("npm", "pnpm", "yarn", "bun") and args[:1] in (["exec"], ["dlx"], ["x"]):
+        rest = args[1:][1:] if args[1:2] == ["--"] else args[1:]
+        return _result(BUILD_CRATE, f"{base} {args[0]} {rest[0]} is a native test/type gate") if rest and rest[0] in NPX_TOOLS else _unknown(f"{base} {args[0]} runs a package this table does not name first")
     if base in ("npm", "pnpm", "yarn", "bun"):
         sub = next((a for a in args if not a.startswith("-") and a not in ("run", "exec")), "")
         return _result(BUILD_CRATE, f"{base} {sub} is a native build/test") if sub in NODE_HEAVY else _unknown(f"{base} {sub or '(none)'} is not in the table")
