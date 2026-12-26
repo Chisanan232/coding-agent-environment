@@ -70,7 +70,7 @@ CAUSE_TEXT = {"disk-floor": "disk below floor", "memory-pressure": "memory press
               "signin-recovered": "Claude Code sign-in recovered",
               # Closing notice of an admission incident the monitor already raised (SPE-188): spool kind `recovered`, same incident_ref as its opened/escalated notices.
               "incident-resolved": "incident resolved"}
-RECOVERY_TEXT = {"none": "none tried", "advance-tried": "queue advance tried", "recovery-exhausted": "recovery exhausted", "observe-only": "observe only",
+RECOVERY_TEXT = {"none": "none tried", "advance-tried": "queue advance tried", "advance-failed": "queue advance failed", "recovery-exhausted": "recovery exhausted", "observe-only": "observe only",
                  "lapsed": "grant lapsed", "wait-expiry-near": "wait expiry near", "wrapper-terminated": "wrapper terminated",
                  "grant-cancelled": "grant cancelled", "termination-failed": "termination failed",
                  "no-auto-recovery": "no automatic recovery", "remote-control-only": "remote control only", "sessions-resumed": "sessions resumed",
