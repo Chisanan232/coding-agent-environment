@@ -57,8 +57,10 @@ def read_ledger(directory=None):
     try:
         with open(path) as handle:
             lines = handle.read().splitlines()
-    except OSError:
+    except FileNotFoundError:
         return [], 0
+    except OSError:
+        return [], 1   # the ledger exists but cannot be read: counted as damaged, so check fails closed
     events, damaged = [], 0
     for line in lines:
         try:
@@ -101,9 +103,11 @@ def normalise_scope(scope):
     if scope == "*":
         return scope
     scope = scope.rstrip("/")
-    if not scope or TEXT_BAD.search(scope) or any(part in ("", "..", ".") for part in scope.split("/")):
+    lead = "/" if scope.startswith("/") else ""
+    body = scope[1:] if lead else scope
+    if not body or TEXT_BAD.search(scope) or any(part in ("", "..", ".") for part in body.split("/")):
         return None
-    return posixpath.normpath(scope)
+    return lead + posixpath.normpath(body)
 
 
 def covers(hold_scope, scope):
