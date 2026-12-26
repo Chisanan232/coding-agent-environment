@@ -65,6 +65,15 @@ class Classifier(unittest.TestCase):
         for argv in (('gh', 'pr', 'view', '3'), ('git', 'status'), ('git', '-C', '/x', 'diff', '--stat'), ('ruff', 'check', '.'), ('jq', '.', 'x'), ('claude', '--help')):
             self.assertEqual(self.kind(*argv)[0], 'light', argv)
 
+    def test_node_test_runners_are_heavy_however_they_are_launched(self):
+        for argv in (('pnpm', 'vitest', 'run'), ('pnpm', 'exec', 'vitest'), ('pnpm', 'exec', 'playwright', 'test'), ('npm', 'run', 'jest'),
+                     ('npx', 'playwright', 'test'), ('npx', 'vitest', 'run'), ('npx', 'tsc', '--noEmit')):
+            self.assertEqual(self.kind(*argv), ('heavy', 'build-crate'), argv)
+
+    def test_npx_of_an_unnamed_package_or_with_a_leading_flag_is_unknown(self):
+        for argv in (('npx', 'some-package'), ('npx', '-p', 'evil', 'vitest'), ('npx',)):
+            self.assertEqual(self.kind(*argv)[0], 'unknown', argv)
+
     def test_an_unrecognised_step_is_unknown_never_light(self):
         for argv in (('./mystery.sh',), ('bash', '-c', 'x'), ('pre-commit', 'run'), ('cargo', 'frobnicate'), ()):
             self.assertEqual(self.kind(*argv)[0], 'unknown', argv)
