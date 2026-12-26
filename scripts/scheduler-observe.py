@@ -187,8 +187,9 @@ def parse_started(value):
 
 def observe_reclaim_marker(directory, now=None):
     """State of the newest *readable* target-reclaim authorization marker (its own deadline, read-only): none | valid | expiring | expired, plus how many
-    marker files cannot be read (corrupt or unsafe). An unreadable file never replaces a readable marker's state. Only the id, the state and the count
-    are kept, so an unchanged situation never repeats."""
+    marker files that cannot be read or ranked (corrupt, unsafe, or a `started` that is not a real UTC timestamp). An unreadable or unrankable file never
+    replaces a rankable marker's state; `apply` only needs a truthy `started`, so when no marker can be ranked the first one `apply` could still honor
+    (its deadline state is real) is reported instead of hiding it. Only the id, the state and the count are kept, so an unchanged situation never repeats."""
     import time
     lib = _reclaim_lib()
     directory = str(directory)
@@ -196,7 +197,7 @@ def observe_reclaim_marker(directory, now=None):
         names = sorted(n for n in os.listdir(directory) if n.startswith("target-reclaim-consumed-") and n.endswith(".json"))
     except OSError:
         return {"id": "", "state": "none", "unreadable": 0}
-    newest, unreadable = None, 0
+    newest, unrankable, unreadable = None, None, 0
     for name in names:
         ident = name[len("target-reclaim-consumed-"):-len(".json")]
         try:
@@ -217,9 +218,13 @@ def observe_reclaim_marker(directory, now=None):
         key = parse_started(info.get("started"))
         if key is None:
             unreadable += 1                                # `apply` only needs a truthy `started`; one that is not a complete real timestamp cannot be ranked, so it is counted, never compared
+            if unrankable is None:
+                unrankable = (ident, info)                 # apply could still honor it, so its deadline matters when nothing rankable exists
             continue
         if newest is None or key > newest[0]:
             newest = (key, ident, info)
+    if newest is None and unrankable is not None:
+        return {"id": clean(unrankable[0], 64), "state": unrankable[1]["state"], "unreadable": unreadable}
     if newest is None:
         return {"id": "", "state": "none", "unreadable": unreadable}
     return {"id": clean(newest[1], 64), "state": newest[2]["state"], "unreadable": unreadable}
@@ -286,7 +291,8 @@ def reclaim_phrase(rc):
 
 
 def unreadable_phrase(rc):
-    return f"reclaim marker file(s) unreadable ({rc['unreadable']}): corrupt or unsafe, never used by apply"
+    return (f"reclaim marker file(s) unreadable or unrankable ({rc['unreadable']}): corrupt, unsafe, or a started time that is not a real UTC timestamp; "
+            "apply may still accept one whose only fault is the started time")
 
 
 def delta(old, new):
