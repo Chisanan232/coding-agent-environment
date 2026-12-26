@@ -576,6 +576,8 @@ READ_ONLY = {'cat', 'ls', 'head', 'tail', 'grep', 'egrep', 'fgrep', 'wc', 'stat'
              'dirname', 'echo', 'printf', 'true', 'false', ':', 'test', '[', 'pwd'}
 # Dump/print programs with no option that writes or runs a file (xxd, plutil and file are argument-checked in _read_only).
 DUMP_ONLY = {'od', 'hexdump', 'nl'}
+NEW_READERS = DUMP_ONLY | {'xxd', 'plutil', 'file'}
+EXPANDS = re.compile(r'[$`]')
 XXD_DUMP_FLAGS = {'-p', '-b', '-u', '-i', '-E', '-plain', '-bits', '-include', '-ps', '-postscript'}
 FIND_WRITES = ('-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprint0', '-fprintf', '-fls')
 # Programs that change what later commands act on (cwd) or run what they are fed: suspect anywhere on the line.
@@ -611,20 +613,26 @@ def _read_only(tokens, words, needles):
         return not any(a.startswith(FIND_WRITES) for a in arguments)
     if program == 'sed':
         # Only a plain substitution or a line print (`-n 1,3p`): no -i, no -f, no w/e flags or commands that write or run something.
+        # shlex removes the quotes, so `'$p'` and an unquoted `$p` look alike and the shell may rewrite the latter into `1p;w FILE`:
+        # any expansion character in a sed argument makes the line suspect.
         flags = [a for a in arguments if a.startswith('-')]
         rest = [a for a in arguments if not a.startswith('-')]
-        return bool(rest) and all(f in ('-n', '-E', '-r') for f in flags) and \
+        return bool(rest) and not any(EXPANDS.search(a) for a in arguments) and all(f in ('-n', '-E', '-r') for f in flags) and \
             (re.fullmatch(r's/[^/\\]*/[^/\\]*/[gpiI0-9]*', rest[0]) is not None
-             or re.fullmatch(r'(\d+|\$)(,(\d+|\$))?p', rest[0]) is not None)
+             or re.fullmatch(r'\d+(,\d+)?p', rest[0]) is not None)
     flags = [a for a in arguments if a.startswith('-')]
     files = [a for a in arguments if not a.startswith('-')]
+    if program in NEW_READERS and any(EXPANDS.search(a) for a in arguments):
+        return False    # an unquoted expansion can word-split into extra flags or files (`xxd $A$B` -> `xxd -r IN FILE`); the count below is of literal tokens
     if program == 'xxd':
         # `xxd -r` rebuilds a binary file and `xxd IN OUT` writes OUT: only a dump of one file with no value-taking or reverse flag.
         return len(files) <= 1 and all(f in XXD_DUMP_FLAGS for f in flags)
     if program == 'plutil':
         return flags == ['-p'] and len(files) == 1      # -convert/-replace/-insert/-remove/-extract and -o all write
     if program == 'file':
-        return not any(f in ('-C', '--compile', '-m', '--magic-file') or f.startswith('-m') for f in flags)   # -C writes a magic.mgc
+        # -C compiles and writes a magic.mgc, -m names the magic file: refuse any short cluster with C or m and any prefix of the long forms
+        return not any((f.startswith('--') and ('--compile'.startswith(f) or '--magic-file'.startswith(f)))
+                       or (not f.startswith('--') and ('C' in f or 'm' in f)) for f in flags)
     return program in READ_ONLY | DUMP_ONLY
 
 
