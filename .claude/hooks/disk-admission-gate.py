@@ -574,6 +574,9 @@ TAMPER_NOTE = ('command appears to modify the disk-admission state directory (mo
 READ_ONLY = {'cat', 'ls', 'head', 'tail', 'grep', 'egrep', 'fgrep', 'wc', 'stat', 'jq', 'diff', 'cmp', 'shasum',
              'sha256sum', 'md5', 'md5sum', 'strings', 'cut', 'tr', 'du', 'df', 'realpath', 'readlink', 'basename',
              'dirname', 'echo', 'printf', 'true', 'false', ':', 'test', '[', 'pwd'}
+# Dump/print programs with no option that writes or runs a file (xxd, plutil and file are argument-checked in _read_only).
+DUMP_ONLY = {'od', 'hexdump', 'nl'}
+XXD_DUMP_FLAGS = {'-p', '-b', '-u', '-i', '-E', '-plain', '-bits', '-include', '-ps', '-postscript'}
 FIND_WRITES = ('-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprint0', '-fprintf', '-fls')
 # Programs that change what later commands act on (cwd) or run what they are fed: suspect anywhere on the line.
 CWD_CHANGERS = {'cd', 'pushd', 'popd', 'chdir', 'xargs', 'parallel', 'source', '.', 'builtin'}
@@ -607,12 +610,22 @@ def _read_only(tokens, words, needles):
     if program == 'find':
         return not any(a.startswith(FIND_WRITES) for a in arguments)
     if program == 'sed':
-        # Only a plain substitution: no -i, no -f, no w/e flags or commands that write or run something.
+        # Only a plain substitution or a line print (`-n 1,3p`): no -i, no -f, no w/e flags or commands that write or run something.
         flags = [a for a in arguments if a.startswith('-')]
         rest = [a for a in arguments if not a.startswith('-')]
         return bool(rest) and all(f in ('-n', '-E', '-r') for f in flags) and \
-            re.fullmatch(r's/[^/\\]*/[^/\\]*/[gpiI0-9]*', rest[0]) is not None
-    return program in READ_ONLY
+            (re.fullmatch(r's/[^/\\]*/[^/\\]*/[gpiI0-9]*', rest[0]) is not None
+             or re.fullmatch(r'(\d+|\$)(,(\d+|\$))?p', rest[0]) is not None)
+    flags = [a for a in arguments if a.startswith('-')]
+    files = [a for a in arguments if not a.startswith('-')]
+    if program == 'xxd':
+        # `xxd -r` rebuilds a binary file and `xxd IN OUT` writes OUT: only a dump of one file with no value-taking or reverse flag.
+        return len(files) <= 1 and all(f in XXD_DUMP_FLAGS for f in flags)
+    if program == 'plutil':
+        return flags == ['-p'] and len(files) == 1      # -convert/-replace/-insert/-remove/-extract and -o all write
+    if program == 'file':
+        return not any(f in ('-C', '--compile', '-m', '--magic-file') or f.startswith('-m') for f in flags)   # -C writes a magic.mgc
+    return program in READ_ONLY | DUMP_ONLY
 
 
 def _mentions(command, needles):
