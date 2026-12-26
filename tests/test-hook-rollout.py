@@ -701,7 +701,8 @@ class InstalledHookCommand(unittest.TestCase):
 
     Whether a heavy command is admitted depends on this host's free space (the hook cannot be made to see a different disk), so these tests
     assert that the command runs and that its exit code, stderr and audit row agree, not that this host refuses. The refusal itself is covered
-    in-process by test-disk-admission-gate.py.
+    in-process by test-disk-admission-gate.py. The hook finds its adapter next to a checkout or, as here, in the managed copy under the real home, so a
+    heavy command exercises that copy's revision.
     """
 
     def setUp(self):
@@ -734,13 +735,19 @@ class InstalledHookCommand(unittest.TestCase):
         self.assertEqual(row['decision'], 'allow' if done.returncode == 0 else 'deny')
         self.assertEqual('BLOCKED' in done.stderr, done.returncode == 2)
 
-    def test_a_non_heavy_command_passes_silently_through_the_same_command(self):
+    def test_a_non_heavy_command_passes_silently_and_only_because_the_installed_hook_ran(self):
         done = self.run_hook('git status')
         self.assertEqual((done.returncode, done.stdout, done.stderr), (0, '', ''))
+        self.dest.unlink()      # a non-heavy command leaves no audit row, so prove the command depends on the installed file instead
+        self.assertNotEqual(self.run_hook('git status').returncode, 0)
 
-    def test_warn_mode_never_blocks_through_the_same_command(self):
+    def test_warn_mode_never_blocks_and_is_recorded_as_warn(self):
         (self.sandbox / 'mode').write_text('warn\n')
-        self.assertEqual(self.run_hook('cargo build').returncode, 0)
+        done = self.run_hook('cargo build')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        row = self.audit()[-1]
+        self.assertEqual((row['classification'], row['mode']), ('heavy', 'warn'))
+        self.assertIn(row['decision'], ('allow', 'warn'))
 
     def test_a_broken_install_is_visible_not_silent(self):
         self.dest.unlink()
