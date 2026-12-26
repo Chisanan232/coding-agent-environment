@@ -148,5 +148,49 @@ class Rollout(unittest.TestCase):
         self.assertEqual(str(ro.LIVE), os.path.expanduser("~/.claude/settings.json"))           # the default is the live path; tests always pass --settings
 
 
+    def test_a_symlinked_settings_file_is_refused_not_replaced(self):
+        real = self.base / "real.json"
+        real.write_text(self.settings.read_text())
+        self.settings.unlink()
+        self.settings.symlink_to(real)
+        code, _, err = self.apply(settings_sha=sha(real))
+        self.assertEqual(code, 2)
+        self.assertIn("symlink", err)
+        self.assertTrue(self.settings.is_symlink())
+
+    def test_malformed_or_wrongly_typed_settings_are_refused_not_a_traceback(self):
+        for text in ("{not json", "[]", json.dumps({"hooks": None}), json.dumps({"hooks": {"Stop": "x"}})):
+            self.settings.write_text(text)
+            code, _, err = self.apply()
+            self.assertEqual(code, 2, text)
+            self.assertIn("refused", err)
+            self.assertEqual(self.settings.read_text(), text)
+
+    def test_a_file_that_would_be_reformatted_needs_an_explicit_accept(self):
+        self.settings.write_text('{"permissions": {"allow": ["a", "b"]}, "hooks": {}}\n')
+        code, out, _ = self.run_cli("plan", *self.common())
+        self.assertIn("REFORMATS", out)
+        code, _, err = self.apply()
+        self.assertEqual(code, 2)
+        self.assertIn("--accept-reformat", err)
+        code, _, _ = self.run_cli("apply", *self.common(), "--backups", str(self.backups), "--expect-settings-sha", sha(self.settings),
+                                  "--expect-hook-sha", self.hook_sha, "--accept-reformat")
+        self.assertEqual(code, 0)
+
+    def test_the_command_is_absolute_and_quoted_and_a_failed_settings_write_still_leaves_a_receipt(self):
+        spaced = self.base / "my hooks"
+        self.assertIn("'", ro.group_for(str(spaced))["hooks"][0]["command"])
+        before = self.settings.read_bytes()
+        real = ro.replace_atomic
+        ro.replace_atomic = lambda *a, **k: (_ for _ in ()).throw(OSError("disk full"))
+        try:
+            code, _, err = self.apply()
+        finally:
+            ro.replace_atomic = real
+        self.assertEqual(code, 2)
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertTrue(list(self.backups.glob("stop-continue-receipt-*.json")))
+
+
 if __name__ == "__main__":
     unittest.main()
