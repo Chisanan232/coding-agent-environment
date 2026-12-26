@@ -450,6 +450,11 @@ class TamperPrecision(unittest.TestCase):
                         'xxd {/etc/hosts,%smode}' % d, 'xxd %s*.jsonl' % d, 'xxd %s?ode' % d, 'xxd %s[m]ode' % d,
                         'sed -n 1p {-i,%smode}' % d, 'sed -n 1p %s*.jsonl' % d, 'file {-C,-m} %ssrc' % d, 'file -? %ssrc' % d,
                         'plutil -p {-o,%sx}' % d, 'plutil -p %s*.json' % d,
+                        # third adversarial review: zsh `&|`/`&!` run the next command in the background, `}#` is a literal word (not a comment),
+                        # and zsh extended globs (^ # ! mid-word ~) change a word count
+                        'od %sstate.json &| rm %sstate.json' % (d, d), 'cat %sstate.json &| rm %sstate.json' % (d, d),
+                        'od %sstate.json &! rm %sstate.json' % (d, d), 'cat %sstate.json}# ; rm -f %sstate.json' % (d, d),
+                        'xxd %s^state.json' % d, 'xxd %s!(cat)' % d, 'xxd %sstate.json~x' % d, 'plutil -p %s^state.json' % d,
                         # file: any short cluster with C or m, and any unique prefix of the long forms
                         'file -Cm x %smode' % d, 'file -bC %smode' % d, 'file -C %smode' % d, 'file --comp %smode' % d, 'file --magic %smode' % d):
             code, _, err = self.run_gate(command, 'enforce')
