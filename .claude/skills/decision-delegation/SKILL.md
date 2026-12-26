@@ -95,6 +95,28 @@ missing founder product decision, and a founder decision does not lift a denial.
 No human approval is ever claimed that a human did not give; agent review is not a
 human PR approval.
 
+## Founder standing rule (2026-12-25, all products)
+
+Durable founder instruction given in chat on 2026-12-25 (Jira record: SPE-217). It
+maps onto the Levels above and never narrows an explicit-confirmation, owner-decision,
+production, destructive, publication, IAM, payment, credential or CI-definition gate.
+
+- **Automatic (Level 0):** routine implementation, fixes, tests, docs, compatibility
+  work and verified disposable, rebuildable temp cleanup.
+- **Decide autonomously with evidence (Levels 1 and 3):** reversible architecture,
+  candidate refresh, dependencies, acceptance strategy, and already-authorized gated
+  merges, with independent review and an ADR or Jira record as appropriate.
+- **Founder (Level 2):** new spend, sensitive access, core direction changes,
+  irreversible actions and the actual release.
+- **Never:** paid GitHub, permission changes, gate bypass, tags, deployment or
+  publication. Preserve specific holds and active jobs.
+- **Continue** through all in-scope work to evidence-backed `READY_FOR_RELEASE`:
+  reconcile existing tickets, PRs, receipts and workers first; when blocked advance
+  independent tasks and use one bounded auto-resume trigger for resource waits; no
+  duplicate work or unchanged retries; do not stop at one PR or phase. Report
+  engineering completion, readiness, evidence, remaining blockers, owner and exact
+  resume conditions separately.
+
 ## Autonomous release owner
 
 The full release acceptance DAG is the task, not one slice. After every completed

@@ -64,6 +64,7 @@ approving a host prompt is not founder consent; a pending ASK is recorded (`scri
 release DAG after each slice; a merge that deploys or publishes needs its own
 authorization; no fake human approval; preserve active or ambiguously owned
 worktrees and sessions (ownership needs a checkpoint record, not a name match).
+Founder standing rule 2026-12-25 (skill section "Founder standing rule"): routine work and verified disposable cleanup are automatic; reversible architecture, refresh, dependency, acceptance and already-authorized gated merges are decided with evidence and review; new spend, sensitive access, core direction, irreversible actions and release go to the founder; continue to READY_FOR_RELEASE.
 Jira: read with read-only tools, never mutate to read, never write placeholder
 bodies, never edit comments this session did not create, read back every mutation
 (FORNX-439 comment 27362 overwrite).
