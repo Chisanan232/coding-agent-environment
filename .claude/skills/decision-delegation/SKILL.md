@@ -235,13 +235,14 @@ read-only or no-push scoping, policy checks, denied tools, queue waits, missing 
 Classify every blocker as exactly one of:
 
 1. ACTUAL_OWNER_HOLD: a verified original instruction, in scope, not released or superseded.
-2. MISSING_AUTHORIZATION: an action needs approval that was never given. It is not a hold, and the action stays blocked until approval is given; ask once.
+2. MISSING_AUTHORIZATION: an action needs approval that was never given. It is not a hold, and the action stays blocked until approval is given; ask once, only when genuinely necessary.
 3. TECHNICAL_OR_POLICY_GATE: review, CI, merge gate, guard, push gate.
 4. RESOURCE_WAIT: admission, disk floor, queue.
 5. UNVERIFIED: evidence is missing. It grants no new authority and is not a veto.
 
-Resolve against the original instructions and the standing authorization. A hold is downgraded only when the original record shows its release
-or supersession, quoted with source and date; agent judgement never downgrades a hold. Correct a confirmed mislabel or a stale handoff with a trace
+Resolve against the original instructions and the standing authorization. A verified hold stays until its original record shows release
+or supersession, quoted with source and date; agent judgement never downgrades it. A claim the record does not support (a prior turn's read-only
+scoping, an agent summary, a relay without provenance) is a confirmed mislabel: reclassify it and correct it, and any stale handoff, with a trace
 (Jira, memory note, handoff text). Resume already-authorized work immediately through the normal push, PR, review and exact-head merge
 gates. Preserve real holds and mandatory checks; isolate only the affected step and continue the next independent release task; ask
 once only when genuinely necessary. Phase done, watchers, queue release or idle are never proof of release readiness: check results
