@@ -18,7 +18,7 @@ TARGETS = {
     ROOT / ".claude" / "CLAUDE.md": ("standing-contract", "campaign-completion", "merge-sequence", "decision-delegation"),
     ROOT / "codex" / "AGENTS.md": ("standing-contract", "campaign-completion", "merge-sequence", "decision-delegation"),
 }
-SIZE_BUDGET = 8 * 1024 + 512 + 768 + 1024  # +512: founder standing-rule pointer (2026-12-25); +768: owner lean-delivery rule (2026-12-26); +1024: owner-hold provenance rule (2026-12-26)
+SIZE_BUDGET = 8 * 1024 + 512 + 768 + 1280  # +512: founder standing-rule pointer (2026-12-25); +768: owner lean-delivery rule (2026-12-26); +1280: owner-hold provenance rule (2026-12-26)
 BLOCK_RE = re.compile(r"<!-- block:([a-z0-9-]+) -->\n(.*?)\n<!-- /block:\1 -->", re.S)
 
 
