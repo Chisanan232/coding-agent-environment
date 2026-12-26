@@ -98,6 +98,31 @@ def write_atomic(path, doc):
         raise
 
 
+LOCK_WAIT_S = 2.0
+
+
+def open_lock(directory, session_id):
+    """An exclusive per-session lock fd; raises OSError when it cannot be taken within LOCK_WAIT_S (main() then fails open, so the session stops: a planted FIFO,
+    a non-regular file or a stuck holder must never hang the hook). The file must be a private regular file owned by the user."""
+    fd = os.open(os.path.join(directory, session_id + ".lock"), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+            raise OSError("lock file is not a private regular file")
+        deadline = time.monotonic() + LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise OSError("lock busy")
+                time.sleep(0.02)
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def parse_time(text):
     try:
         return calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ"))
@@ -209,9 +234,10 @@ def main(stdin=None, stdout=None, now=None):
             receipt(directory, session_id, "stop", why, None)
             return 0
         runtime_path = os.path.join(directory, session_id + ".runtime.json")
-        lock = os.open(os.path.join(directory, session_id + ".lock"), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        lock = open_lock(directory, session_id)   # concurrent duplicate Stop events serialise here: the second sees the first one's spend
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX)   # concurrent duplicate Stop events serialise here: the second sees the first one's spend
+            if os.path.lexists(os.path.join(directory, "STOP")) or os.path.lexists(os.path.join(directory, session_id + ".stop")):
+                return 0   # a manual stop recorded while this event waited for the lock is honoured
             if os.path.lexists(runtime_path):
                 runtime, why = read_small(runtime_path)
                 if runtime is None:
