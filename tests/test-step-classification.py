@@ -65,13 +65,16 @@ class Classifier(unittest.TestCase):
         for argv in (('gh', 'pr', 'view', '3'), ('git', 'status'), ('git', '-C', '/x', 'diff', '--stat'), ('ruff', 'check', '.'), ('jq', '.', 'x'), ('claude', '--help')):
             self.assertEqual(self.kind(*argv)[0], 'light', argv)
 
-    def test_node_test_runners_are_heavy_however_they_are_launched(self):
-        for argv in (('pnpm', 'vitest', 'run'), ('pnpm', 'exec', 'vitest'), ('pnpm', 'exec', 'playwright', 'test'), ('npm', 'run', 'jest'),
-                     ('npx', 'playwright', 'test'), ('npx', 'vitest', 'run'), ('npx', 'tsc', '--noEmit')):
+    def test_named_node_test_runners_are_heavy_when_the_tool_comes_first(self):
+        for argv in (('pnpm', 'vitest', 'run'), ('pnpm', 'exec', 'vitest'), ('pnpm', 'exec', '--', 'vitest'), ('npm', 'run', 'jest'),
+                     ('npm', 'exec', 'vitest'), ('npx', 'vitest', 'run'), ('npx', 'tsc', '--noEmit'), ('rtk', 'npx', 'vitest', 'run')):
             self.assertEqual(self.kind(*argv), ('heavy', 'build-crate'), argv)
 
-    def test_npx_of_an_unnamed_package_or_with_a_leading_flag_is_unknown(self):
-        for argv in (('npx', 'some-package'), ('npx', '-p', 'evil', 'vitest'), ('npx',)):
+    def test_node_launchers_that_can_run_another_package_or_unmeasured_tools_stay_unknown(self):
+        for argv in (('npx', 'some-package'), ('npx', '-p', 'evil', 'vitest'), ('npx', '--yes', 'vitest'), ('npx', '--', 'vitest'), ('npx',),
+                     ('npm', 'exec', '--package=evil', 'vitest'), ('npm', 'exec', '--call=evil', 'vitest'), ('pnpm', 'exec', '--', 'evil'),
+                     ('pnpm', 'dlx', 'evil'), ('rtk', 'npx', 'some-pkg'),
+                     ('npx', 'playwright', 'test'), ('pnpm', 'exec', 'playwright', 'test')):
             self.assertEqual(self.kind(*argv)[0], 'unknown', argv)
 
     def test_an_unrecognised_step_is_unknown_never_light(self):
