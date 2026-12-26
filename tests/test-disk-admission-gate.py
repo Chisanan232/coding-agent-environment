@@ -426,6 +426,25 @@ class TamperPrecision(unittest.TestCase):
                         '/bin/cat %smode' % d):
             self.assertEqual(self.run_gate(command, 'enforce'), (0, '', ''), command)
 
+    def test_dump_and_print_programs_may_read_the_state_directory(self):
+        """Founder-directed fix (2026-12-26): these read-only programs were blocked under enforce on a plain read of the mode or trust files."""
+        d = self.DIR
+        for command in ('file %smode' % d, 'od -c %smode' % d, 'hexdump -C %smode' % d, 'nl %smode' % d, 'xxd %smode' % d,
+                        'xxd -p %smode' % d, 'plutil -p %sstate.json' % d, "sed -n '1,3p' %sgate-audit.jsonl" % d,
+                        "sed -n '$p' %sgate-audit.jsonl" % d, 'sed -n 3p %smode' % d):
+            self.assertEqual(self.run_gate(command, 'enforce'), (0, '', ''), command)
+
+    def test_the_write_form_of_each_new_read_only_program_is_still_tamper(self):
+        d = self.DIR
+        for command in ('xxd -r /tmp/x %smode' % d, 'xxd %smode %sout' % (d, d), 'xxd -r %smode' % d, 'file -C -m %smode' % d, 'file -m x %smode' % d,
+                        'file -mx %smode' % d, 'plutil -convert json -o %smode x' % d, 'plutil -p %sa %sb' % (d, d), 'plutil -p -o %sa x' % d,
+                        "sed -n 'w %smode' x" % d, 'sed -i s/a/b/ %smode' % d, 'od -c x > %smode' % d, 'hexdump -C x >> %smode' % d,
+                        'nl x | tee %smode' % d, 'sort -o %smode x' % d, 'awk "NR<3" %smode' % d, 'python3 -m json.tool %smode' % d,
+                        'cat %smode | python3 -c 1' % d):
+            code, _, err = self.run_gate(command, 'enforce')
+            self.assertEqual(code, 2, command)
+            self.assertIn('tamper-suspect', err, command)
+
     def test_every_write_route_is_still_tamper(self):
         d = self.DIR
         routes = ['cp /tmp/m %smode' % d, 'cp /tmp/x %smode 2>/dev/null' % d, 'cp /tmp/x %smode 2>&1' % d,
