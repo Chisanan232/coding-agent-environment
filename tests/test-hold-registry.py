@@ -98,7 +98,7 @@ class Registry(unittest.TestCase):
             with mock.patch.object(sys.stdin, "isatty", return_value=True):
                 self.assertEqual(self.run_cli("release", "--id", ident, "--reason", "owner decided", "--by", "owner")[0], 0, kind)
         holds = hr.states(NOW)
-        self.assertEqual(holds["k-owner_stop"]["released_by"], "owner")
+        self.assertEqual(holds["k-owner_stop"]["released_by_claimed"], "owner")      # recorded as a claim, not as verified identity
         self.add(ident="plain")
         self.assertEqual(self.run_cli("release", "--id", "plain", "--reason", "recovered", "--by", "NCC")[0], 0)   # a transient hold needs no terminal
         self.assertEqual(self.run_cli("release", "--id", "k-host_denial", "--reason", "x", "--by", " ")[0], 2)

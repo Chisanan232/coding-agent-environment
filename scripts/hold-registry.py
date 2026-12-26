@@ -5,7 +5,8 @@
   hold-registry.py list [--all]                    active holds (and, with --all, expired and released ones with their state)
   hold-registry.py check --scope SC                exit 1 while an ACTIVE hold covers the scope, 0 otherwise (expired and released holds never block)
   hold-registry.py release --id ID --reason TEXT --by WHO   appends a release event; nothing is ever deleted. An owner_stop or host_denial hold can only be
-                                                   released from a terminal (a tool call without one cannot lift the owner's stop or a host refusal)
+                                                   released from a terminal (a tool call without one cannot lift the owner's stop or a host refusal). The terminal check guards against accidents and
+                                                   unattended tool calls; it is NOT authentication, and --by is an unverified claim
 
 The ledger is an append-only JSON-lines file (~/.cache/coding-agent-environment/holds/ledger.jsonl, mode 0600; CAE_HOLDS_DIR overrides it for tests). State is
 derived: the latest event per id wins. A hold WITHOUT an expiry exists only as an explicit owner stop (`--no-expiry --owner-stop`): the owner's own decision to
@@ -72,7 +73,7 @@ def states(now, directory=None):
         if event["event"] == "add":
             holds[event["id"]] = dict(event)
         elif event["id"] in holds:
-            holds[event["id"]].update(released_at=event.get("at"), release_reason=event.get("reason"), released_by=event.get("by"))
+            holds[event["id"]].update(released_at=event.get("at"), release_reason=event.get("reason"), released_by_claimed=event.get("by_claimed"))
     for hold in holds.values():
         if hold.get("released_at"):
             hold["state"] = "released"
@@ -139,7 +140,7 @@ def cmd_release(args, now):
         return refuse("a reason and the releaser's identity are required")
     if holds[args.id]["kind"] in ("owner_stop", "host_denial") and not sys.stdin.isatty():
         return refuse("an owner_stop or host_denial hold can only be released from a terminal")
-    append({"event": "release", "id": args.id, "reason": clean(args.reason), "by": clean(args.by), "at": stamp(now)})
+    append({"event": "release", "id": args.id, "reason": clean(args.reason), "by_claimed": clean(args.by), "at": stamp(now)})
     print("hold-registry: %s released" % args.id)
     return 0
 
