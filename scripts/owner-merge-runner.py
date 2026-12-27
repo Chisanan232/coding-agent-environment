@@ -1298,8 +1298,14 @@ def skipped_equivalents(runner, repo, facts, head, cfg, local, notes=None):
     rollup = facts.get("statusCheckRollup")
     if not isinstance(rollup, list):
         return frozenset(), frozenset()
+    files = facts.get("files")
+    if not isinstance(files, list) or len(files) >= 100 or not all(isinstance(f, dict) and isinstance(f.get("path"), str) for f in files) \
+            or any(f["path"].startswith((".github/workflows/", ".github/actions/")) for f in files):
+        return frozenset(), frozenset()   # a PR that edits the workflow could have made its own skip; an unknown or truncated list proves nothing
     path_only, with_billing = set(), set()
     for name in cfg["required_checks"]:
+        if name in cfg.get("hosted_equivalents", {}):
+            continue   # an owner-mapped hosted job is judged by its mapping (platform and architecture pins) only, never by a same-name pass
         if name not in local or hosted_platform_problem(name, recorded_platform(local, name)):
             continue
         entries = [(c, check_entry(c)[1]) for c in rollup if check_entry(c)[0] == name]
@@ -1308,7 +1314,17 @@ def skipped_equivalents(runner, repo, facts, head, cfg, local, notes=None):
         if not skipped or any(v != "SUCCESS" and v != "SKIPPED" and v not in NOT_EXECUTED_VERDICTS for _, v in entries):
             continue
         try:
-            need(only_actions_runs(runner, repo, head, name))
+            listing = actions_runs_of(runner, repo, head, name)
+            need(listing is not None)
+            blocked_ids = set()
+            for c in blocked:
+                m = JOB_RUN_URL_RE.fullmatch(c.get("detailsUrl") or "") if c.get("__typename") == "CheckRun" else None
+                need(m is not None)
+                blocked_ids.add(int(m.group(3)))
+            # Every check run of this name at this head is accounted for: completed and skipped or success, or one of the
+            # billing-blocked jobs proven below. A failing run missing from the rollup must not hide behind the rest.
+            need(all(real_id(r.get("id")) and r.get("status") == "completed"
+                     and (r.get("conclusion") in ("skipped", "success") or r["id"] in blocked_ids) for r in listing))
             runs = [skip_is_path_filtered(runner, repo, c, name, head) for c in skipped]
             need(all(r["workflow_id"] == runs[0]["workflow_id"] for r in runs))
             skip_file = WORKFLOW_PATH_RE.fullmatch(runs[0]["path"]).group(1)
