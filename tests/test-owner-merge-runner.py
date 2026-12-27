@@ -2000,6 +2000,8 @@ class SkippedEquivalent(Base):
         for label, files in (("workflow", [{"path": ".github/workflows/ci.yml"}]), ("composite action", [{"path": ".github/actions/x/action.yml"}]),
                              ("other .github file", [{"path": ".github/changes-filter.yml"}]), ("action outside .github", [{"path": "tools/setup/action.yaml"}]),
                              ("action file at the root", [{"path": "action.yml"}]),
+                             ("renamed out of .github", [{"path": "docs/ci.yml", "changeType": "RENAMED"}]),
+                             ("copied", [{"path": "docs/ci.yml", "changeType": "COPIED"}]),
                              ("truncated", [{"path": f"f{i}.txt"} for i in range(100)]), ("malformed", [{"nope": 1}]), ("missing", None)):
             with self.subTest(label):
                 gh = self.build()
