@@ -1279,30 +1279,33 @@ def unavailable_checks(runner, repo, facts, head, cfg, local, notes=None):
     return frozenset(exempt)
 
 
-def skipped_billing_equivalents(runner, repo, facts, head, cfg, local, notes=None):
-    """Required checks a same-named LOCAL equivalent may stand in for although the hosted rollup shows a SKIPPED entry
-    (owner rule FOUNDER-1227-FORNX516-B). Both proofs are required, each on its own, and any API error, malformed
-    datum or ambiguity means the check keeps blocking exactly as before:
-      1. billing: a rollup entry of the name is a completed GitHub Actions job of this exact head that never started
-         (zero steps, no runner) and carries GitHub's billing annotation itself (a sibling-cancel does not count here),
-         in a run of the SAME workflow (workflow id and file) as the skip;
-      2. path-filtered skip: every SKIPPED entry of the name is proven by skip_is_path_filtered, in one workflow.
-    Every other entry of the name must be SUCCESS. The local evidence (load_evidence: fresh, head-pinned, signed where the
-    repository requires it) must list a check of exactly the same name (no required_local_checks or mapping route) that
-    passed, on a platform its OS label allows. A skip alone, or billing alone, never qualifies."""
+def skipped_equivalents(runner, repo, facts, head, cfg, local, notes=None):
+    """(path_only, with_billing): required checks a same-named LOCAL equivalent may stand in for although the hosted rollup shows
+    a SKIPPED entry (owner rules FOUNDER-1227-FORNX516-B and -VARIANT). A SKIPPED entry is never a success by itself. Any API
+    error, malformed datum or ambiguity means the check keeps blocking exactly as before. A name qualifies only when ALL hold:
+      1. every SKIPPED entry of the name passes skip_is_path_filtered (a never-started job of a trusted pull_request run at this
+         exact head: zero steps, no runner, in a green run whose gating sibling job really executed), all in one workflow;
+      2. every other entry of the name is SUCCESS, or a hosted job of this head that never started (zero steps, no runner) and
+         carries GitHub's own billing annotation (a sibling-cancel does not count) in a run of the SAME workflow as the skip;
+         any other verdict, a missing entry kind, or a non-Actions check run of that name refuses;
+      3. the local evidence (load_evidence: fresh, head-pinned, complete, signed where the repository requires it) lists a check
+         of exactly the same name that passed, on a platform its OS label allows (no required_local_checks or mapping route).
+    The billing entry is optional: a path-proven skip is enough. What the API cannot show is the gating job's outputs; the
+    evidence for the skip is the executed sibling plus the green run, and the same-named local pass is what covers the code.
+    `path_only` names have no billing entry, `with_billing` names have one."""
     if local is None or not cfg["local_equivalent_ci"]:
-        return frozenset()
+        return frozenset(), frozenset()
     rollup = facts.get("statusCheckRollup")
     if not isinstance(rollup, list):
-        return frozenset()
-    ok = set()
+        return frozenset(), frozenset()
+    path_only, with_billing = set(), set()
     for name in cfg["required_checks"]:
         if name not in local or hosted_platform_problem(name, recorded_platform(local, name)):
             continue
         entries = [(c, check_entry(c)[1]) for c in rollup if check_entry(c)[0] == name]
         skipped = [c for c, v in entries if v == "SKIPPED"]
         blocked = [c for c, v in entries if v in NOT_EXECUTED_VERDICTS]
-        if not skipped or not blocked or any(v != "SUCCESS" and v != "SKIPPED" and v not in NOT_EXECUTED_VERDICTS for _, v in entries):
+        if not skipped or any(v != "SUCCESS" and v != "SKIPPED" and v not in NOT_EXECUTED_VERDICTS for _, v in entries):
             continue
         try:
             need(only_actions_runs(runner, repo, head, name))
@@ -1319,8 +1322,8 @@ def skipped_billing_equivalents(runner, repo, facts, head, cfg, local, notes=Non
                      and WORKFLOW_PATH_RE.fullmatch(brun["path"]).group(1) == skip_file)
         except (Unproven, RuntimeError):
             continue
-        ok.add(name)
-    return frozenset(ok)
+        (with_billing if blocked else path_only).add(name)
+    return frozenset(path_only), frozenset(with_billing)
 
 
 def unstable_is_covered(rollup, required, exempt):
@@ -1450,8 +1453,8 @@ def evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin=None):
     digest, local = load_evidence(evidence, head, repo, pr, base, cfg, key, clock())
     notes = []
     exempt = unavailable_checks(runner, repo, facts, head, cfg, local, notes)
-    skip_billing = skipped_billing_equivalents(runner, repo, facts, head, cfg, local, notes)
-    exempt = exempt | skip_billing
+    skip_path, skip_billing = skipped_equivalents(runner, repo, facts, head, cfg, local, notes)
+    exempt = exempt | skip_path | skip_billing
     skip_ok = path_filtered_skips(runner, repo, facts, head, cfg)
     try:
         pr_class, checks = decide(facts, repo, pr, head, me, cfg, exempt, skip_ok)
@@ -1467,7 +1470,8 @@ def evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin=None):
     after = runner.json(pr_view_argv(repo, pr, PR_FIELDS))
     if after.get("baseRefName") != base or after.get("headRefOid") != head:
         raise Refused(["base branch or head changed while server-side state was being read"])
-    exempt_after = unavailable_checks(runner, repo, after, head, cfg, local) | skipped_billing_equivalents(runner, repo, after, head, cfg, local)
+    after_path, after_billing = skipped_equivalents(runner, repo, after, head, cfg, local)
+    exempt_after = unavailable_checks(runner, repo, after, head, cfg, local) | after_path | after_billing
     if exempt_after != exempt:
         raise Refused(["required-check availability changed while server-side state was being read"])
     if path_filtered_skips(runner, repo, after, head, cfg) != skip_ok:
@@ -1481,7 +1485,8 @@ def evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin=None):
                   local_equivalent=sorted(exempt),  # union, kept for compatibility
                   local_equivalent_required=sorted(exempt & req), local_equivalent_optional=sorted(exempt - req),
                   exempted_entries=sum(v != "SUCCESS" and n in exempt for n, v in entries),
-                  path_filtered_skips=sorted(skip_ok), skipped_billing_equivalents=sorted(skip_billing),
+                  path_filtered_skips=sorted(skip_ok), skipped_path_equivalents=sorted(skip_path),
+                  skipped_billing_equivalents=sorted(skip_billing),
                   merge_state=after.get("mergeStateStatus"))  # an exempted check is never reported as CI_PASS
     return observed, pr_class, checks, info, {"base": base, "evidence": digest, "plan": merge_decision(runner, repo, pr, head, base, cfg, after)}
 
