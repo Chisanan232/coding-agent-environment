@@ -691,27 +691,34 @@ UNSAFE_ASSIGNMENTS = re.compile(r'\A(PATH|BASH_ENV|ENV|IFS|LD_\w+|DYLD_\w+)=')
 TRUST_CONFIG_FILE = re.compile(r'local-first-ci[A-Za-z0-9._-]*\.json\Z')
 KEY_NAME_RE = re.compile(r'owner-merge-evidence\.k', re.I)   # any case, and a glob that stops inside the name
 OWNER_DIRECTORY_RE = re.compile(r'\.config/+coding-agent-environment(/+local)?/*\Z|\.config/+coding-agent-environment/+local/+[^\s]*[*?\[]', re.I)
+OWNER_DIR_MENTION_RE = re.compile(r'\.config/+coding-agent-environment', re.I)
 
 
 def _names_owner_directory(tokens):
-    return any(OWNER_DIRECTORY_RE.search(t) for t in tokens)
+    """A token that names the owner-config directory itself or an ancestor, a glob under it, or spells it with any shell expansion: only a
+    literal file path can be judged, so these are suspect (any case)."""
+    return any(OWNER_DIRECTORY_RE.search(t) or (OWNER_DIR_MENTION_RE.search(t) and _expands(t)) for t in tokens)
 
 
 def _key_pre_pass(command, needles):
-    """True when a command names the evidence key (any case, or a glob into its name) other than as the exception's exact --key-file value.
-    It runs before the mention test, so a spelling the mention test misses (`.CONFIG`) is still judged."""
-    if KEY_NAME_RE.search(command) is None:
-        return False
-    if any(mark in command for mark in ('<<', '>(', '<(', '`', '$(', '${')):
-        return True
+    """True when a command names the evidence key (any case, a glob into its name, quote-split or backslash-escaped) or reaches for the
+    owner-config directory by name, glob or expansion, other than as the exception's exact file value. It runs before the mention test and
+    judges the dequoted tokens as well as the raw text, so a spelling the mention test misses (`.CONFIG`, `owner-merge-"evidence".key`) is
+    still judged. Paths built from variables remain a known gap of a text-matching hook (SPE-583)."""
+    raw_names_key = KEY_NAME_RE.search(command) is not None
+    raw_names_dir = OWNER_DIR_MENTION_RE.search(command) is not None
     try:
         simple_commands = split_commands(command)
     except ValueError:
+        return raw_names_key or raw_names_dir
+    hot = [tokens for tokens in simple_commands
+           if any(KEY_NAME_RE.search(t) for t in tokens) or _names_owner_directory(tokens)]
+    if not hot:
+        return raw_names_key   # the name is in the raw text but in no token (a comment or a here-document body): refuse, do not guess
+    if any(mark in command for mark in ('<<', '>(', '<(', '`', '$(', '${')):
         return True
     line_assigns = any(_command_words(tokens)[0] for tokens in simple_commands)
-    for tokens in simple_commands:
-        if not any(KEY_NAME_RE.search(t) for t in tokens):
-            continue
+    for tokens in hot:
         assignments, words = _command_words(tokens)
         if not (words and _trust_config_run(tokens, assignments or line_assigns, words, needles) and _redirects_ok(tokens, needles)):
             return True
@@ -822,8 +829,6 @@ def tamper_suspect(command, needles=(STATE_NEEDLE,)):
             continue
         if _trust_config_run(tokens, assignments or line_assigns, words, needles) and _redirects_ok(tokens, needles):
             continue
-        if _names_owner_directory(tokens):
-            return True   # a glob under, or the name of, the owner-config directory could read the key; only literal file names are judged
         if not _read_only(tokens, words, needles):
             return True
     return False
