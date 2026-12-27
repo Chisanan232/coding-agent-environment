@@ -706,13 +706,14 @@ def _tool_location_ok(script):
         os.path.isfile(script) and not SAFE_SINKS.match(script) and os.path.dirname(script) in trust_tool_dirs()
 
 
-def _trust_config_run(assignments, words, needles):
+def _trust_config_run(tokens, assignments, words, needles):
     """True for `python3 <owner-merge tool> ... <its option> <local-first-ci*.json under the owner-config local dir> ...` and nothing else.
 
-    No environment assignment (PYTHONPATH and friends change what python imports), the tool at an allowed real location, the option
+    The command is exactly `python3 SCRIPT ARGS`: no wrapper, option or keyword was stripped in front of it (`env -S...`, `env -P...`,
+    `/tmp/evil/env`), and no environment assignment (PYTHONPATH and friends change what python imports), the tool at an allowed real location, the option
     spelled as a separate word, and every other argument free of any mention of the protected directories, expansions and path tricks.
     """
-    if assignments or len(words) < 3 or os.path.basename(words[0]) not in ('python3', 'python') or \
+    if assignments or list(tokens[:len(words)]) != list(words) or len(words) < 3 or os.path.basename(words[0]) not in ('python3', 'python') or \
             ('/' in words[0] and not TRUSTED_BIN.match(words[0])):
         return False
     script, option = words[1], TRUST_CONFIG_PROGRAMS.get(os.path.basename(words[1]))
@@ -769,7 +770,7 @@ def tamper_suspect(command, needles=(STATE_NEEDLE,)):
             if tamper_suspect(script, needles):
                 return True
             continue
-        if _trust_config_run(assignments, words, needles) and _redirects_ok(tokens, needles):
+        if _trust_config_run(tokens, assignments, words, needles) and _redirects_ok(tokens, needles):
             continue
         if not _read_only(tokens, words, needles):
             return True
