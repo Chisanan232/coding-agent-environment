@@ -2034,9 +2034,22 @@ class SkippedEquivalent(Base):
             def call(self, argv):
                 raise AssertionError(f"an OS-label mismatch must stop before any API call: {argv}")
         cfg = {"required_checks": ["ci-windows"], "local_equivalent_ci": True}
-        facts = {"statusCheckRollup": [{"__typename": "CheckRun", "name": "ci-windows", "conclusion": "SKIPPED", "status": "COMPLETED",
+        facts = {"files": [{"path": "a.txt", "changeType": "MODIFIED"}],
+                 "statusCheckRollup": [{"__typename": "CheckRun", "name": "ci-windows", "conclusion": "SKIPPED", "status": "COMPLETED",
                                         "detailsUrl": f"https://github.com/{REPO}/actions/runs/5/job/50"}]}
         self.assertEqual(omr.skipped_equivalents(NoCalls(), REPO, facts, HEAD, cfg, {"ci-windows": 1}), (frozenset(), frozenset()))
+
+    def test_a_name_without_a_skipped_entry_is_never_covered_and_makes_no_api_call(self):
+        class NoCalls:
+            def call(self, argv):
+                raise AssertionError(f"no skipped entry, no proof call: {argv}")
+        cfg = {"required_checks": ["ci"], "local_equivalent_ci": True}
+        for verdict in ("SUCCESS", "FAILURE"):
+            facts = {"files": [{"path": "a.txt", "changeType": "MODIFIED"}],
+                     "statusCheckRollup": [{"__typename": "CheckRun", "name": "ci", "conclusion": verdict, "status": "COMPLETED",
+                                            "detailsUrl": f"https://github.com/{REPO}/actions/runs/5/job/50"}]}
+            with self.subTest(verdict):
+                self.assertEqual(omr.skipped_equivalents(NoCalls(), REPO, facts, HEAD, cfg, {"ci": 1}), (frozenset(), frozenset()))
 
     def test_a_proof_that_breaks_between_the_two_reads_refuses(self):
         gh = self.build()
