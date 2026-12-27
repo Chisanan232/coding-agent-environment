@@ -1164,6 +1164,109 @@ class TrustConfigArgument(unittest.TestCase):
         self.assertEqual(DEFAULT_TRUST_TOOL_DIRS(), (home + '/.local/lib/coding-agent-environment/scripts',
                                                   home + '/Bryant-Developments/coding-agent-environment-main-view/scripts'))
 
+    KEY = TRUST + '/owner-merge-evidence.key'
+    EVIDENCE = ('python3 ' + LOCAL_CI + ' evidence --repo horonomy/circinus --pr 656 --head ' + 'a' * 40)
+
+    def test_the_evidence_subcommand_may_name_the_exact_key_file_path(self):
+        """The path only: the tool hands it to load_key and signs the evidence; no test here reads or contains a key value."""
+        for command in (self.EVIDENCE + ' --key-file ' + self.KEY, self.EVIDENCE + ' --require lint --key-file ' + self.KEY,
+                        self.EVIDENCE + ' --key-file ' + self.KEY + ' --config ' + self.CFG,
+                        self.EVIDENCE + ' --config ' + self.CFG + ' --key-file ' + self.KEY + ' --from-pr-comment',
+                        self.EVIDENCE + ' --key-file ' + self.KEY + ' > /dev/null 2>&1'):
+            self.assertEqual(self.run_gate(command, 'enforce'), (0, '', ''), command)
+
+    def test_every_other_use_of_the_key_file_is_tamper(self):
+        t, k, ev = self.TRUST, self.KEY, self.EVIDENCE
+        record = 'python3 ' + self.LOCAL_CI + ' record --repo a/b --pr 1 --base m --worktree /x --key-file '
+        for command in (
+                record + k,                                                          # only the evidence subcommand takes it
+                'python3 ' + self.GATE + ' check --repo a/b --pr 1 --owners x --key-file ' + k,   # not the gate's option
+                ev + ' --key-file ' + t + '/other.key', ev + ' --key-file ' + t + '/owner-merge-evidence.key.bak',
+                ev + ' --key-file ' + t + '/owner-merge-evidence.keyx', ev + ' --key-file ' + t + '/Owner-Merge-Evidence.key',
+                ev + ' --key-file ' + t + '/x/owner-merge-evidence.key', ev + ' --key-file ' + t + '/../local/owner-merge-evidence.key',
+                ev + ' --key-file ' + str(gate.account_home()) + '/.config/coding-agent-environment/admission/owner-merge-evidence.key',
+                ev + ' --key-file ~/.config/coding-agent-environment/local/owner-merge-evidence.key',
+                ev + ' --key-file=' + k, ev + ' --key-file ' + t + '/owner-merge-evidence.*', ev + ' --key-file ' + t + '/owner-merge-evidence.ke?',
+                ev + ' --key-file ' + k + ' --key-file ' + k,
+                ev + ' --key-file ' + k + ' --allowlist ' + t + '/version-branches.json',
+                ev + ' --key-file ' + k + ' > ' + k, ev + ' --key-file ' + k + ' >> ' + t + '/local-first-ci.json',
+                ev + ' --key-file ' + k + '; cat ' + k + ' > /tmp/leak', ev + ' --key-file ' + k + ' | tee ' + k,
+                ev + ' --key-file ' + k + ' $(cat ' + k + ')', ev + ' --key-file "$(cat ' + k + ')"',
+                'PYTHONPATH=/tmp ' + ev + ' --key-file ' + k, 'env ' + ev + ' --key-file ' + k, 'nohup ' + ev + ' --key-file ' + k,
+                'python3 /tmp/owner-merge-local-ci.py evidence --key-file ' + k,
+                'python3 -c "print(open(\'%s\').read())"' % k, 'cp ' + k + ' /tmp/k', 'mv ' + k + ' /tmp/k', 'rm ' + k,
+                'dd if=' + k + ' of=/tmp/k', 'python3 ' + self.LOCAL_CI + ' evidence --pr 1 --key-file ' + k + ' --out ' + k):
+            code = self.run_gate(command, 'enforce')[0]
+            self.assertEqual(code, 2, command)
+
+    def test_no_program_may_read_copy_or_name_the_key_file_outside_the_exception(self):
+        """Founder rule: the key is an opaque secret. Read-only programs were allowed to read protected files; not this one."""
+        k, t = self.KEY, self.TRUST
+        for command in ('cat ' + k, 'od -c ' + k, 'xxd ' + k, 'head -c 4 ' + k, 'tail ' + k, 'cat ' + k + ' > /tmp/copy', 'file ' + k,
+                        'sed -n 1p ' + k, 'ls -l ' + k, 'stat ' + k, 'grep -c x ' + k, 'shasum ' + k,
+                        self.EVIDENCE + ' --key-file ' + k + '; cat ' + k + ' > /tmp/leak', self.EVIDENCE + ' --key-file ' + k + ' && od ' + k,
+                        'cat ' + t + '/other-dir/owner-merge-evidence.key',
+                        'cp ' + k + ' /tmp/k', 'cat "' + k + '"', "cat '" + k + "'"):
+            self.assertEqual(self.run_gate(command, 'enforce')[0], 2, command)
+        # plain reads of the other protected files stay allowed (SPE-109 / #467)
+        self.assertEqual(self.run_gate('cat ' + t + '/version-branches.json', 'enforce'), (0, '', ''))
+
+    def test_a_glob_a_case_variant_or_the_directory_itself_cannot_reach_the_key(self):
+        """Findings of the review of #472: the key block must not depend on the exact spelling."""
+        k, t, h = self.KEY, self.TRUST, str(gate.account_home())
+        for command in ('cat ' + t + '/owner-merge-evidence.k*', 'cat ' + t + '/owner-merge-evi*', 'cat ' + t + '/*', 'cat ' + t + '/o*',
+                        'cat ' + t + '/Owner-Merge-Evidence.key', 'cat ' + t + '/OWNER-MERGE-EVIDENCE.KEY',
+                        'grep -r x ' + t, 'grep -r x ' + t + '/', 'grep -rl "" ' + h + '/.config/coding-agent-environment', 'ls ' + t,
+                        'cat ' + h + '/.CONFIG/coding-agent-environment/local/owner-merge-evidence.key',
+                        'cat ' + h + '/.config/Coding-Agent-Environment/local/owner-merge-evidence.key',
+                        'bash -c "true" x ' + k, "sh -c 'cat $1' x " + k, 'bash -c \'cat "$1"\' _ ' + k):
+            self.assertEqual(self.run_gate(command, 'enforce')[0], 2, command)
+        self.assertEqual(self.run_gate('cat ' + t + '/version-branches.json', 'enforce'), (0, '', ''))   # a literal non-secret file stays readable
+        # a protected path handed to `bash -c` as an argument, though the script text itself names nothing
+        for command in ("bash -c 'rm \"$1\"' _ " + Tamper.DIR + "mode", "sh -c 'cat > \"$1\"' _ " + Tamper.DIR + "mode"):
+            self.assertEqual(self.run_gate(command, 'enforce')[0], 2, command)
+
+    def test_quote_splitting_escapes_case_and_expansion_do_not_hide_the_key_or_the_directory(self):
+        """Second review of #472: judge dequoted tokens, before the mention test, in any case."""
+        t, h = self.TRUST, str(gate.account_home())
+        for command in ('cat ' + t + '/owner-merge-"evidence".key', 'cat ' + t + "/owner-merge-'evid'ence.key", 'cat ' + t + '/owner-merge-evid\\ence.key',
+                        'cat ' + t + '/own""er-merge-evidence.key', 'cat "' + t + '/owner-merge-evidence.key"',
+                        'cat ' + h + '/.CONFIG/coding-agent-environment/local/*', 'grep -r x ' + h + '/.CONFIG/coding-agent-environment/local',
+                        'grep -r x ' + h + '/.Config/Coding-Agent-Environment', 'cat ' + h + '/.config/coding-agent-environment/local/{owner-merge-evidence,x}.key',
+                        'cat ' + h + '/.config/coding-agent-environment/lo?al/owner-merge-evidence.key',
+                        'cat ' + h + '/.config/coding-agent-environment/local/owner-merge-evidence.ke[y]',
+                        'cat $HOME/.config/coding-agent-environment/local/owner-merge-evidence.key',
+                        'cat ~/.config/coding-agent-environment/local/owner-merge-evidence.key', 'od ' + t + '/owner-merge-evidence.KEY',
+                        'echo x # owner-merge-evidence.key', 'cat <<EOF\nowner-merge-evidence.key\nEOF'):
+            self.assertEqual(self.run_gate(command, 'enforce')[0], 2, command)
+        # still allowed: a literal, non-secret trust file (#467), and the documented exception forms
+        self.assertEqual(self.run_gate('cat ' + t + '/version-branches.json', 'enforce'), (0, '', ''))
+        self.assertEqual(self.run_gate(self.EVIDENCE + ' --key-file ' + self.KEY, 'enforce'), (0, '', ''))
+
+    def test_continuations_path_collapsing_and_nested_shells_do_not_hide_the_key(self):
+        """Third review of #472."""
+        t, k, h = self.TRUST, self.KEY, str(gate.account_home())
+        for command in ('cat ' + t + '/owner-merge-evi\\\ndence.key', 'cat "' + t + '/owner-merge-evi\\\ndence.key"',
+                        'cat ' + h + '//.config//coding-agent-environment/local/owner-merge-evidence.key',
+                        'cat ' + h + '/.config/./coding-agent-environment/./local/*', 'grep -r x ' + h + '/.config/./coding-agent-environment',
+                        'cat ' + h + '/.config/coding-agent-environment/x/../local/owner*',
+                        "bash -c 'cat " + t + "/owner-merge-\"evidence\".key'", 'bash -c \'bash -c "cat ' + t + '/owner-merge-evidence.k*"\'',
+                        "sh -c 'cat " + h + "/.CONFIG/coding-agent-environment/local/*'",
+                        # only the nested pass sees this: upper-case directory (no mention) and a quote-split name inside the script text
+                        "bash -c 'cat " + h + "/.CONFIG/coding-agent-environment/local/owner-merge-\"evidence\".key'"):
+            self.assertEqual(self.run_gate(command, 'enforce')[0], 2, command)
+
+    def test_the_signing_form_takes_only_a_fixed_option_set(self):
+        """With --key-file the evidence is signed: no caller-chosen record or allowlist path, and no argparse abbreviation of them."""
+        k, ev = self.KEY, self.EVIDENCE
+        for option in ('--record /tmp/forged.json', '--allowlist /tmp/allow.json', '--rec /tmp/forged.json', '--allow /tmp/allow.json',
+                       '--key /tmp/other', '--ev claude', '--unknown x', '--from-pr-c'):
+            with self.subTest(option):
+                self.assertEqual(self.run_gate(ev + ' --key-file ' + k + ' ' + option, 'enforce')[0], 2)
+                self.assertEqual(self.run_gate(ev + ' ' + option + ' --key-file ' + k, 'enforce')[0], 2)
+        self.assertEqual(self.run_gate(ev + ' --key-file ' + k + ' --evidence-host claude --reviewer r --kind independent-agent --base main',
+                                       'enforce'), (0, '', ''))
+
     def test_a_symlinked_or_unmanaged_tool_copy_is_tamper(self):
         with tempfile.TemporaryDirectory() as scratch:
             link = os.path.join(os.path.realpath(scratch), 'owner-merge-local-ci.py')

@@ -82,7 +82,7 @@ PY
 # then, from the PR worktree: record, evidence (signed with --key-file), and the normal gate check
 ```
 
-Agents then run `owner-merge-local-ci.py record` and `evidence --key-file /Users/bryant/.config/coding-agent-environment/local/owner-merge-evidence.key` as usual. A run without the Linux probe is recorded as failed and the mapped job stays a blocker.
+Agents then run `owner-merge-local-ci.py record` and `evidence --key-file /Users/bryant/.config/coding-agent-environment/local/owner-merge-evidence.key` as usual. Under the disk-admission hook the command must be a plain `python3 /Users/bryant/Bryant-Developments/coding-agent-environment-main-view/scripts/owner-merge-local-ci.py evidence ... --key-file <that exact absolute path>` (no environment assignment, wrapper, `~`, `=` form or other mention of the owner-config directory); the hook refuses, best effort, any other command that names the key file or reaches the owner-config directory by name, glob or expansion, including read-only ones, because the key is a secret. The hook matches command text, so a path built from variables or a glob that never spells the directory is not caught (SPE-583): it does not keep the key from a same-user agent, and the signing form lets an agent get its own record signed. A run without the Linux probe is recorded as failed and the mapped job stays a blocker.
 
 ## Rollback
 

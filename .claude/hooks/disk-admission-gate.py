@@ -40,6 +40,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import posixpath
 import re
 from pathlib import Path
 import pwd
@@ -688,8 +689,67 @@ UNSAFE_ASSIGNMENTS = re.compile(r'\A(PATH|BASH_ENV|ENV|IFS|LD_\w+|DYLD_\w+)=')
 
 # The owner-merge tools take their trust file as an option value (`record --config`, `check --local-first-config`) and only read it.
 # Naming that file must not look like tampering with the admission directory, but only for that one shape.
-TRUST_CONFIG_PROGRAMS = {'owner-merge-local-ci.py': '--config', 'owner-merge-gate.py': '--local-first-config'}
 TRUST_CONFIG_FILE = re.compile(r'local-first-ci[A-Za-z0-9._-]*\.json\Z')
+KEY_NAME_RE = re.compile(r'owner-merge-evidence\.k', re.I)   # any case, and a glob that stops inside the name
+OWNER_DIRECTORY_RE = re.compile(r'\.config/+coding-agent-environment(/+local)?/*\Z|\.config/+coding-agent-environment/+local/+[^\s]*[*?\[]', re.I)
+OWNER_DIR_MENTION_RE = re.compile(r'\.config/+coding-agent-environment', re.I)
+
+
+def _normal_token(token):
+    """The token as the shell's filesystem would see a path: `//`, `/./` and `a/../b` collapsed."""
+    return posixpath.normpath(token) if '/' in token else token
+
+
+def _names_owner_directory(tokens):
+    """A token that names the owner-config directory itself or an ancestor, a glob under it, or spells it with any shell expansion: only a
+    literal file path can be judged, so these are suspect (any case)."""
+    return any(OWNER_DIRECTORY_RE.search(n) or (OWNER_DIR_MENTION_RE.search(n) and _expands(t))
+               for t in tokens for n in (t, _normal_token(t)))
+
+
+def _key_pre_pass(command, needles):
+    """True when a command names the evidence key (any case, a glob into its name, quote-split or backslash-escaped) or reaches for the
+    owner-config directory by name, glob or expansion, other than as the exception's exact file value. It runs before the mention test and
+    judges the dequoted tokens as well as the raw text, so a spelling the mention test misses (`.CONFIG`, `owner-merge-"evidence".key`) is
+    still judged. Paths built from variables remain a known gap of a text-matching hook (SPE-583)."""
+    if '\\\n' in command and _key_pre_pass(command.replace('\\\n', ''), needles):
+        return True   # a backslash-newline joins the pieces of a name for the shell: judge the joined text too
+    raw_names_key = KEY_NAME_RE.search(command) is not None
+    raw_names_dir = OWNER_DIR_MENTION_RE.search(command) is not None
+    try:
+        simple_commands = split_commands(command)
+    except ValueError:
+        return raw_names_key or raw_names_dir
+    for tokens in simple_commands:   # a nested `bash -c SCRIPT` is judged as a command of its own
+        words = _command_words(tokens)[1]
+        script = _shell_script(words) if words else None
+        if script is not None and _key_pre_pass(script, needles):
+            return True
+    hot = [tokens for tokens in simple_commands
+           if any(KEY_NAME_RE.search(_normal_token(t)) for t in tokens) or _names_owner_directory(tokens)]
+    if not hot:
+        return raw_names_key   # the name is in the raw text but in no token (a comment or a here-document body): refuse, do not guess
+    if any(mark in command for mark in ('<<', '>(', '<(', '`', '$(', '${')):
+        return True
+    line_assigns = any(_command_words(tokens)[0] for tokens in simple_commands)
+    for tokens in hot:
+        assignments, words = _command_words(tokens)
+        if not (words and _trust_config_run(tokens, assignments or line_assigns, words, needles) and _redirects_ok(tokens, needles)):
+            return True
+    return False
+
+
+TRUST_KEY_FILE = re.compile(r'owner-merge-evidence\.key\Z')
+# With --key-file the evidence is signed, so only these options may travel with it: no --record or --allowlist (a path the caller picks) and no
+# abbreviation (argparse accepts --rec for --record; an abbreviation is not in this set, so it refuses).
+SIGNING_EVIDENCE_OPTIONS = frozenset({'--repo', '--pr', '--head', '--base', '--from-pr-comment', '--reviewer', '--kind', '--require',
+                                      '--evidence-host', '--config', '--key-file'})
+# tool -> option -> (allowed file name, required subcommand or None). The tools only read these files: --config and --local-first-config are
+# loaded as owner trust files, --key-file is handed to load_key and only an HMAC of the evidence is written; no value is printed.
+TRUST_OPTIONS = {
+    'owner-merge-local-ci.py': {'--config': (TRUST_CONFIG_FILE, None), '--key-file': (TRUST_KEY_FILE, 'evidence')},
+    'owner-merge-gate.py': {'--local-first-config': (TRUST_CONFIG_FILE, None)},
+}
 
 
 def trust_tool_dirs():
@@ -707,33 +767,39 @@ def _tool_location_ok(script):
 
 
 def _trust_config_run(tokens, assignments, words, needles):
-    """True for `python3 <owner-merge tool> ... <its option> <local-first-ci*.json under the owner-config local dir> ...` and nothing else.
+    """True for `python3 <owner-merge tool> SUBCOMMAND ... <its option> <the exact owner file under the owner-config local dir> ...` and nothing else.
 
     The command is exactly `python3 SCRIPT ARGS`: no wrapper, option or keyword was stripped in front of it (`env -S...`, `env -P...`,
-    `/tmp/evil/env`), and no environment assignment (PYTHONPATH and friends change what python imports), the tool at an allowed real location, the option
-    spelled as a separate word, and every other argument free of any mention of the protected directories, expansions and path tricks.
+    `/tmp/evil/env`), and no environment assignment (PYTHONPATH and friends change what python imports), the tool at an allowed real location, each
+    option spelled as a separate word, used once, naming a file the table allows (and only after the subcommand the table requires), and every
+    other argument free of any mention of the protected directories, expansions and path tricks.
     """
     if assignments or list(tokens[:len(words)]) != list(words) or len(words) < 3 or os.path.basename(words[0]) not in ('python3', 'python') or \
             ('/' in words[0] and not TRUSTED_BIN.match(words[0])):
         return False
-    script, option = words[1], TRUST_CONFIG_PROGRAMS.get(os.path.basename(words[1]))
-    if option is None or DYNAMIC.search(script) or _mentions(script, needles) or not _tool_location_ok(script):
+    script = words[1]
+    options = TRUST_OPTIONS.get(os.path.basename(script))
+    if options is None or DYNAMIC.search(script) or _mentions(script, needles) or not _tool_location_ok(script):
         return False
     trust_dir = str(account_home() / '.config/coding-agent-environment/local')
-    seen = 0
+    seen = set()
     arguments = words[2:]
     for index, argument in enumerate(arguments):
-        if argument == option:
+        if argument in options:
+            allowed, subcommand = options[argument]
             value = arguments[index + 1] if index + 1 < len(arguments) else ''
-            if os.path.dirname(value) != trust_dir or not TRUST_CONFIG_FILE.match(os.path.basename(value)) \
+            if argument in seen or (subcommand is not None and arguments[0] != subcommand) \
+                    or os.path.dirname(value) != trust_dir or not allowed.match(os.path.basename(value)) \
                     or os.path.normpath(value) != value or DYNAMIC.search(value) or '\\' in value:
                 return False
-            seen += 1
-        elif index > 0 and arguments[index - 1] == option:
+            seen.add(argument)
+        elif index > 0 and arguments[index - 1] in options:
             continue    # the value just validated
         elif _mentions(argument, needles) or _expands(argument) or argument.startswith('~') or '..' in argument.split('/'):
             return False
-    return seen == 1
+    if '--key-file' in seen and any(a.startswith('-') and a not in SIGNING_EVIDENCE_OPTIONS for a in arguments):
+        return False
+    return bool(seen)
 
 
 def tamper_suspect(command, needles=(STATE_NEEDLE,)):
@@ -744,6 +810,8 @@ def tamper_suspect(command, needles=(STATE_NEEDLE,)):
     command on the line, cd, xargs, heredocs, command substitution, process substitution, backticks, function
     definitions, interpreters and unparsable lines are suspect, so a decoy mention cannot clear a writer.
     """
+    if _key_pre_pass(command, needles):
+        return True
     if not _mentions(command, needles):
         return False
     if any(mark in command for mark in ('<<', '>(', '<(', '`', '$(', '${')):
@@ -769,7 +837,8 @@ def tamper_suspect(command, needles=(STATE_NEEDLE,)):
             return True
         script = _shell_script(words)
         if script is not None:
-            if tamper_suspect(script, needles):
+            # `bash -c SCRIPT ARG...`: the script is judged on its own, and a protected path handed over as an argument is suspect too
+            if tamper_suspect(script, needles) or any(_mentions(t, needles) for t in tokens if t != script):
                 return True
             continue
         if _trust_config_run(tokens, assignments or line_assigns, words, needles) and _redirects_ok(tokens, needles):
