@@ -1286,6 +1286,18 @@ def _int(x):
 
 # What the recorder derives from the PR so a detached local run sees what hosted CI would (head ref, title, merge-base).
 LOCAL_CONTEXT_KEYS = {"PULL_BRANCH", "PR_TITLE", "GIT_BASE"}
+# The Jira GitHub app appends a link to any comment that names an issue key, which makes the comment "edited" and so untrusted below. The
+# posted record therefore carries the PR branch and title with the key's hyphen masked (HORO-2539 -> HORO_2539); the checks themselves still run with
+# the true values, and the gate compares the record with the same mask applied to the live PR. Only the key shape is lossy.
+ISSUE_KEY_RE = re.compile(r"\b([A-Z][A-Z0-9]+)-([0-9]+)\b")
+
+
+def mask_issue_keys(text):
+    return ISSUE_KEY_RE.sub(r"\1_\2", text) if isinstance(text, str) else text
+
+
+def masked_local_context(branch, title, base_sha):
+    return {"PULL_BRANCH": mask_issue_keys(branch), "PR_TITLE": mask_issue_keys(title), "GIT_BASE": base_sha}
 
 
 def parse_local_record(rec):
@@ -1424,7 +1436,7 @@ def local_first_basis(run, repo, pr, base, head, p, meta, me, texts_meta, raw_bo
             or {c["name"]: c["platform"] for c in rec["commands"] if "platform" in c} != cfg.get("platforms", {}) \
             or {c["name"]: c["arch"] for c in rec["commands"] if "arch" in c} != cfg.get("archs", {}):
         return reasons + ["LOCAL_CI_COMMANDS_MISMATCH: the recorded commands or environment are not exactly the owner's configured checks, in order"], wait, facts
-    if rec["context"] != {"PULL_BRANCH": p.get("headRefName"), "PR_TITLE": p.get("title"), "GIT_BASE": rec["base_sha"]}:
+    if rec["context"] != masked_local_context(p.get("headRefName"), p.get("title"), rec["base_sha"]):
         return reasons + ["LOCAL_CI_CONTEXT_MISMATCH: the record's PR branch, title or base differ from the PR now; rerun the local checks"], wait, facts
     age_anchor = min(_stamp(c["started_at"]) for c in rec["commands"]) if standing_admin_reason else max(finished)
     if now - age_anchor > cfg["max_age_hours"] * 3600:
