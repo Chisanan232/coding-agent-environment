@@ -2370,6 +2370,17 @@ class SkippedRequiredCheckAndAdminLabel(unittest.TestCase):
         self.assertNotIn("lint", reasons[0])          # only required names are listed
         self.assertEqual(omg.REASON_TABLE["RUNNER_SKIPPED_REQUIRED_CHECK_UNCOVERED"][:2], (omg.ASK, "owner_enrolls_local_equivalent_ci"))
 
+    def test_skipped_names_come_from_the_rollup_and_exclude_path_filtered_shapes(self):
+        checks = [{"name": "rust", "conclusion": "SKIPPED"}, {"name": "lint", "conclusion": "SKIPPED"}, {"name": "lint", "conclusion": "SUCCESS"},
+                  {"name": "docs", "conclusion": "SUCCESS"}, {"context": "ci/x", "state": "SUCCESS"}, {"conclusion": "SKIPPED"}]
+        self.assertEqual(omg.skipped_check_names(checks), ["rust"])        # lint has a SUCCESS entry: the runner's path-filter rule judges it
+        self.assertEqual(omg.skipped_check_names([]), [])
+        self.assertEqual(omg.skipped_check_names([{"name": "a", "conclusion": "SUCCESS"}]), [])
+        home = self.home_with(self.BASE)
+        self.assertEqual(omg.runner_reviewer_reasons(home, "horonomy/circinus", {"skipped_checks": omg.skipped_check_names(
+            [{"name": "rust", "conclusion": "SKIPPED"}, {"name": "rust", "conclusion": "SUCCESS"}])}), [])
+        self.assertTrue(omg.runner_reviewer_reasons(home, "horonomy/circinus", {"skipped_checks": omg.skipped_check_names(checks)}))
+
     def test_enrolled_repo_no_skip_other_repo_or_admin_path_is_not_refused(self):
         enrolled = self.home_with({**self.BASE, "local_equivalent_ci": True, "required_local_checks": ["rust"]})
         self.assertEqual(omg.runner_reviewer_reasons(enrolled, "horonomy/circinus", {"skipped_checks": ["rust"]}), [])   # runner decides with evidence
@@ -2379,7 +2390,7 @@ class SkippedRequiredCheckAndAdminLabel(unittest.TestCase):
         self.assertEqual(omg.runner_reviewer_reasons(plain, "other/repo", {"skipped_checks": ["rust"]}), [])
         self.assertEqual(omg.runner_reviewer_reasons(plain, "horonomy/circinus", {"skipped_checks": ["rust"], "standing_admin_merge": True}), [])
 
-    def test_a_skipped_check_is_never_counted_as_a_pass_by_this_reason(self):
+    def test_name_match_is_case_insensitive_and_only_adds_a_refusal(self):
         # the reason only adds a refusal; it can never turn a skipped check into success
         home = self.home_with(self.BASE)
         self.assertTrue(omg.runner_reviewer_reasons(home, "horonomy/circinus", {"skipped_checks": ["RUST"]}))            # case-insensitive
