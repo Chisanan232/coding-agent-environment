@@ -1836,6 +1836,144 @@ class PathFilteredSkip(Base):
         self.assertEqual(omr.check_argv(["api", "repos/a/b/actions/runs/1/jobs?per_page=100"]), "run-jobs")
 
 
+class SkippedBillingEquivalent(Base):
+    """FOUNDER-1227-FORNX516-B: a required check whose rollup holds a path-filtered SKIPPED entry AND a never-started,
+    billing-annotated entry of the same workflow may be covered by a same-named local pass. Each proof alone never qualifies."""
+    BILL_RUN, BILL_JOB = "7", "99"
+    LOCAL = {"classification": "LOCAL_EQUIVALENT_PASS", "head": HEAD, "run_at": "2026-10-20T11:00:00Z",
+             "checks": [{"name": "ci", "exit_code": 0, "tests": 12}]}
+
+    def setUp(self):
+        super().setUp()
+        self.enable()
+
+    def enable(self, **local_over):
+        self.allow.write_text(json.dumps(allow_doc(local_equivalent_ci=True)))
+        local = dict(self.LOCAL, **local_over)
+        self.write_evidence(local_ci=local)
+
+    def build(self, billing=True, skip=True, verdict="FAILURE", mutate=None, **kw):
+        url = lambda run, job: f"https://github.com/{REPO}/actions/runs/{run}/job/{job}"
+        entries = [green()[1]]
+        cr = []
+        app = {"slug": "github-actions"}
+        if skip:
+            entries.append({"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SKIPPED",
+                            "detailsUrl": url(SKIP_RUN, SKIP_JOB)})
+            cr.append({"id": int(SKIP_JOB), "name": "ci", "head_sha": HEAD, "app": app, "status": "completed", "conclusion": "skipped"})
+        if billing:
+            entries.append({"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": verdict,
+                            "detailsUrl": url(self.BILL_RUN, self.BILL_JOB)})
+            cr.append({"id": int(self.BILL_JOB), "name": "ci", "head_sha": HEAD, "app": app, "status": "completed", "conclusion": "failure"})
+        gh = FakeGh(base_pr(statusCheckRollup=entries), **kw)
+        gh.runs = lambda name: {"total_count": len(cr), "check_runs": cr if name == "ci" else []}
+        gh.jobs = {SKIP_JOB: (0, _job(SKIP_JOB, SKIP_RUN, conclusion="skipped", steps=False)),
+                   self.BILL_JOB: never_ran(run_id=int(self.BILL_RUN))}
+        gate = _job("40", SKIP_RUN, name="changes")
+        gh.actions = {SKIP_RUN: (0, _run(SKIP_RUN, "pull_request")),
+                      self.BILL_RUN: (0, _run(self.BILL_RUN, "push", conclusion="failure")),
+                      f"{SKIP_RUN}/jobs?per_page=100": (0, {"total_count": 2, "jobs": [
+                          gate, _job(SKIP_JOB, SKIP_RUN, conclusion="skipped", steps=False)]})}
+        if mutate:
+            mutate(gh, cr)
+        return gh
+
+    def refused(self, gh):
+        code, rec = self.go(gh, dry=True)
+        self.assertEqual(code, omr.EXIT_REFUSED, rec)
+        self.assertEqual(gh.merges(), [])
+        self.assertTrue(any(r.startswith("check ci is") for r in rec["reasons"]), rec["reasons"])
+
+    def test_both_proofs_plus_a_same_named_local_pass_are_accepted_and_labelled_unavailable(self):
+        code, rec = self.go(self.build(), dry=True)
+        self.assertEqual(code, omr.EXIT_OK, rec)
+        self.assertEqual(rec["checks"]["skipped_billing_equivalents"], ["ci"])
+        self.assertEqual(rec["checks"]["ci_class"], "CI_UNAVAILABLE_EXTERNAL")   # never reported as CI_PASS
+
+    def test_a_real_merge_runs_once_and_the_pending_audit_record_names_the_equivalent(self):
+        gh = self.build()
+        code, rec = self.go(gh)
+        self.assertEqual((code, rec["outcome"], len(gh.merges())), (omr.EXIT_OK, "MERGED", 1), rec)
+        self.assertEqual(self.records()[0]["checks"]["skipped_billing_equivalents"], ["ci"])
+
+    def test_a_skipped_job_with_no_billing_proof_is_refused(self):
+        self.refused(self.build(billing=False))                                   # the #394 shape: hosted CI ran, only a skip
+        self.refused(self.build(mutate=lambda gh, cr: gh.annotations.__setitem__(self.BILL_JOB, ["The job was not started for another reason"])))
+        self.refused(self.build(mutate=lambda gh, cr: gh.annotations.__setitem__(self.BILL_JOB, [])))
+
+    def test_a_cancelled_entry_needs_its_own_billing_annotation_not_a_sibling_cancel(self):
+        def m(gh, cr):
+            gh.annotations[self.BILL_JOB] = ['The strategy configuration was canceled because "other" failed']
+        self.refused(self.build(verdict="CANCELLED", mutate=m))
+
+    def test_billing_without_a_proven_path_filtered_skip_does_not_use_this_route(self):
+        gh = self.build(skip=False)   # the plain billing exception covers this shape; it is not this mechanism
+        code, rec = self.go(gh, dry=True)
+        self.assertEqual(code, omr.EXIT_OK, rec)
+        self.assertEqual(rec["checks"]["skipped_billing_equivalents"], [])
+        def not_gated(gh, cr):   # the skip is not gated by a sibling that really ran
+            gh.actions[f"{SKIP_RUN}/jobs?per_page=100"] = (0, {"total_count": 1, "jobs": [_job(SKIP_JOB, SKIP_RUN, conclusion="skipped", steps=False)]})
+        self.refused(self.build(mutate=not_gated))
+
+    def test_a_real_failure_or_executed_job_is_never_covered(self):
+        self.refused(self.build(mutate=lambda gh, cr: gh.jobs.__setitem__(self.BILL_JOB, never_ran(run_id=7, steps=[{"name": "run"}]))))
+        self.refused(self.build(mutate=lambda gh, cr: gh.jobs.__setitem__(self.BILL_JOB, never_ran(run_id=7, runner_id=17))))
+        self.refused(self.build(verdict="TIMED_OUT"))
+        self.refused(self.build(verdict="ACTION_REQUIRED"))
+
+    def test_sha_drift_refuses(self):
+        self.refused(self.build(mutate=lambda gh, cr: gh.jobs.__setitem__(self.BILL_JOB, never_ran(run_id=7, head_sha=OTHER))))
+        self.refused(self.build(mutate=lambda gh, cr: gh.actions.__setitem__(self.BILL_RUN, (0, _run(self.BILL_RUN, "push", head_sha=OTHER)))))
+        self.refused(self.build(mutate=lambda gh, cr: gh.jobs.__setitem__(SKIP_JOB, (0, _job(SKIP_JOB, SKIP_RUN, conclusion="skipped", steps=False, head_sha=OTHER)))))
+        self.enable(head=OTHER)                                                  # the local evidence is for another head
+        code, rec = self.go(self.build(), dry=True)
+        self.assertEqual(code, omr.EXIT_REFUSED, rec)
+
+    def test_the_billing_run_must_be_the_same_workflow_as_the_skip(self):
+        self.refused(self.build(mutate=lambda gh, cr: gh.actions.__setitem__(self.BILL_RUN, (0, _run(self.BILL_RUN, "push", conclusion="failure", workflow_id=78)))))
+        self.refused(self.build(mutate=lambda gh, cr: gh.actions.__setitem__(self.BILL_RUN, (0, _run(self.BILL_RUN, "push", conclusion="failure", path=".github/workflows/other.yml")))))
+
+    def test_unknown_source_refuses(self):
+        def foreign(gh, cr):
+            cr[1]["app"] = {"slug": "some-integration"}
+        self.refused(self.build(mutate=foreign))
+        self.refused(self.build(mutate=lambda gh, cr: gh.actions.__setitem__(SKIP_RUN, (0, _run(SKIP_RUN, "pull_request_target")))))
+
+    def test_missing_or_non_passing_or_other_named_local_evidence_refuses(self):
+        self.write_evidence()                                                    # no local_ci block at all
+        self.refused(self.build())
+        self.enable(checks=[{"name": "other", "exit_code": 0, "tests": 1}])      # not the same job name
+        self.refused(self.build())
+        self.enable(checks=[{"name": "ci", "exit_code": 1, "tests": 1}])          # a failing local run
+        code, rec = self.go(self.build(), dry=True)
+        self.assertNotEqual(code, omr.EXIT_OK, rec)
+        self.enable(classification="LOCAL_EQUIVALENT_FAIL")
+        code, rec = self.go(self.build(), dry=True)
+        self.assertNotEqual(code, omr.EXIT_OK, rec)
+
+    def test_the_route_is_off_unless_the_repository_enrolled_local_equivalent_ci(self):
+        self.allow.write_text(json.dumps(allow_doc()))
+        self.refused(self.build())
+
+    def test_holds_and_other_blockers_still_refuse(self):
+        for over, needle in ((dict(isDraft=True), "PR is a draft"), (dict(mergeable="CONFLICTING"), "mergeable is CONFLICTING")):
+            with self.subTest(needle):
+                gh = self.build()
+                gh.pr = dict(gh.pr, **over)
+                code, rec = self.go(gh, dry=True)
+                self.assertEqual(code, omr.EXIT_REFUSED, rec)
+                self.assertIn(needle, " | ".join(rec["reasons"]))
+        other = {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE"}
+        gh = self.build()
+        gh.pr = dict(gh.pr, statusCheckRollup=gh.pr["statusCheckRollup"] + [other])
+        code, rec = self.go(gh, dry=True)
+        self.assertEqual(code, omr.EXIT_REFUSED, rec)                            # any other non-passing check
+
+    def test_a_local_pass_cannot_cover_a_skip_that_has_no_billing_entry_via_required_local_checks(self):
+        self.allow.write_text(json.dumps(allow_doc(local_equivalent_ci=True, required_local_checks=["ci"])))
+        self.refused(self.build(billing=False))
+
+
 class RequiredLocalChecks(Base):
     """Per-repo required_local_checks: the runner refuses unless evidence local_ci passed every named check at this head."""
 
