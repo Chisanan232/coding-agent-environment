@@ -752,6 +752,8 @@ def tamper_suspect(command, needles=(STATE_NEEDLE,)):
         simple_commands = split_commands(command)
     except ValueError:
         return True
+    # An assignment anywhere on the line (`HOME=/tmp/evil; python3 ...`) reaches a later command: it disables the trust-file exception.
+    line_assigns = any(_command_words(tokens)[0] for tokens in simple_commands)
     for tokens in simple_commands:
         assignments, words = _command_words(tokens)
         if any(UNSAFE_ASSIGNMENTS.match(a) or _mentions(a, needles) for a in assignments):
@@ -770,7 +772,7 @@ def tamper_suspect(command, needles=(STATE_NEEDLE,)):
             if tamper_suspect(script, needles):
                 return True
             continue
-        if _trust_config_run(tokens, assignments, words, needles) and _redirects_ok(tokens, needles):
+        if _trust_config_run(tokens, assignments or line_assigns, words, needles) and _redirects_ok(tokens, needles):
             continue
         if not _read_only(tokens, words, needles):
             return True
