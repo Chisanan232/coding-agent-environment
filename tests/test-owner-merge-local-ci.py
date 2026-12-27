@@ -546,6 +546,21 @@ class Recorder(unittest.TestCase):
     def log_text(self):
         return pathlib.Path(self.logs, self.log_names()[0]).read_text()
 
+    def test_a_ticket_keyed_pr_is_recorded_with_the_key_masked_but_the_checks_see_the_true_values(self):
+        """The Jira GitHub app edits any comment naming an issue key, which the gate then refuses as edited: the posted record must carry none."""
+        self.pr_info.update(headRefName="mvp-1.0/HORO-2549/feat/x", title="[HORO-2549] feat: x")
+        dump = py("import os; print(*(os.environ.get(k, '<unset>') for k in ('PULL_BRANCH', 'PR_TITLE')), sep='\\n')")
+        code, out, err = self.record(dump)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.log_text().split("\n")[:2], ["mvp-1.0/HORO-2549/feat/x", "[HORO-2549] feat: x"])   # checks run with the true values
+        self.assertIsNone(omg.ISSUE_KEY_RE.search(out), out)
+        parsed = json.loads(out.split(" ", 1)[1])
+        self.assertEqual(parsed["context"], {"PULL_BRANCH": "mvp-1.0/HORO_2549/feat/x", "PR_TITLE": "[HORO_2549] feat: x", "GIT_BASE": self.base_sha})
+        omg.parse_local_record(parsed)
+        tag = "%s-7" % REPO.replace("/", "__")
+        persisted = json.loads(pathlib.Path(rec.record_path(self.logs, self.head, tag)).read_text())
+        self.assertEqual(persisted, parsed)   # the standing-admin check requires the private record to equal the posted one
+
     def test_checks_get_the_hosted_context_and_the_record_carries_it(self):
         dump = py("import os; print(*(os.environ.get(k, '<unset>') for k in ('PULL_BRANCH', 'PR_TITLE', 'GIT_BASE', 'CARGO_TARGET_DIR')), sep='\\n')")
         code, out, err = self.record(dump)
@@ -677,6 +692,23 @@ class Evidence(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(self.record_file).st_mode), 0o600)
         self.assertEqual("OWNER-MERGE-LOCAL-CI " + pathlib.Path(self.record_file).read_text().strip(), self.printed.strip())
         self.assertEqual([n for n in os.listdir(self.logs) if n.endswith(".tmp")], [])
+
+    def test_a_ticket_keyed_pr_evidence_takes_the_masked_record_and_refuses_the_unmasked_one(self):
+        keyed = {"headRefName": "mvp-1.0/HORO-2549/feat/x", "title": "[HORO-2549] feat: x"}
+        self.pr_info.update(keyed)
+        self.live.update(keyed)
+        os.unlink(self.record_file)
+        self.record_it()
+        self.assertEqual(self.code, 0)
+        code, out, err = self.evidence()
+        self.assertEqual(code, 0, err)
+        raw = json.loads(pathlib.Path(self.record_file).read_text())
+        self.assertEqual(raw["context"]["PULL_BRANCH"], "mvp-1.0/HORO_2549/feat/x")
+        raw["context"].update(PULL_BRANCH=keyed["headRefName"], PR_TITLE=keyed["title"])
+        os.unlink(self.record_file)
+        pathlib.Path(self.record_file).write_text(json.dumps(raw, separators=(",", ":")) + "\n")
+        os.chmod(self.record_file, 0o600)
+        self.refused("PR head ref")
 
     def test_a_symlinked_record_target_is_refused_before_any_check_runs(self):
         os.unlink(self.record_file)

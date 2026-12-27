@@ -238,7 +238,9 @@ independent review. Skipping a hosted check that would have failed: only owner-l
   (which must report the worktree HEAD), `GIT_BASE` (the merge base) and a repo-local `CARGO_TARGET_DIR` (`<worktree>/target`, which must be
   git-ignored), because the detached worktree has no branch and the host's cargo `build.target-dir` is shared across worktrees. The record
   carries the first three as `context`; a changed PR title or branch, or a record without `context`, is `LOCAL_CI_CONTEXT_MISMATCH` or
-  `LOCAL_CI_MALFORMED` and the checks must be rerun.
+  `LOCAL_CI_MALFORMED` and the checks must be rerun. In the posted `context` a Jira issue key in the branch or title has its hyphen masked
+  (`HORO-2549` becomes `HORO_2549`), so the Jira GitHub app finds nothing to link and the comment stays unedited; the checks still run with the
+  true values and the gate compares the record with the same mask applied to the live PR.
 - A macOS local run does not cover hosted windows or ubuntu legs (`not_covered` makes that visible).
 - A malformed or untrusted default trust file makes every `--ci-exception` run exit 3 (ERROR/DENY), including for repositories that do not
   use this basis. This is fail-closed by design; fix or remove the file.
