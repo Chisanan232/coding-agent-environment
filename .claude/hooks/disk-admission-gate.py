@@ -692,17 +692,29 @@ TRUST_CONFIG_PROGRAMS = {'owner-merge-local-ci.py': '--config', 'owner-merge-gat
 TRUST_CONFIG_FILE = re.compile(r'local-first-ci[A-Za-z0-9._-]*\.json\Z')
 
 
-def _trust_config_run(words, needles):
+def _tool_location_ok(script):
+    """The owner-merge tool is the managed runtime copy or a script of a checkout of this repository: absolute, normalized, no symlink."""
+    if not os.path.isabs(script) or os.path.normpath(script) != script or os.path.realpath(script) != script or not os.path.isfile(script):
+        return False
+    scripts_dir = os.path.dirname(script)
+    if scripts_dir == str(account_home() / '.local/lib/coding-agent-environment/scripts'):
+        return True
+    checkout = os.path.dirname(scripts_dir)
+    return os.path.basename(scripts_dir) == 'scripts' and os.path.isfile(os.path.join(checkout, '.claude/hooks/disk-admission-gate.py')) \
+        and os.path.exists(os.path.join(checkout, '.git'))
+
+
+def _trust_config_run(assignments, words, needles):
     """True for `python3 <owner-merge tool> ... <its option> <local-first-ci*.json under the owner-config local dir> ...` and nothing else.
 
-    Every other argument must be free of any mention of the protected directories, of expansions and of path tricks, the script must
-    not sit in a scratch area (a planted copy), and the option must be the one that tool reads, spelled as a separate word.
+    No environment assignment (PYTHONPATH and friends change what python imports), the tool at an allowed real location, the option
+    spelled as a separate word, and every other argument free of any mention of the protected directories, expansions and path tricks.
     """
-    if len(words) < 3 or os.path.basename(words[0]) not in ('python3', 'python') or \
+    if assignments or len(words) < 3 or os.path.basename(words[0]) not in ('python3', 'python') or \
             ('/' in words[0] and not TRUSTED_BIN.match(words[0])):
         return False
     script, option = words[1], TRUST_CONFIG_PROGRAMS.get(os.path.basename(words[1]))
-    if option is None or SAFE_SINKS.match(script) or script.startswith('-') or DYNAMIC.search(script) or _mentions(script, needles):
+    if option is None or DYNAMIC.search(script) or _mentions(script, needles) or not _tool_location_ok(script):
         return False
     trust_dir = str(account_home() / '.config/coding-agent-environment/local')
     seen = 0
@@ -755,7 +767,7 @@ def tamper_suspect(command, needles=(STATE_NEEDLE,)):
             if tamper_suspect(script, needles):
                 return True
             continue
-        if _trust_config_run(words, needles) and _redirects_ok(tokens, needles):
+        if _trust_config_run(assignments, words, needles) and _redirects_ok(tokens, needles):
             continue
         if not _read_only(tokens, words, needles):
             return True
