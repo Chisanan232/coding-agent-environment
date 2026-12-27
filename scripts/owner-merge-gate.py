@@ -122,6 +122,17 @@ def runner_reviewer_reasons(home, repo, facts):
             + allowlist_skipped_reasons(home, repo, facts))
 
 
+def skipped_check_names(checks):
+    """Names whose every entry is SKIPPED. A name that also has a SUCCESS entry is the shape of a path-filtered skip, which the runner
+    judges itself (SPE-159), so it is left out and never refused here."""
+    seen = {}
+    for c in checks:
+        name = c.get("name") or c.get("context")
+        if name:
+            seen.setdefault(str(name), set()).add((c.get("conclusion") or c.get("state") or "").upper())
+    return sorted(n for n, v in seen.items() if "SKIPPED" in v and "SUCCESS" not in v)
+
+
 def allowlist_skipped_reasons(home, repo, facts):
     """SPE-590: the gate counts a SKIPPED check as green, but the runner never does unless the repository enrolled
     local_equivalent_ci (then it needs a same-named local pass, proven at run time). Name the one missing proof here instead of
@@ -1720,7 +1731,7 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
                 reasons.append("REVIEW_NOT_INDEPENDENT: reviewer id is the author or coordinator")
             apply_reviewer_provenance(texts, head, facts, reasons)
     checks = hosted_checks
-    skipped = sorted({str(c.get("name") or c.get("context")) for c in checks if (c.get("conclusion") or "").upper() == "SKIPPED"})
+    skipped = skipped_check_names(checks)
     if skipped:   # only present when a check was skipped, so every verdict without one keeps exactly its old facts
         facts["skipped_checks"] = skipped
     failed = [c.get("name") or c.get("context") for c in checks
