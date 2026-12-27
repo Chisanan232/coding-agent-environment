@@ -1279,6 +1279,74 @@ def unavailable_checks(runner, repo, facts, head, cfg, local, notes=None):
     return frozenset(exempt)
 
 
+def skipped_equivalents(runner, repo, facts, head, cfg, local, notes=None):
+    """(path_only, with_billing): required checks a same-named LOCAL equivalent may stand in for although the hosted rollup shows
+    a SKIPPED entry (owner rules FOUNDER-1227-FORNX516-B and -VARIANT). A SKIPPED entry is never a success by itself. Any API
+    error, malformed datum or ambiguity means the check keeps blocking exactly as before. A name qualifies only when ALL hold:
+      1. every SKIPPED entry of the name passes skip_is_path_filtered (a never-started job of a trusted pull_request run at this
+         exact head: zero steps, no runner, in a green run whose gating sibling job really executed), all in one workflow;
+      2. every other entry of the name is SUCCESS, or a hosted job of this head that never started (zero steps, no runner) and
+         carries GitHub's own billing annotation (a sibling-cancel does not count) in a run of the SAME workflow as the skip;
+         any other verdict, a missing entry kind, or a non-Actions check run of that name refuses;
+      3. the local evidence (load_evidence: fresh, head-pinned, complete, signed where the repository requires it) lists a check
+         of exactly the same name that passed, on a platform its OS label allows (no required_local_checks or mapping route).
+    The billing entry is optional: a path-proven skip is enough. What the API cannot show is the gating job's outputs; the
+    evidence for the skip is the executed sibling plus the green run, and the same-named local pass is what covers the code.
+    `path_only` names have no billing entry, `with_billing` names have one."""
+    if local is None or not cfg["local_equivalent_ci"]:
+        return frozenset(), frozenset()
+    rollup = facts.get("statusCheckRollup")
+    if not isinstance(rollup, list):
+        return frozenset(), frozenset()
+    files = facts.get("files")
+    if not isinstance(files, list) or len(files) >= 100 or not all(isinstance(f, dict) and isinstance(f.get("path"), str) for f in files) \
+            or any(f["path"].startswith(".github/") or f["path"].rsplit("/", 1)[-1] in ("action.yml", "action.yaml")
+                   or f.get("changeType") not in ("ADDED", "MODIFIED", "DELETED", "CHANGED") for f in files):
+        # Fail closed on the change type: a rename or copy lists only its new path (the old one could have been under .github/),
+        # and a missing or unknown type proves nothing.
+        # A PR that edits anything under .github/ or any composite action could have made its own skip; an unknown or truncated list proves
+        # nothing. Gating scripts outside .github/ are not recognised: the same-named local pass on the exact head is what covers the code.
+        return frozenset(), frozenset()
+    path_only, with_billing = set(), set()
+    for name in cfg["required_checks"]:
+        if name in cfg.get("hosted_equivalents", {}):
+            continue   # an owner-mapped hosted job is judged by its mapping (platform and architecture pins) only, never by a same-name pass
+        if name not in local or hosted_platform_problem(name, recorded_platform(local, name)):
+            continue
+        entries = [(c, check_entry(c)[1]) for c in rollup if check_entry(c)[0] == name]
+        skipped = [c for c, v in entries if v == "SKIPPED"]
+        blocked = [c for c, v in entries if v in NOT_EXECUTED_VERDICTS]
+        if not skipped or any(v != "SUCCESS" and v != "SKIPPED" and v not in NOT_EXECUTED_VERDICTS for _, v in entries):
+            continue
+        try:
+            listing = actions_runs_of(runner, repo, head, name)
+            need(listing is not None)
+            blocked_ids = set()
+            for c in blocked:
+                m = JOB_RUN_URL_RE.fullmatch(c.get("detailsUrl") or "") if c.get("__typename") == "CheckRun" else None
+                need(m is not None)
+                blocked_ids.add(int(m.group(3)))
+            # Every check run of this name at this head is accounted for: completed and skipped or success, or one of the
+            # billing-blocked jobs proven below. A failing run missing from the rollup must not hide behind the rest.
+            need(all(real_id(r.get("id")) and r.get("status") == "completed"
+                     and (r.get("conclusion") in ("skipped", "success") or r["id"] in blocked_ids) for r in listing))
+            runs = [skip_is_path_filtered(runner, repo, c, name, head) for c in skipped]
+            need(all(r["workflow_id"] == runs[0]["workflow_id"] for r in runs))
+            skip_file = WORKFLOW_PATH_RE.fullmatch(runs[0]["path"]).group(1)
+            for c in blocked:
+                m = JOB_RUN_URL_RE.fullmatch(c.get("detailsUrl") or "") if c.get("__typename") == "CheckRun" else None
+                need(m is not None and m.group(1).lower() == repo.lower())
+                need(job_never_ran(runner, repo, m.group(3), name, head, m.group(2)))
+                need(billing_cause(runner, repo, m.group(3))[0])
+                brun = trusted_run(runner, repo, m.group(2), head, TRUSTED_RUN_EVENTS)
+                need(brun["workflow_id"] == runs[0]["workflow_id"]
+                     and WORKFLOW_PATH_RE.fullmatch(brun["path"]).group(1) == skip_file)
+        except (Unproven, RuntimeError):
+            continue
+        (with_billing if blocked else path_only).add(name)
+    return frozenset(path_only), frozenset(with_billing)
+
+
 def unstable_is_covered(rollup, required, exempt):
     """mergeStateStatus UNSTABLE means only non-required checks are not green. It is acceptable only when something
     was exempted and no rollup entry blocks by the same rule as summarize_checks (so nothing is pending, or an
@@ -1406,6 +1474,8 @@ def evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin=None):
     digest, local = load_evidence(evidence, head, repo, pr, base, cfg, key, clock())
     notes = []
     exempt = unavailable_checks(runner, repo, facts, head, cfg, local, notes)
+    skip_path, skip_billing = skipped_equivalents(runner, repo, facts, head, cfg, local, notes)
+    exempt = exempt | skip_path | skip_billing
     skip_ok = path_filtered_skips(runner, repo, facts, head, cfg)
     try:
         pr_class, checks = decide(facts, repo, pr, head, me, cfg, exempt, skip_ok)
@@ -1421,7 +1491,8 @@ def evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin=None):
     after = runner.json(pr_view_argv(repo, pr, PR_FIELDS))
     if after.get("baseRefName") != base or after.get("headRefOid") != head:
         raise Refused(["base branch or head changed while server-side state was being read"])
-    exempt_after = unavailable_checks(runner, repo, after, head, cfg, local)
+    after_path, after_billing = skipped_equivalents(runner, repo, after, head, cfg, local)
+    exempt_after = unavailable_checks(runner, repo, after, head, cfg, local) | after_path | after_billing
     if exempt_after != exempt:
         raise Refused(["required-check availability changed while server-side state was being read"])
     if path_filtered_skips(runner, repo, after, head, cfg) != skip_ok:
@@ -1435,7 +1506,9 @@ def evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin=None):
                   local_equivalent=sorted(exempt),  # union, kept for compatibility
                   local_equivalent_required=sorted(exempt & req), local_equivalent_optional=sorted(exempt - req),
                   exempted_entries=sum(v != "SUCCESS" and n in exempt for n, v in entries),
-                  path_filtered_skips=sorted(skip_ok), merge_state=after.get("mergeStateStatus"))  # an exempted check is never reported as CI_PASS
+                  path_filtered_skips=sorted(skip_ok), skipped_path_equivalents=sorted(skip_path),
+                  skipped_billing_equivalents=sorted(skip_billing),
+                  merge_state=after.get("mergeStateStatus"))  # an exempted check is never reported as CI_PASS
     return observed, pr_class, checks, info, {"base": base, "evidence": digest, "plan": merge_decision(runner, repo, pr, head, base, cfg, after)}
 
 
