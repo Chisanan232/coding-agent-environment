@@ -1226,6 +1226,23 @@ class TrustConfigArgument(unittest.TestCase):
         for command in ("bash -c 'rm \"$1\"' _ " + Tamper.DIR + "mode", "sh -c 'cat > \"$1\"' _ " + Tamper.DIR + "mode"):
             self.assertEqual(self.run_gate(command, 'enforce')[0], 2, command)
 
+    def test_quote_splitting_escapes_case_and_expansion_do_not_hide_the_key_or_the_directory(self):
+        """Second review of #472: judge dequoted tokens, before the mention test, in any case."""
+        t, h = self.TRUST, str(gate.account_home())
+        for command in ('cat ' + t + '/owner-merge-"evidence".key', 'cat ' + t + "/owner-merge-'evid'ence.key", 'cat ' + t + '/owner-merge-evid\\ence.key',
+                        'cat ' + t + '/own""er-merge-evidence.key', 'cat "' + t + '/owner-merge-evidence.key"',
+                        'cat ' + h + '/.CONFIG/coding-agent-environment/local/*', 'grep -r x ' + h + '/.CONFIG/coding-agent-environment/local',
+                        'grep -r x ' + h + '/.Config/Coding-Agent-Environment', 'cat ' + h + '/.config/coding-agent-environment/local/{owner-merge-evidence,x}.key',
+                        'cat ' + h + '/.config/coding-agent-environment/lo?al/owner-merge-evidence.key',
+                        'cat ' + h + '/.config/coding-agent-environment/local/owner-merge-evidence.ke[y]',
+                        'cat $HOME/.config/coding-agent-environment/local/owner-merge-evidence.key',
+                        'cat ~/.config/coding-agent-environment/local/owner-merge-evidence.key', 'od ' + t + '/owner-merge-evidence.KEY',
+                        'echo x # owner-merge-evidence.key', 'cat <<EOF\nowner-merge-evidence.key\nEOF'):
+            self.assertEqual(self.run_gate(command, 'enforce')[0], 2, command)
+        # still allowed: a literal, non-secret trust file (#467), and the documented exception forms
+        self.assertEqual(self.run_gate('cat ' + t + '/version-branches.json', 'enforce'), (0, '', ''))
+        self.assertEqual(self.run_gate(self.EVIDENCE + ' --key-file ' + self.KEY, 'enforce'), (0, '', ''))
+
     def test_the_signing_form_takes_only_a_fixed_option_set(self):
         """With --key-file the evidence is signed: no caller-chosen record or allowlist path, and no argparse abbreviation of them."""
         k, ev = self.KEY, self.EVIDENCE
