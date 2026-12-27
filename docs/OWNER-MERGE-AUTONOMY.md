@@ -383,6 +383,15 @@ A run is trusted when it is completed, its head SHA equals the PR head exactly, 
 
 What this proves: the required job ran green on this exact head in this repository's own workflow, and the skipped entry belongs to a green pull_request run that was gated by a sibling job. What it does not prove: that the skip came from a `paths:` filter rather than some other `if:`, because the API exposes neither the filter nor job outputs. The load-bearing evidence is item 3. The proof is re-run on the final PR read and a change refuses. The audit record gains `checks.path_filtered_skips` (names) and `checks.path_filtered_skips_ignored` (entry count); `ci_class` stays `CI_PASS`. New read paths, anchored in `check_argv`: `repos/<repo>/actions/runs/<id>` and `repos/<repo>/actions/runs/<id>/jobs?per_page=100`.
 
+### 9b. Path-skipped required check whose real run was billing-blocked (FOUNDER-1227-FORNX516-B)
+
+A `SKIPPED` required entry is never a success by itself. The runner (`skipped_billing_equivalents`) covers one only when both proofs hold, each on its own, for the same check name at the exact head:
+
+1. Billing: another rollup entry of that name is a completed GitHub Actions job of this head that never started (zero steps, no runner) and carries GitHub's billing annotation itself (a sibling-cancel annotation does not count), in a run of the same workflow (workflow id and file) as the skip.
+2. Path-filtered skip: every `SKIPPED` entry passes the section 9a skip proof (zero steps, no runner, gated by a sibling job that really ran in a green `pull_request` run).
+
+Every other entry of the name must be `SUCCESS`. The local evidence must be fresh, head-pinned (and signed where the repository requires it), list a check of exactly the same name that passed (the `required_local_checks` and `hosted_equivalents` routes do not apply), on a platform its OS label allows, and the independent review evidence is required as everywhere. The result is reported as `CI_UNAVAILABLE_EXTERNAL` with `checks.skipped_billing_equivalents`, never as `CI_PASS`. A skip alone (hosted CI ran and the job was only path-skipped) or billing alone does not qualify; accepting a skip without the billing proof would be a separate founder decision. Real failures, cancellations without the billing annotation, missing or unknown evidence, SHA drift, other non-passing checks and holds all still refuse.
+
 ## 10. Server-side required checks: rollout, readback, owner/admin behavior, rollback (owner-run)
 
 The runner refuses a base branch without server-side required status checks (section 8). `scripts/branch-protection-rollout.py` is the hash-pinned way to add them. `plan` and `verify` only read; `apply` and `rollback` change repository settings and are run by the repository owner, not by an agent session. It creates protection only where there is none (an existing protection or any ruleset coverage is reported and refused) and never touches review, restriction or linear-history settings (merge commits stay possible).
