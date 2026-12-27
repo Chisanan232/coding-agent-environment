@@ -1340,6 +1340,15 @@ class LocalFirst(unittest.TestCase):
             with self.subTest(key):
                 self.refused(self.fake(lf_comment(lf_record(context=dict(lf_record()["context"], **{key: value})))), "LOCAL_CI_CONTEXT_MISMATCH")
 
+    def test_a_ticket_keyed_pr_matches_its_masked_record_context_only(self):
+        keyed = dict(headRefName="mvp-1.0/HORO-2549/feat/x", title="[HORO-2549] feat: x")
+        masked = {"PULL_BRANCH": "mvp-1.0/HORO_2549/feat/x", "PR_TITLE": "[HORO_2549] feat: x", "GIT_BASE": BASE_SHA}
+        _, reasons, _ = self.evaluate(self.fake(lf_comment(lf_record(context=masked)), **keyed))
+        self.assertFalse([r for r in reasons if r.startswith("LOCAL_CI_CONTEXT_MISMATCH")], reasons)
+        self.refused(self.fake(lf_comment(lf_record(context=dict(masked, PULL_BRANCH="mvp-1.0/HORO-2549/feat/x"))), **keyed), "LOCAL_CI_CONTEXT_MISMATCH")
+        self.refused(self.fake(lf_comment(lf_record(context=dict(masked, PR_TITLE="[HORO_9999] feat: x"))), **keyed), "LOCAL_CI_CONTEXT_MISMATCH")
+        self.refused(self.fake(lf_comment(lf_record(context=dict(masked, PULL_BRANCH="mvp-1.0/HORO_2549/feat/y"))), **keyed), "LOCAL_CI_CONTEXT_MISMATCH")
+
     def test_a_record_without_a_well_formed_context_is_malformed(self):
         missing = lf_record()
         del missing["context"]

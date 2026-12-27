@@ -416,7 +416,8 @@ def record(repo, pr, base, worktree, entry, logs, expect_head=None, evidence_hos
     if moved:   # a failing record is still printed (the gate denies on it); a pass is never produced from a changed tree
         print("owner-merge-local-ci: the checks also changed the worktree; printing the failing record only", file=sys.stderr)
     out = {"schema": 1, "repo": repo, "pr": int(pr), "base": base, "base_sha": base_sha, "head": head,
-           "env": dict(entry.get("env") or {}), "context": context, "commands": commands}
+           "env": dict(entry.get("env") or {}),
+           "context": gate.masked_local_context(context["PULL_BRANCH"], context["PR_TITLE"], base_sha), "commands": commands}
     line = json.dumps(out, separators=(",", ":"))
     try:   # the persisted file is what `evidence` consumes; it must equal the printed line
         write_private(record_path(logs, head, tag), line + "\n")
@@ -508,9 +509,9 @@ def build_evidence(run, a, now=None):
         raise EvidenceRefused("the live PR head is not the recorded head")
     if pr.get("baseRefName") != rec["base"] or (a.base and a.base != rec["base"]):
         raise EvidenceRefused("the record base does not match the live PR base")
-    if pr.get("headRefName") != rec["context"]["PULL_BRANCH"]:
+    if gate.mask_issue_keys(pr.get("headRefName")) != rec["context"]["PULL_BRANCH"]:
         raise EvidenceRefused("the record was made for a different PR head ref")
-    if rec["context"] != {"PULL_BRANCH": pr.get("headRefName"), "PR_TITLE": pr.get("title"), "GIT_BASE": rec["base_sha"]}:
+    if rec["context"] != gate.masked_local_context(pr.get("headRefName"), pr.get("title"), rec["base_sha"]):
         raise EvidenceRefused("the record's PR branch, title or base commit differ from the PR now; re-record")
     try:   # the gate's own expected merge base; a moved base means the recorded run no longer describes what would merge
         live_base = run("api", f"repos/{a.repo}/compare/{rec['base']}...{a.head}", "--jq", ".merge_base_commit.sha").strip()
