@@ -693,6 +693,23 @@ class Evidence(unittest.TestCase):
         self.assertEqual("OWNER-MERGE-LOCAL-CI " + pathlib.Path(self.record_file).read_text().strip(), self.printed.strip())
         self.assertEqual([n for n in os.listdir(self.logs) if n.endswith(".tmp")], [])
 
+    def test_a_ticket_keyed_pr_evidence_takes_the_masked_record_and_refuses_the_unmasked_one(self):
+        keyed = {"headRefName": "mvp-1.0/HORO-2549/feat/x", "title": "[HORO-2549] feat: x"}
+        self.pr_info.update(keyed)
+        self.live.update(keyed)
+        os.unlink(self.record_file)
+        self.record_it()
+        self.assertEqual(self.code, 0)
+        code, out, err = self.evidence()
+        self.assertEqual(code, 0, err)
+        raw = json.loads(pathlib.Path(self.record_file).read_text())
+        self.assertEqual(raw["context"]["PULL_BRANCH"], "mvp-1.0/HORO_2549/feat/x")
+        raw["context"].update(PULL_BRANCH=keyed["headRefName"], PR_TITLE=keyed["title"])
+        os.unlink(self.record_file)
+        pathlib.Path(self.record_file).write_text(json.dumps(raw, separators=(",", ":")) + "\n")
+        os.chmod(self.record_file, 0o600)
+        self.refused("PR head ref")
+
     def test_a_symlinked_record_target_is_refused_before_any_check_runs(self):
         os.unlink(self.record_file)
         os.symlink(self.marker, self.record_file)
