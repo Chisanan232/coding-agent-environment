@@ -1863,7 +1863,7 @@ class SkippedEquivalent(Base):
             entries.append({"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": verdict,
                             "detailsUrl": url(self.BILL_RUN, self.BILL_JOB)})
             cr.append({"id": int(self.BILL_JOB), "name": "ci", "head_sha": HEAD, "app": app, "status": "completed", "conclusion": "failure"})
-        gh = FakeGh(base_pr(statusCheckRollup=entries), **kw)
+        gh = FakeGh(base_pr(statusCheckRollup=entries, files=[{"path": "a.txt", "changeType": "MODIFIED"}]), **kw)
         gh.runs = lambda name: {"total_count": len(cr), "check_runs": cr if name == "ci" else []}
         gh.jobs = {SKIP_JOB: (0, _job(SKIP_JOB, SKIP_RUN, conclusion="skipped", steps=False)),
                    self.BILL_JOB: never_ran(run_id=int(self.BILL_RUN))}
@@ -1997,12 +1997,15 @@ class SkippedEquivalent(Base):
         self.refused(self.build(mutate=running))
 
     def test_a_pr_that_changes_a_workflow_or_has_an_unknown_file_list_is_never_covered(self):
-        for label, files in (("workflow", [{"path": ".github/workflows/ci.yml"}]), ("composite action", [{"path": ".github/actions/x/action.yml"}]),
-                             ("other .github file", [{"path": ".github/changes-filter.yml"}]), ("action outside .github", [{"path": "tools/setup/action.yaml"}]),
-                             ("action file at the root", [{"path": "action.yml"}]),
-                             ("renamed out of .github", [{"path": "docs/ci.yml", "changeType": "RENAMED"}]),
-                             ("copied", [{"path": "docs/ci.yml", "changeType": "COPIED"}]),
-                             ("truncated", [{"path": f"f{i}.txt"} for i in range(100)]), ("malformed", [{"nope": 1}]), ("missing", None)):
+        mod = lambda path: {"path": path, "changeType": "MODIFIED"}
+        cases = (("workflow", [mod(".github/workflows/ci.yml")]), ("composite action", [mod(".github/actions/x/action.yml")]),
+                 ("other .github file", [mod(".github/changes-filter.yml")]), ("action outside .github", [mod("tools/setup/action.yaml")]),
+                 ("action file at the root", [mod("action.yml")]), ("truncated", [mod(f"f{i}.txt") for i in range(100)]),
+                 ("renamed out of .github", [{"path": "docs/ci.yml", "changeType": "RENAMED"}]),
+                 ("copied", [{"path": "docs/ci.yml", "changeType": "COPIED"}]),
+                 ("no change type", [{"path": "docs/readme.md"}]), ("unknown change type", [{"path": "docs/readme.md", "changeType": "MOVED"}]),
+                 ("malformed", [{"nope": 1}]), ("missing", None))
+        for label, files in cases:
             with self.subTest(label):
                 gh = self.build()
                 gh.pr = dict(gh.pr, files=files)
@@ -2010,10 +2013,12 @@ class SkippedEquivalent(Base):
                     gh.pr.pop("files")
                 code, rec = self.go(gh, dry=True)
                 self.assertEqual(code, omr.EXIT_REFUSED, rec)
-        gh = self.build()
-        gh.pr = dict(gh.pr, files=[{"path": "docs/readme.md"}, {"path": "src/lib.rs"}])
-        code, rec = self.go(gh, dry=True)
-        self.assertEqual(code, omr.EXIT_OK, rec)
+        for change in ("ADDED", "MODIFIED", "DELETED", "CHANGED"):
+            with self.subTest(change):
+                gh = self.build()
+                gh.pr = dict(gh.pr, files=[{"path": "docs/readme.md", "changeType": change}, mod("src/lib.rs")])
+                code, rec = self.go(gh, dry=True)
+                self.assertEqual(code, omr.EXIT_OK, rec)
 
     def test_an_owner_mapped_hosted_job_is_never_covered_by_a_same_name_pass(self):
         class NoCalls:
