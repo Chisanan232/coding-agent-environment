@@ -118,7 +118,30 @@ def runner_reviewer_reasons(home, repo, facts):
     installed, repos = runner_available(home)
     if facts.get("standing_admin_merge") or not installed or repo.lower() not in repos:
         return []
-    return allowlist_reviewer_reasons(home, repo, facts) + allowlist_ci_reasons(home, repo, facts)
+    return (allowlist_reviewer_reasons(home, repo, facts) + allowlist_ci_reasons(home, repo, facts)
+            + allowlist_skipped_reasons(home, repo, facts))
+
+
+def allowlist_skipped_reasons(home, repo, facts):
+    """SPE-590: the gate counts a SKIPPED check as green, but the runner never does unless the repository enrolled
+    local_equivalent_ci (then it needs a same-named local pass, proven at run time). Name the one missing proof here instead of
+    printing PASS and letting the runner refuse afterwards."""
+    skipped = {str(n).lower() for n in facts.get("skipped_checks") or ()}
+    if not skipped:
+        return []
+    try:
+        with open(os.path.join(home, ALLOWLIST_REL)) as fh:
+            cfg = {k.lower(): v for k, v in json.load(fh)["repos"].items()}.get(repo.lower())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+    if not isinstance(cfg, dict) or cfg.get("local_equivalent_ci"):
+        return []
+    hit = sorted(n for n in cfg.get("required_checks") or () if str(n).lower() in skipped)
+    if not hit:
+        return []
+    return ["RUNNER_SKIPPED_REQUIRED_CHECK_UNCOVERED: required check(s) %s are SKIPPED on this head and the runner never counts a skipped check; "
+            "the one missing proof is the owner enrolling local_equivalent_ci (with a same-named signed local pass) in this repository's "
+            "runner allowlist entry; a skipped check is not a pass" % ", ".join(hit)]
 
 
 def allowlist_ci_reasons(home, repo, facts):
@@ -1697,6 +1720,9 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
                 reasons.append("REVIEW_NOT_INDEPENDENT: reviewer id is the author or coordinator")
             apply_reviewer_provenance(texts, head, facts, reasons)
     checks = hosted_checks
+    skipped = sorted({str(c.get("name") or c.get("context")) for c in checks if (c.get("conclusion") or "").upper() == "SKIPPED"})
+    if skipped:   # only present when a check was skipped, so every verdict without one keeps exactly its old facts
+        facts["skipped_checks"] = skipped
     failed = [c.get("name") or c.get("context") for c in checks
               if (c.get("conclusion") or c.get("state") or "").upper() in FAIL]
     pending = [c.get("name") or c.get("context") for c in checks
@@ -2049,7 +2075,11 @@ def select_executor(settings, facts, home, installed, repos):
     """Pure: the command to run for a PASS and the host permission that judges it. Runner only when it is host-allowed."""
     if facts.get("standing_admin_merge"):
         command = merge_command(facts)
-        return {"executor": "direct-gh", "command": command, "host": host_permission(settings, command)}
+        return {"executor": "direct-gh", "command": command, "host": host_permission(settings, command),
+                "admin_rule": "--admin comes from standing_admin_targets: the base %s is listed there in this repository's local-first trust "
+                              "entry (reason %s). A plain command needs the owner to remove that base from standing_admin_targets; "
+                              "missing CI evidence is a separate refusal (NO_CI_EVIDENCE) and stays one."
+                              % (facts.get("base"), facts.get("standing_admin_reason"))}
     if installed and facts["repo"].lower() in repos:
         command = runner_command(facts, home)
         host = host_permission(settings, command, rtk_twin=False)
@@ -2225,6 +2255,7 @@ REASON_TABLE = {
     "COMMENTS_UNREADABLE": (ASK, "agent_revalidates", "ENGINEERING_GATE"),
     "CI_PENDING": (ASK, "agent_revalidates", "ENGINEERING_GATE"),
     "NO_CI_EVIDENCE": (ASK, "founder_risk_decision", "ENGINEERING_GATE"),
+    "RUNNER_SKIPPED_REQUIRED_CHECK_UNCOVERED": (ASK, "owner_enrolls_local_equivalent_ci", "ENGINEERING_GATE"),
     "NOT_PRIVATE": (DENY, "none", "GITHUB_MERGE_ELIGIBILITY"),
     "LOCAL_CI_FAILED": (DENY, "author_fixes_ci", "ENGINEERING_GATE"),  # a local run that executed and failed is never overridden by a later pass
     "LOCAL_CI_LOGS_UNVERIFIED": (ASK, "agent_reruns_local_ci", "ENGINEERING_GATE"),

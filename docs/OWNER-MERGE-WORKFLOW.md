@@ -107,6 +107,8 @@ A hosted job whose OS label this host cannot cover (for example `test (ubuntu-la
 
 Incompatibility is detected before a merge command is printed: when the gate waived hosted jobs and the runner would be the executor but the repository's allowlist entry lacks `local_equivalent_ci`, `check` refuses with `RUNNER_CI_POLICY_INCOMPATIBLE` (resolver `owner_enrolls_local_equivalent_ci`). Repositories that enrolled `local_equivalent_ci` with `required_local_checks` (Circinus, circinus-sdk, Local Agent) follow the new route; repositories with an exact-name mapping keep it.
 
+The same early check covers a SKIPPED required check (SPE-590): the gate counts a skipped check as green, the runner never does unless the repository enrolled `local_equivalent_ci` and a same-named local pass exists. When the runner would be the executor and the allowlist is not enrolled, the gate refuses with `RUNNER_SKIPPED_REQUIRED_CHECK_UNCOVERED` (ASK `owner_enrolls_local_equivalent_ci`) and names the one missing proof, instead of printing PASS and letting the runner refuse. A printed `--admin` carries an `admin_rule` field: it comes from `standing_admin_targets` in the local-first trust entry (the base is listed there), and is unrelated to `NO_CI_EVIDENCE`, which stays a refusal in both paths.
+
 GitHub reports `mergeStateStatus` UNSTABLE while a non-required check has failed. When the billing waiver covers every failed check and nothing is pending, the gate treats that UNSTABLE as explained (`facts.merge_state`) and does not refuse on it; any other merge state (BLOCKED, DIRTY, BEHIND, unrecognized) and any failure the waiver does not cover still refuse.
 
 ## Standing admin merge for an approved personal repository
