@@ -1100,5 +1100,43 @@ class RolloutRaceDocumentation(unittest.TestCase):
             self.assertIn(needle, text.replace('\n', ' ').replace('  ', ' '), needle)
 
 
+class TrustConfigArgument(unittest.TestCase):
+    """SPE-585: the owner-merge tools read their trust file from an option value; naming it there is not tampering, anything else is."""
+    run_gate = Tamper.run_gate
+    TRUST = str(gate.account_home() / '.config/coding-agent-environment/local')
+    CFG = TRUST + '/local-first-ci-engineering-supervisor.json'
+    RECORD = ('python3 scripts/owner-merge-local-ci.py record --repo Chisanan232/engineering-supervisor --pr 248 '
+              '--base mvp-1.0/HORO-2549/feat/jira_cohort_upgrade --expect-head 7d905652 --config ')
+    CHECK = 'python3 scripts/owner-merge-gate.py check --repo Chisanan232/engineering-supervisor --pr 248 --owners Chisanan232 --local-first-config '
+
+    def test_the_official_option_with_the_trust_file_is_not_tamper(self):
+        for command in (self.RECORD + self.CFG, self.CHECK + self.CFG,
+                        '/usr/bin/python3 /Users/u/Dev/x/scripts/owner-merge-local-ci.py record --repo a/b --pr 1 --base m --config ' + self.TRUST + '/local-first-ci.json',
+                        self.RECORD + self.CFG + ' 2>&1 | tail -5', self.RECORD + self.CFG + ' > /tmp/record.out'):
+            self.assertEqual(self.run_gate(command, 'enforce'), (0, '', ''), command)
+
+    def test_every_other_use_of_the_trust_directory_is_still_tamper(self):
+        t, cfg = self.TRUST, self.CFG
+        for command in (
+                self.RECORD + '~/.config/coding-agent-environment/local/local-first-ci-engineering-supervisor.json',   # tilde
+                self.RECORD.replace('--config ', '--config=') + cfg,                                                    # glued value
+                self.RECORD.replace('--config ', '--local-first-config ') + cfg,                                        # other tool's option
+                self.CHECK.replace('--local-first-config ', '--config ') + cfg,
+                self.RECORD + t + '/../local/local-first-ci-x.json', self.RECORD + t + '/local-first-ci-*.json',
+                self.RECORD + t + '/version-branches.json', self.RECORD + t + '/local-first-ci.json.before-x',
+                self.RECORD + t + '/sub/local-first-ci.json', self.RECORD + t + '/local-first-ci.json ' + '--config ' + cfg,
+                self.RECORD + cfg + ' --out ' + t + '/version-branches.json',
+                self.RECORD + cfg + ' > ' + t + '/version-branches.json', self.RECORD + cfg + ' 2>> ' + cfg,
+                self.RECORD + cfg + '; rm ' + cfg, self.RECORD + cfg + ' && cp /tmp/x ' + cfg,
+                'python3 /tmp/owner-merge-local-ci.py record --config ' + cfg,                                           # planted copy
+                'python3 -c "open(\'%s\',\'w\').write(\'x\')" # owner-merge-local-ci.py --config %s' % (cfg, cfg),
+                'python3 other.py owner-merge-local-ci.py --config ' + cfg, 'python3 -m owner-merge-local-ci.py --config ' + cfg,
+                'bash scripts/owner-merge-local-ci.py record --config ' + cfg, 'cp /tmp/x ' + cfg, 'echo x > ' + cfg,
+                'cd ' + t + ' && ' + self.RECORD + 'local-first-ci.json',
+                self.RECORD + '$(echo ' + cfg + ')', self.RECORD + '"' + cfg + '" --config ' + cfg):
+            code = self.run_gate(command, 'enforce')[0]
+            self.assertEqual(code, 2, command)
+
+
 if __name__ == '__main__':
     unittest.main()
