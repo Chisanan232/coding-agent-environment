@@ -1100,6 +1100,9 @@ class RolloutRaceDocumentation(unittest.TestCase):
             self.assertIn(needle, text.replace('\n', ' ').replace('  ', ' '), needle)
 
 
+DEFAULT_TRUST_TOOL_DIRS = gate.trust_tool_dirs
+
+
 class TrustConfigArgument(unittest.TestCase):
     """SPE-585: the owner-merge tools read their trust file from an option value; naming it there is not tampering, anything else is."""
     run_gate = Tamper.run_gate
@@ -1110,6 +1113,11 @@ class TrustConfigArgument(unittest.TestCase):
     RECORD = ('python3 ' + LOCAL_CI + ' record --repo Chisanan232/engineering-supervisor --pr 248 '
               '--base mvp-1.0/HORO-2549/feat/jira_cohort_upgrade --expect-head 7d905652 --config ')
     CHECK = 'python3 ' + GATE + ' check --repo Chisanan232/engineering-supervisor --pr 248 --owners Chisanan232 --local-first-config '
+
+    def setUp(self):
+        patcher = mock.patch.object(gate, 'trust_tool_dirs', lambda: (str(ROOT / 'scripts'),))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_the_official_option_with_the_trust_file_is_not_tamper(self):
         for command in (self.RECORD + self.CFG, self.CHECK + self.CFG,
@@ -1146,6 +1154,11 @@ class TrustConfigArgument(unittest.TestCase):
             code = self.run_gate(command, 'enforce')[0]
             self.assertEqual(code, 2, command)
 
+    def test_the_default_directories_are_the_managed_copy_and_the_rollout_checkout(self):
+        home = str(gate.account_home())
+        self.assertEqual(DEFAULT_TRUST_TOOL_DIRS(), (home + '/.local/lib/coding-agent-environment/scripts',
+                                                  home + '/Bryant-Developments/coding-agent-environment-main-view/scripts'))
+
     def test_a_symlinked_or_unmanaged_tool_copy_is_tamper(self):
         with tempfile.TemporaryDirectory() as scratch:
             link = os.path.join(os.path.realpath(scratch), 'owner-merge-local-ci.py')
@@ -1154,6 +1167,10 @@ class TrustConfigArgument(unittest.TestCase):
             os.makedirs(fake)
             copy = os.path.join(fake, 'owner-merge-local-ci.py')
             Path(copy).write_text('print(1)\n')
+            # a forged checkout: the markers an earlier design trusted must not make the copy acceptable
+            os.makedirs(os.path.join(os.path.realpath(scratch), '.claude/hooks'))
+            Path(os.path.realpath(scratch), '.claude/hooks/disk-admission-gate.py').write_text('')
+            os.makedirs(os.path.join(os.path.realpath(scratch), '.git'))
             for tool in (link, copy):
                 self.assertEqual(self.run_gate('python3 %s record --config %s' % (tool, self.CFG), 'enforce')[0], 2, tool)
 
