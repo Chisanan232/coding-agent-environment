@@ -1300,7 +1300,8 @@ def skipped_equivalents(runner, repo, facts, head, cfg, local, notes=None):
         return frozenset(), frozenset()
     files = facts.get("files")
     if not isinstance(files, list) or len(files) >= 100 or not all(isinstance(f, dict) and isinstance(f.get("path"), str) for f in files) \
-            or any(f["path"].startswith(".github/") or f["path"].rsplit("/", 1)[-1] in ("action.yml", "action.yaml") for f in files):
+            or any(f["path"].startswith(".github/") or f["path"].rsplit("/", 1)[-1] in ("action.yml", "action.yaml")
+                   or f.get("changeType") in ("RENAMED", "COPIED") for f in files):   # the old path of a rename is not listed: refuse it all
         # A PR that edits anything under .github/ or any composite action could have made its own skip; an unknown or truncated list proves
         # nothing. Gating scripts outside .github/ are not recognised: the same-named local pass on the exact head is what covers the code.
         return frozenset(), frozenset()
