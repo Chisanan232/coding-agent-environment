@@ -391,6 +391,8 @@ A `SKIPPED` required entry is never a success by itself. The runner (`skipped_eq
 2. Every other entry of the name is `SUCCESS`, or a hosted job of this head that never started (zero steps, no runner) and carries GitHub's own billing annotation (a sibling-cancel does not count) in a run of the same workflow as the skip. The billing entry is optional; any other verdict, or a non-Actions check run of that name, refuses.
 3. The local evidence is fresh, head-pinned and complete (signed where the repository requires it), lists a check of exactly the same name that passed (the `required_local_checks` and `hosted_equivalents` routes do not apply), on a platform its OS label allows, and the independent review evidence is required as everywhere.
 
+Also required: every check run of that name at the head (the full listing, not only the rollup) is completed and skipped or success, or one of the proven billing-blocked jobs; the PR's file list is known (under 100 entries) and touches neither `.github/workflows/` nor `.github/actions/` (a PR that edits the workflow could have caused its own skip); and a name with an owner `hosted_equivalents` mapping is judged by that mapping only, never by this route.
+
 The result is reported as `CI_UNAVAILABLE_EXTERNAL` with `checks.skipped_path_equivalents` (no billing entry) or `checks.skipped_billing_equivalents` (with one), never as `CI_PASS`. A skip that is not proven path-filtered, real failures, cancellations, missing or unknown evidence, SHA drift, other non-passing checks and holds all still refuse.
 
 ## 10. Server-side required checks: rollout, readback, owner/admin behavior, rollback (owner-run)
