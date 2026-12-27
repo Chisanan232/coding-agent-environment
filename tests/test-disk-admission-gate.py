@@ -1243,6 +1243,19 @@ class TrustConfigArgument(unittest.TestCase):
         self.assertEqual(self.run_gate('cat ' + t + '/version-branches.json', 'enforce'), (0, '', ''))
         self.assertEqual(self.run_gate(self.EVIDENCE + ' --key-file ' + self.KEY, 'enforce'), (0, '', ''))
 
+    def test_continuations_path_collapsing_and_nested_shells_do_not_hide_the_key(self):
+        """Third review of #472."""
+        t, k, h = self.TRUST, self.KEY, str(gate.account_home())
+        for command in ('cat ' + t + '/owner-merge-evi\\\ndence.key', 'cat "' + t + '/owner-merge-evi\\\ndence.key"',
+                        'cat ' + h + '//.config//coding-agent-environment/local/owner-merge-evidence.key',
+                        'cat ' + h + '/.config/./coding-agent-environment/./local/*', 'grep -r x ' + h + '/.config/./coding-agent-environment',
+                        'cat ' + h + '/.config/coding-agent-environment/x/../local/owner*',
+                        "bash -c 'cat " + t + "/owner-merge-\"evidence\".key'", 'bash -c \'bash -c "cat ' + t + '/owner-merge-evidence.k*"\'',
+                        "sh -c 'cat " + h + "/.CONFIG/coding-agent-environment/local/*'",
+                        # only the nested pass sees this: upper-case directory (no mention) and a quote-split name inside the script text
+                        "bash -c 'cat " + h + "/.CONFIG/coding-agent-environment/local/owner-merge-\"evidence\".key'"):
+            self.assertEqual(self.run_gate(command, 'enforce')[0], 2, command)
+
     def test_the_signing_form_takes_only_a_fixed_option_set(self):
         """With --key-file the evidence is signed: no caller-chosen record or allowlist path, and no argparse abbreviation of them."""
         k, ev = self.KEY, self.EVIDENCE
