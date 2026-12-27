@@ -692,16 +692,18 @@ TRUST_CONFIG_PROGRAMS = {'owner-merge-local-ci.py': '--config', 'owner-merge-gat
 TRUST_CONFIG_FILE = re.compile(r'local-first-ci[A-Za-z0-9._-]*\.json\Z')
 
 
+def trust_tool_dirs():
+    """The only directories the exception accepts the owner-merge tools from: the managed runtime copy and the rollout checkout the
+    admission monitor already runs from. Not inferred from files in the tree (an agent can forge those)."""
+    home = account_home()
+    return (str(home / '.local/lib/coding-agent-environment/scripts'),
+            str(home / 'Bryant-Developments/coding-agent-environment-main-view/scripts'))
+
+
 def _tool_location_ok(script):
-    """The owner-merge tool is the managed runtime copy or a script of a checkout of this repository: absolute, normalized, no symlink."""
-    if not os.path.isabs(script) or os.path.normpath(script) != script or os.path.realpath(script) != script or not os.path.isfile(script):
-        return False
-    scripts_dir = os.path.dirname(script)
-    if scripts_dir == str(account_home() / '.local/lib/coding-agent-environment/scripts'):
-        return True
-    checkout = os.path.dirname(scripts_dir)
-    return os.path.basename(scripts_dir) == 'scripts' and os.path.isfile(os.path.join(checkout, '.claude/hooks/disk-admission-gate.py')) \
-        and os.path.exists(os.path.join(checkout, '.git'))
+    """Absolute, normalized, no symlink, an existing file directly inside one of the fixed tool directories, and not in a scratch area."""
+    return os.path.isabs(script) and os.path.normpath(script) == script and os.path.realpath(script) == script and \
+        os.path.isfile(script) and not SAFE_SINKS.match(script) and os.path.dirname(script) in trust_tool_dirs()
 
 
 def _trust_config_run(assignments, words, needles):
