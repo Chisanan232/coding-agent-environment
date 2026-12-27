@@ -1998,6 +1998,8 @@ class SkippedEquivalent(Base):
 
     def test_a_pr_that_changes_a_workflow_or_has_an_unknown_file_list_is_never_covered(self):
         for label, files in (("workflow", [{"path": ".github/workflows/ci.yml"}]), ("composite action", [{"path": ".github/actions/x/action.yml"}]),
+                             ("other .github file", [{"path": ".github/changes-filter.yml"}]), ("action outside .github", [{"path": "tools/setup/action.yaml"}]),
+                             ("action file at the root", [{"path": "action.yml"}]),
                              ("truncated", [{"path": f"f{i}.txt"} for i in range(100)]), ("malformed", [{"nope": 1}]), ("missing", None)):
             with self.subTest(label):
                 gh = self.build()
