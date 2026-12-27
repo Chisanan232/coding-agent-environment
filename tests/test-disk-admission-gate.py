@@ -1211,6 +1211,32 @@ class TrustConfigArgument(unittest.TestCase):
         # plain reads of the other protected files stay allowed (SPE-109 / #467)
         self.assertEqual(self.run_gate('cat ' + t + '/version-branches.json', 'enforce'), (0, '', ''))
 
+    def test_a_glob_a_case_variant_or_the_directory_itself_cannot_reach_the_key(self):
+        """Findings of the review of #472: the key block must not depend on the exact spelling."""
+        k, t, h = self.KEY, self.TRUST, str(gate.account_home())
+        for command in ('cat ' + t + '/owner-merge-evidence.k*', 'cat ' + t + '/owner-merge-evi*', 'cat ' + t + '/*', 'cat ' + t + '/o*',
+                        'cat ' + t + '/Owner-Merge-Evidence.key', 'cat ' + t + '/OWNER-MERGE-EVIDENCE.KEY',
+                        'grep -r x ' + t, 'grep -r x ' + t + '/', 'grep -rl "" ' + h + '/.config/coding-agent-environment', 'ls ' + t,
+                        'cat ' + h + '/.CONFIG/coding-agent-environment/local/owner-merge-evidence.key',
+                        'cat ' + h + '/.config/Coding-Agent-Environment/local/owner-merge-evidence.key',
+                        'bash -c "true" x ' + k, "sh -c 'cat $1' x " + k, 'bash -c \'cat "$1"\' _ ' + k):
+            self.assertEqual(self.run_gate(command, 'enforce')[0], 2, command)
+        self.assertEqual(self.run_gate('cat ' + t + '/version-branches.json', 'enforce'), (0, '', ''))   # a literal non-secret file stays readable
+        # a protected path handed to `bash -c` as an argument, though the script text itself names nothing
+        for command in ("bash -c 'rm \"$1\"' _ " + Tamper.DIR + "mode", "sh -c 'cat > \"$1\"' _ " + Tamper.DIR + "mode"):
+            self.assertEqual(self.run_gate(command, 'enforce')[0], 2, command)
+
+    def test_the_signing_form_takes_only_a_fixed_option_set(self):
+        """With --key-file the evidence is signed: no caller-chosen record or allowlist path, and no argparse abbreviation of them."""
+        k, ev = self.KEY, self.EVIDENCE
+        for option in ('--record /tmp/forged.json', '--allowlist /tmp/allow.json', '--rec /tmp/forged.json', '--allow /tmp/allow.json',
+                       '--key /tmp/other', '--ev claude', '--unknown x', '--from-pr-c'):
+            with self.subTest(option):
+                self.assertEqual(self.run_gate(ev + ' --key-file ' + k + ' ' + option, 'enforce')[0], 2)
+                self.assertEqual(self.run_gate(ev + ' ' + option + ' --key-file ' + k, 'enforce')[0], 2)
+        self.assertEqual(self.run_gate(ev + ' --key-file ' + k + ' --evidence-host claude --reviewer r --kind independent-agent --base main',
+                                       'enforce'), (0, '', ''))
+
     def test_a_symlinked_or_unmanaged_tool_copy_is_tamper(self):
         with tempfile.TemporaryDirectory() as scratch:
             link = os.path.join(os.path.realpath(scratch), 'owner-merge-local-ci.py')
