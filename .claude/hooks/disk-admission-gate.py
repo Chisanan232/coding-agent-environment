@@ -686,6 +686,40 @@ TRUSTED_BIN = re.compile(r'\A(/bin|/usr/bin|/usr/local/bin|/opt/homebrew/bin)/[^
 
 UNSAFE_ASSIGNMENTS = re.compile(r'\A(PATH|BASH_ENV|ENV|IFS|LD_\w+|DYLD_\w+)=')
 
+# The owner-merge tools take their trust file as an option value (`record --config`, `check --local-first-config`) and only read it.
+# Naming that file must not look like tampering with the admission directory, but only for that one shape.
+TRUST_CONFIG_PROGRAMS = {'owner-merge-local-ci.py': '--config', 'owner-merge-gate.py': '--local-first-config'}
+TRUST_CONFIG_FILE = re.compile(r'local-first-ci[A-Za-z0-9._-]*\.json\Z')
+
+
+def _trust_config_run(words, needles):
+    """True for `python3 <owner-merge tool> ... <its option> <local-first-ci*.json under the owner-config local dir> ...` and nothing else.
+
+    Every other argument must be free of any mention of the protected directories, of expansions and of path tricks, the script must
+    not sit in a scratch area (a planted copy), and the option must be the one that tool reads, spelled as a separate word.
+    """
+    if len(words) < 3 or os.path.basename(words[0]) not in ('python3', 'python') or \
+            ('/' in words[0] and not TRUSTED_BIN.match(words[0])):
+        return False
+    script, option = words[1], TRUST_CONFIG_PROGRAMS.get(os.path.basename(words[1]))
+    if option is None or SAFE_SINKS.match(script) or script.startswith('-') or DYNAMIC.search(script) or _mentions(script, needles):
+        return False
+    trust_dir = str(account_home() / '.config/coding-agent-environment/local')
+    seen = 0
+    arguments = words[2:]
+    for index, argument in enumerate(arguments):
+        if argument == option:
+            value = arguments[index + 1] if index + 1 < len(arguments) else ''
+            if os.path.dirname(value) != trust_dir or not TRUST_CONFIG_FILE.match(os.path.basename(value)) \
+                    or os.path.normpath(value) != value or DYNAMIC.search(value) or '\\' in value:
+                return False
+            seen += 1
+        elif index > 0 and arguments[index - 1] == option:
+            continue    # the value just validated
+        elif _mentions(argument, needles) or _expands(argument) or argument.startswith('~') or '..' in argument.split('/'):
+            return False
+    return seen == 1
+
 
 def tamper_suspect(command, needles=(STATE_NEEDLE,)):
     """Best-effort: does this command write, move or remove under the admission state directory?
@@ -720,6 +754,8 @@ def tamper_suspect(command, needles=(STATE_NEEDLE,)):
         if script is not None:
             if tamper_suspect(script, needles):
                 return True
+            continue
+        if _trust_config_run(words, needles) and _redirects_ok(tokens, needles):
             continue
         if not _read_only(tokens, words, needles):
             return True
