@@ -1988,6 +1988,38 @@ class SkippedEquivalent(Base):
                 code, rec = self.go(gh, dry=True)
                 self.assertEqual(code, omr.EXIT_REFUSED, rec)                    # any other non-passing check
 
+    def test_a_failing_check_run_of_the_name_that_the_rollup_does_not_list_refuses(self):
+        def hidden(gh, cr):
+            cr.append({"id": 70, "name": "ci", "head_sha": HEAD, "app": {"slug": "github-actions"}, "status": "completed", "conclusion": "failure"})
+        self.refused(self.build(mutate=hidden))
+        def running(gh, cr):
+            cr.append({"id": 71, "name": "ci", "head_sha": HEAD, "app": {"slug": "github-actions"}, "status": "in_progress", "conclusion": None})
+        self.refused(self.build(mutate=running))
+
+    def test_a_pr_that_changes_a_workflow_or_has_an_unknown_file_list_is_never_covered(self):
+        for label, files in (("workflow", [{"path": ".github/workflows/ci.yml"}]), ("composite action", [{"path": ".github/actions/x/action.yml"}]),
+                             ("truncated", [{"path": f"f{i}.txt"} for i in range(100)]), ("malformed", [{"nope": 1}]), ("missing", None)):
+            with self.subTest(label):
+                gh = self.build()
+                gh.pr = dict(gh.pr, files=files)
+                if files is None:
+                    gh.pr.pop("files")
+                code, rec = self.go(gh, dry=True)
+                self.assertEqual(code, omr.EXIT_REFUSED, rec)
+        gh = self.build()
+        gh.pr = dict(gh.pr, files=[{"path": "docs/readme.md"}, {"path": "src/lib.rs"}])
+        code, rec = self.go(gh, dry=True)
+        self.assertEqual(code, omr.EXIT_OK, rec)
+
+    def test_an_owner_mapped_hosted_job_is_never_covered_by_a_same_name_pass(self):
+        class NoCalls:
+            def call(self, argv):
+                raise AssertionError(f"a mapped hosted job must stop before any API call: {argv}")
+        cfg = {"required_checks": ["ci"], "local_equivalent_ci": True, "hosted_equivalents": {"ci": {"checks": ["x"], "platform": "linux"}}}
+        facts = {"files": [], "statusCheckRollup": [{"__typename": "CheckRun", "name": "ci", "conclusion": "SKIPPED", "status": "COMPLETED",
+                                                     "detailsUrl": f"https://github.com/{REPO}/actions/runs/5/job/50"}]}
+        self.assertEqual(omr.skipped_equivalents(NoCalls(), REPO, facts, HEAD, cfg, {"ci": 1}), (frozenset(), frozenset()))
+
     def test_a_hosted_job_for_another_platform_is_not_covered_before_any_api_call(self):
         class NoCalls:
             def call(self, argv):
