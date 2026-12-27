@@ -40,6 +40,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import posixpath
 import re
 from pathlib import Path
 import pwd
@@ -694,10 +695,16 @@ OWNER_DIRECTORY_RE = re.compile(r'\.config/+coding-agent-environment(/+local)?/*
 OWNER_DIR_MENTION_RE = re.compile(r'\.config/+coding-agent-environment', re.I)
 
 
+def _normal_token(token):
+    """The token as the shell's filesystem would see a path: `//`, `/./` and `a/../b` collapsed."""
+    return posixpath.normpath(token) if '/' in token else token
+
+
 def _names_owner_directory(tokens):
     """A token that names the owner-config directory itself or an ancestor, a glob under it, or spells it with any shell expansion: only a
     literal file path can be judged, so these are suspect (any case)."""
-    return any(OWNER_DIRECTORY_RE.search(t) or (OWNER_DIR_MENTION_RE.search(t) and _expands(t)) for t in tokens)
+    return any(OWNER_DIRECTORY_RE.search(n) or (OWNER_DIR_MENTION_RE.search(n) and _expands(t))
+               for t in tokens for n in (t, _normal_token(t)))
 
 
 def _key_pre_pass(command, needles):
@@ -705,14 +712,21 @@ def _key_pre_pass(command, needles):
     owner-config directory by name, glob or expansion, other than as the exception's exact file value. It runs before the mention test and
     judges the dequoted tokens as well as the raw text, so a spelling the mention test misses (`.CONFIG`, `owner-merge-"evidence".key`) is
     still judged. Paths built from variables remain a known gap of a text-matching hook (SPE-583)."""
+    if '\\\n' in command and _key_pre_pass(command.replace('\\\n', ''), needles):
+        return True   # a backslash-newline joins the pieces of a name for the shell: judge the joined text too
     raw_names_key = KEY_NAME_RE.search(command) is not None
     raw_names_dir = OWNER_DIR_MENTION_RE.search(command) is not None
     try:
         simple_commands = split_commands(command)
     except ValueError:
         return raw_names_key or raw_names_dir
+    for tokens in simple_commands:   # a nested `bash -c SCRIPT` is judged as a command of its own
+        words = _command_words(tokens)[1]
+        script = _shell_script(words) if words else None
+        if script is not None and _key_pre_pass(script, needles):
+            return True
     hot = [tokens for tokens in simple_commands
-           if any(KEY_NAME_RE.search(t) for t in tokens) or _names_owner_directory(tokens)]
+           if any(KEY_NAME_RE.search(_normal_token(t)) for t in tokens) or _names_owner_directory(tokens)]
     if not hot:
         return raw_names_key   # the name is in the raw text but in no token (a comment or a here-document body): refuse, do not guess
     if any(mark in command for mark in ('<<', '>(', '<(', '`', '$(', '${')):
