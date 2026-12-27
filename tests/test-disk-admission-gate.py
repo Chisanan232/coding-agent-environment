@@ -1105,13 +1105,15 @@ class TrustConfigArgument(unittest.TestCase):
     run_gate = Tamper.run_gate
     TRUST = str(gate.account_home() / '.config/coding-agent-environment/local')
     CFG = TRUST + '/local-first-ci-engineering-supervisor.json'
-    RECORD = ('python3 scripts/owner-merge-local-ci.py record --repo Chisanan232/engineering-supervisor --pr 248 '
+    LOCAL_CI = str(ROOT / 'scripts/owner-merge-local-ci.py')
+    GATE = str(ROOT / 'scripts/owner-merge-gate.py')
+    RECORD = ('python3 ' + LOCAL_CI + ' record --repo Chisanan232/engineering-supervisor --pr 248 '
               '--base mvp-1.0/HORO-2549/feat/jira_cohort_upgrade --expect-head 7d905652 --config ')
-    CHECK = 'python3 scripts/owner-merge-gate.py check --repo Chisanan232/engineering-supervisor --pr 248 --owners Chisanan232 --local-first-config '
+    CHECK = 'python3 ' + GATE + ' check --repo Chisanan232/engineering-supervisor --pr 248 --owners Chisanan232 --local-first-config '
 
     def test_the_official_option_with_the_trust_file_is_not_tamper(self):
         for command in (self.RECORD + self.CFG, self.CHECK + self.CFG,
-                        '/usr/bin/python3 /Users/u/Dev/x/scripts/owner-merge-local-ci.py record --repo a/b --pr 1 --base m --config ' + self.TRUST + '/local-first-ci.json',
+                        '/usr/bin/python3 ' + self.LOCAL_CI + ' record --repo a/b --pr 1 --base m --config ' + self.TRUST + '/local-first-ci.json',
                         self.RECORD + self.CFG + ' 2>&1 | tail -5', self.RECORD + self.CFG + ' > /tmp/record.out'):
             self.assertEqual(self.run_gate(command, 'enforce'), (0, '', ''), command)
 
@@ -1129,6 +1131,13 @@ class TrustConfigArgument(unittest.TestCase):
                 self.RECORD + cfg + ' > ' + t + '/version-branches.json', self.RECORD + cfg + ' 2>> ' + cfg,
                 self.RECORD + cfg + '; rm ' + cfg, self.RECORD + cfg + ' && cp /tmp/x ' + cfg,
                 'python3 /tmp/owner-merge-local-ci.py record --config ' + cfg,                                           # planted copy
+                'python3 //tmp/owner-merge-local-ci.py record --config ' + cfg, 'python3 /./tmp/owner-merge-local-ci.py record --config ' + cfg,
+                'python3 /private/var/folders/x/owner-merge-local-ci.py record --config ' + cfg,
+                'python3 ' + str(ROOT) + '/scripts/../scripts/owner-merge-local-ci.py record --config ' + cfg,
+                'python3 scripts/owner-merge-local-ci.py record --config ' + cfg, 'python3 owner-merge-local-ci.py record --config ' + cfg,
+                'PYTHONPATH=/tmp/evil ' + self.RECORD + cfg, 'PYTHONSTARTUP=/tmp/x ' + self.RECORD + cfg,
+                'env PYTHONPATH=/tmp/evil ' + self.RECORD + cfg, 'FOO=1 ' + self.RECORD + cfg,
+                'python3 -S ' + self.LOCAL_CI + ' record --config ' + cfg,
                 'python3 -c "open(\'%s\',\'w\').write(\'x\')" # owner-merge-local-ci.py --config %s' % (cfg, cfg),
                 'python3 other.py owner-merge-local-ci.py --config ' + cfg, 'python3 -m owner-merge-local-ci.py --config ' + cfg,
                 'bash scripts/owner-merge-local-ci.py record --config ' + cfg, 'cp /tmp/x ' + cfg, 'echo x > ' + cfg,
@@ -1136,6 +1145,17 @@ class TrustConfigArgument(unittest.TestCase):
                 self.RECORD + '$(echo ' + cfg + ')', self.RECORD + '"' + cfg + '" --config ' + cfg):
             code = self.run_gate(command, 'enforce')[0]
             self.assertEqual(code, 2, command)
+
+    def test_a_symlinked_or_unmanaged_tool_copy_is_tamper(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            link = os.path.join(os.path.realpath(scratch), 'owner-merge-local-ci.py')
+            os.symlink(self.LOCAL_CI, link)
+            fake = os.path.join(os.path.realpath(scratch), 'scripts')
+            os.makedirs(fake)
+            copy = os.path.join(fake, 'owner-merge-local-ci.py')
+            Path(copy).write_text('print(1)\n')
+            for tool in (link, copy):
+                self.assertEqual(self.run_gate('python3 %s record --config %s' % (tool, self.CFG), 'enforce')[0], 2, tool)
 
 
 if __name__ == '__main__':
