@@ -1145,6 +1145,8 @@ class TrustConfigArgument(unittest.TestCase):
                 'python3 scripts/owner-merge-local-ci.py record --config ' + cfg, 'python3 owner-merge-local-ci.py record --config ' + cfg,
                 'PYTHONPATH=/tmp/evil ' + self.RECORD + cfg, 'PYTHONSTARTUP=/tmp/x ' + self.RECORD + cfg,
                 'env PYTHONPATH=/tmp/evil ' + self.RECORD + cfg, 'FOO=1 ' + self.RECORD + cfg,
+                'HOME=/tmp/evil; ' + self.RECORD + cfg, 'PYTHONPATH=/tmp/evil; ' + self.RECORD + cfg,
+                'HOME=/tmp/evil && ' + self.RECORD + cfg, 'PYTHONPATH=/tmp/evil\n' + self.RECORD + cfg, 'export PYTHONPATH=/tmp/evil; ' + self.RECORD + cfg,
                 'env -S"PYTHONPATH=/tmp/evil python3" ' + self.LOCAL_CI + ' record --config ' + cfg,
                 'env -P/tmp/evil python3 ' + self.LOCAL_CI + ' record --config ' + cfg, '/tmp/evil/env ' + self.RECORD + cfg,
                 'env ' + self.RECORD + cfg, 'command ' + self.RECORD + cfg, 'nohup ' + self.RECORD + cfg, 'time ' + self.RECORD + cfg,
