@@ -2353,5 +2353,61 @@ class CiUnavailableRunnerPolicy(unittest.TestCase):
         self.assertEqual(omr.BILLING_TEXT, omg.BILLING_TEXT)
         self.assertEqual(omr.SIBLING_CANCEL_RE.pattern, omg.SIBLING_CANCEL_RE.pattern)
 
+class SkippedRequiredCheckAndAdminLabel(unittest.TestCase):
+    """SPE-590: the gate reports the runner's SKIPPED refusal once, and names the rule behind --admin."""
+
+    def home_with(self, cfg):
+        return CiUnavailableRunnerPolicy.home_with(self, cfg)
+
+    BASE = {"required_checks": ["rust"], "reviewers": ["claude-independent-agent"]}
+
+    def test_skipped_required_check_without_enrollment_is_refused_with_one_reason(self):
+        home = self.home_with(self.BASE)
+        reasons = omg.runner_reviewer_reasons(home, "horonomy/circinus", {"skipped_checks": ["rust", "lint"]})
+        self.assertEqual(len(reasons), 1)
+        self.assertTrue(reasons[0].startswith("RUNNER_SKIPPED_REQUIRED_CHECK_UNCOVERED"), reasons)
+        self.assertIn("rust", reasons[0])
+        self.assertNotIn("lint", reasons[0])          # only required names are listed
+        self.assertEqual(omg.REASON_TABLE["RUNNER_SKIPPED_REQUIRED_CHECK_UNCOVERED"][:2], (omg.ASK, "owner_enrolls_local_equivalent_ci"))
+
+    def test_skipped_names_come_from_the_rollup_and_exclude_path_filtered_shapes(self):
+        checks = [{"name": "rust", "conclusion": "SKIPPED"}, {"name": "lint", "conclusion": "SKIPPED"}, {"name": "lint", "conclusion": "SUCCESS"},
+                  {"name": "docs", "conclusion": "SUCCESS"}, {"context": "ci/x", "state": "SUCCESS"}, {"conclusion": "SKIPPED"}]
+        self.assertEqual(omg.skipped_check_names(checks), ["rust"])        # lint has a SUCCESS entry: the runner's path-filter rule judges it
+        self.assertEqual(omg.skipped_check_names([]), [])
+        self.assertEqual(omg.skipped_check_names([{"name": "a", "conclusion": "SUCCESS"}]), [])
+        home = self.home_with(self.BASE)
+        self.assertEqual(omg.runner_reviewer_reasons(home, "horonomy/circinus", {"skipped_checks": omg.skipped_check_names(
+            [{"name": "rust", "conclusion": "SKIPPED"}, {"name": "rust", "conclusion": "SUCCESS"}])}), [])
+        self.assertTrue(omg.runner_reviewer_reasons(home, "horonomy/circinus", {"skipped_checks": omg.skipped_check_names(checks)}))
+
+    def test_enrolled_repo_no_skip_other_repo_or_admin_path_is_not_refused(self):
+        enrolled = self.home_with({**self.BASE, "local_equivalent_ci": True, "required_local_checks": ["rust"]})
+        self.assertEqual(omg.runner_reviewer_reasons(enrolled, "horonomy/circinus", {"skipped_checks": ["rust"]}), [])   # runner decides with evidence
+        plain = self.home_with(self.BASE)
+        self.assertEqual(omg.runner_reviewer_reasons(plain, "horonomy/circinus", {"skipped_checks": []}), [])
+        self.assertEqual(omg.runner_reviewer_reasons(plain, "horonomy/circinus", {"skipped_checks": ["docs"]}), [])      # not a required name
+        self.assertEqual(omg.runner_reviewer_reasons(plain, "other/repo", {"skipped_checks": ["rust"]}), [])
+        self.assertEqual(omg.runner_reviewer_reasons(plain, "horonomy/circinus", {"skipped_checks": ["rust"], "standing_admin_merge": True}), [])
+
+    def test_name_match_is_case_insensitive_and_only_adds_a_refusal(self):
+        # the reason only adds a refusal; it can never turn a skipped check into success
+        home = self.home_with(self.BASE)
+        self.assertTrue(omg.runner_reviewer_reasons(home, "horonomy/circinus", {"skipped_checks": ["RUST"]}))            # case-insensitive
+
+    def test_admin_command_names_the_rule_and_plain_command_has_no_label(self):
+        facts = {"repo": "Chisanan232/r", "pr": 5, "head": "a" * 40, "base": "mvp-1.0/X", "standing_admin_merge": True,
+                 "standing_admin_reason": "no-hosted-ci"}
+        sel = omg.select_executor({}, facts, "/nonexistent-home", False, set())
+        self.assertTrue(sel["command"].endswith("--admin"))
+        self.assertIn("standing_admin_targets", sel["admin_rule"])
+        self.assertIn("mvp-1.0/X", sel["admin_rule"])
+        self.assertIn("NO_CI_EVIDENCE", sel["admin_rule"])
+        plain = {k: v for k, v in facts.items() if not k.startswith("standing_admin")}
+        sel2 = omg.select_executor({}, plain, "/nonexistent-home", False, set())
+        self.assertNotIn("--admin", sel2["command"])
+        self.assertNotIn("admin_rule", sel2)
+
+
 if __name__ == "__main__":
     unittest.main()
