@@ -800,6 +800,50 @@ class Workloads(unittest.TestCase):
         self.assertTrue(da.release('job-late', self.path)['admit'])
         self.assertEqual(self.live(), ([], []))
 
+    def test_never_witnessed_dead_holder_is_reaped_only_after_twice_its_time_limit(self):
+        # SPE-591: es-pane-next-step-clean2-pytest18 (dead wrapper, never inspected running) held a lane for ~22 h.
+        proc = self.wrapper('plain', count=0)
+        self.assertTrue(da.reserve('job-dead-short', 10 * GIB, proc.pid, self.path, lambda: 400 * GIB, now=self.now, ttl=3600)['admit'])
+        file = self.path.parent / 'reservations/job-dead-short.json'
+        proc.stdin.close()
+        proc.wait()
+        live, _ = self.live()                                     # inside the limit: still the owner's call
+        self.assertIn('workload-not-witnessed', live[0]['unresolved'])
+        self.assertTrue(file.exists())
+        with da.state_lock(self.path):                            # past the limit but inside the grace: kept
+            live, _ = da.live_reservations(self.path, self.now + timedelta(seconds=3600 + da.UNWITNESSED_REAP_GRACE_S - 1))
+        self.assertEqual(len(live), 1)
+        self.assertTrue(file.exists())
+        with da.state_lock(self.path):                            # past limit + grace: reaped
+            live, problems = da.live_reservations(self.path, self.now + timedelta(seconds=3600 + da.UNWITNESSED_REAP_GRACE_S))
+        self.assertEqual((live, problems), ([], []))
+        self.assertFalse(file.exists())
+
+    def test_reaping_never_touches_a_holder_that_still_runs_or_cannot_be_inspected(self):
+        late = self.now + timedelta(days=2)
+        proc = self.wrapper('setsid')                             # wrapper gone, recorded workload still running
+        file = self.hold('job-detached-running', proc)
+        self.finish_wrapper(proc)
+        with da.state_lock(self.path):
+            live, _ = da.live_reservations(self.path, late)
+        self.assertEqual(len(live), 1)
+        self.assertIn('workload-outlives-wrapper', live[0]['unresolved'])
+        self.assertTrue(file.exists())
+        def broken():
+            raise da.ReservationError('ps unavailable')
+
+        with da.state_lock(self.path):                            # an uninspectable table is never proof
+            live, problems = da.live_reservations(self.path, late, table_fn=broken)
+        self.assertTrue(problems and file.exists())
+
+    def test_a_live_wrapper_keeps_its_lane_long_past_its_limit(self):
+        alive = self.wrapper('plain', count=0)
+        alive_file = self.hold('job-alive', alive)
+        with da.state_lock(self.path):
+            live, _ = da.live_reservations(self.path, self.now + timedelta(days=2))
+        self.assertEqual(len(live), 1)
+        self.assertTrue(alive_file.exists())
+
     def test_job_that_ended_before_any_inspection_stays_unresolved_until_released(self):
         proc = self.wrapper('plain', count=0)
         self.assertTrue(da.reserve('job-short', 10 * GIB, proc.pid, self.path, lambda: 400 * GIB, now=self.now)['admit'])
