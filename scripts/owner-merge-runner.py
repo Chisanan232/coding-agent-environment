@@ -64,6 +64,10 @@ TRUSTED_RUN_EVENTS = {"pull_request", "workflow_dispatch", "push"}
 # A required check may be exempted only if it never executed (see unavailable_checks); these are the verdicts a
 # never-started hosted job shows. SKIPPED, TIMED_OUT, NEUTRAL, ACTION_REQUIRED and every other verdict stay blockers.
 NOT_EXECUTED_VERDICTS = {"FAILURE", "STARTUP_FAILURE", "CANCELLED"}
+# SPE-592 (FOUNDER-20261228-MERGE-GATE-REFORM item 2): in a private repository an analysis that never produced a result is
+# NOT_VERIFIED and does not block. Same constants and rule as owner-merge-gate.py (the parity test pins both).
+SONAR_CHECK_NAME = "SonarCloud Code Analysis"
+SONAR_UNAVAILABLE_CONCLUSIONS = frozenset({"CANCELLED", "TIMED_OUT", "STALE"})
 # SPE-259: the never-started proof also needs GitHub's own billing annotation (same text as owner-merge-gate.py BILLING_TEXT).
 ANNOTATIONS_RE = re.compile(r"repos/([A-Za-z0-9-]+/[A-Za-z0-9._-]+)/check-runs/([0-9]{1,15})/annotations\?per_page=100")
 BILLING_TEXT = "recent account payments have failed or your spending limit needs to be increased"
@@ -226,6 +230,10 @@ def repo_meta_argv(repo):
     return ["api", f"repos/{repo}", "--jq", "{default_branch,allow_squash_merge}"]
 
 
+def repo_private_argv(repo):
+    return ["api", f"repos/{repo}", "--jq", ".private"]
+
+
 def squash_argv_ok(a):
     """True only for exactly what squash_message would have built for this PR, repo and head."""
     if len(a) != 12 or a != squash_merge_argv(a[4], a[2], a[11], a[7], a[9]):
@@ -293,6 +301,8 @@ def check_argv(argv):
         return "merge"
     if len(a) == 4 and a[0] == "api" and REPO_RE.fullmatch(a[1].removeprefix("repos/")) and a == repo_meta_argv(a[1].removeprefix("repos/")):
         return "repo-meta"
+    if len(a) == 4 and a[0] == "api" and REPO_RE.fullmatch(a[1].removeprefix("repos/")) and a == repo_private_argv(a[1].removeprefix("repos/")):
+        return "repo-private"
     if len(a) == 12 and PR_RE.fullmatch(a[2]) and REPO_RE.fullmatch(a[4]) and SHA_RE.fullmatch(a[11]) and squash_argv_ok(a):
         return "merge"
     raise RuntimeError("refused gh argv outside the fixed shapes")
@@ -1234,6 +1244,25 @@ def local_covers(cfg, local, name, by_set, notes=None):
     return by_set and not hosted_platform_problem(name)
 
 
+def sonar_unavailable(runner, repo, facts, cfg, notes=None):
+    """{SONAR_CHECK_NAME} when this private repository's rollup shows that check only as completed CheckRuns that were cancelled,
+    timed out or stale, and the check is not required by the allowlist; else empty. A FAILURE (a real quality-gate finding),
+    a pending entry, a StatusContext, a required check, a public repository or any API doubt keeps blocking."""
+    rollup = facts.get("statusCheckRollup")
+    if not isinstance(rollup, list) or SONAR_CHECK_NAME in cfg["required_checks"]:
+        return frozenset()
+    entries = [c for c in rollup if isinstance(c, dict) and (c.get("name") or c.get("context")) == SONAR_CHECK_NAME]
+    if not entries or not all(c.get("__typename") == "CheckRun" and c.get("status") == "COMPLETED"
+                              and str(c.get("conclusion") or "").upper() in SONAR_UNAVAILABLE_CONCLUSIONS for c in entries):
+        return frozenset()
+    rc, out, _ = runner.call(repo_private_argv(repo))
+    if rc != 0 or out.strip() != "true":
+        return frozenset()
+    if notes is not None:
+        notes.append(f"NOT_VERIFIED: {SONAR_CHECK_NAME} did not produce a result (private repository); it is not a pass")
+    return frozenset({SONAR_CHECK_NAME})
+
+
 def unavailable_checks(runner, repo, facts, head, cfg, local, notes=None):
     """Checks the LOCAL_EQUIVALENT_CI exception may stand in for (SPE-259, one policy shared with owner-merge-gate.py).
     Hosted side: every non-SUCCESS entry of the check is a GitHub Actions CheckRun of this exact head that GitHub reports
@@ -1467,18 +1496,20 @@ def evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin=None):
         raise Refused(["base branch changed since the first read"])
     # With the exception enabled, check verdicts can only be judged after the local evidence is read, so every
     # other fact is validated first; a required check is never skipped by this pre-pass in the real decision below.
-    pre = frozenset(cfg["required_checks"]) | {check_entry(c)[0] for c in facts.get("statusCheckRollup") or ()} \
-        if cfg["local_equivalent_ci"] else frozenset()
+    notes = []
+    sonar = sonar_unavailable(runner, repo, facts, cfg, notes)   # NOT_VERIFIED analysis (SPE-592); judged before the pre-pass
+    pre = (frozenset(cfg["required_checks"]) | {check_entry(c)[0] for c in facts.get("statusCheckRollup") or ()}
+           if cfg["local_equivalent_ci"] else frozenset()) | sonar
     # Same pre-pass idea for path-filtered skips: assume every required skip is provable until the real proof runs.
     decide(facts, repo, pr, head, me, cfg, pre, frozenset(cfg["required_checks"]))
     digest, local = load_evidence(evidence, head, repo, pr, base, cfg, key, clock())
-    notes = []
     exempt = unavailable_checks(runner, repo, facts, head, cfg, local, notes)
     skip_path, skip_billing = skipped_equivalents(runner, repo, facts, head, cfg, local, notes)
     exempt = exempt | skip_path | skip_billing
+    blocking_exempt = exempt | sonar
     skip_ok = path_filtered_skips(runner, repo, facts, head, cfg)
     try:
-        pr_class, checks = decide(facts, repo, pr, head, me, cfg, exempt, skip_ok)
+        pr_class, checks = decide(facts, repo, pr, head, me, cfg, blocking_exempt, skip_ok)
     except Refused as e:
         raise Refused(e.reasons + notes) from None
     if pin is not None and digest != pin["evidence"]:
@@ -1493,11 +1524,12 @@ def evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin=None):
         raise Refused(["base branch or head changed while server-side state was being read"])
     after_path, after_billing = skipped_equivalents(runner, repo, after, head, cfg, local)
     exempt_after = unavailable_checks(runner, repo, after, head, cfg, local) | after_path | after_billing
-    if exempt_after != exempt:
+    sonar_after = sonar_unavailable(runner, repo, after, cfg)
+    if exempt_after != exempt or sonar_after != sonar:
         raise Refused(["required-check availability changed while server-side state was being read"])
     if path_filtered_skips(runner, repo, after, head, cfg) != skip_ok:
         raise Refused(["path-filtered skip proof changed while server-side state was being read"])
-    final_class, _ = decide(after, repo, pr, head, me, cfg, exempt_after, skip_ok)  # every blocking fact in the last read refuses
+    final_class, _ = decide(after, repo, pr, head, me, cfg, exempt_after | sonar_after, skip_ok)  # every blocking fact in the last read refuses
     if final_class != pr_class:
         raise Refused(["PR class changed while server-side state was being read"])
     req = set(cfg["required_checks"])
@@ -1508,6 +1540,7 @@ def evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin=None):
                   exempted_entries=sum(v != "SUCCESS" and n in exempt for n, v in entries),
                   path_filtered_skips=sorted(skip_ok), skipped_path_equivalents=sorted(skip_path),
                   skipped_billing_equivalents=sorted(skip_billing),
+                  not_verified=sorted(sonar),   # SPE-592: an analysis that never ran; it is reported, never counted as a pass
                   merge_state=after.get("mergeStateStatus"))  # an exempted check is never reported as CI_PASS
     return observed, pr_class, checks, info, {"base": base, "evidence": digest, "plan": merge_decision(runner, repo, pr, head, base, cfg, after)}
 

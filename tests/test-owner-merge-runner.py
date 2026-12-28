@@ -3544,5 +3544,63 @@ class LocalGateOnly(Base):
         self.assertEqual(gh.merges(), [])
 
 
+class SonarUnavailable(Base):
+    """SPE-592: a private repository's cancelled SonarCloud analysis is NOT_VERIFIED and does not block, end to end."""
+
+    SONAR = "SonarCloud Code Analysis"
+
+    def entry(self, conclusion, typename="CheckRun"):
+        if typename == "StatusContext":
+            return {"__typename": "StatusContext", "context": self.SONAR, "state": conclusion}
+        return {"__typename": typename, "name": self.SONAR, "status": "COMPLETED", "conclusion": conclusion}
+
+    def gh(self, rollup, private=True, mss="UNSTABLE"):
+        class Gh(FakeGh):
+            def __call__(self_inner, argv):
+                if argv[0] == "api" and len(argv) > 3 and argv[2] == "--jq" and argv[3] == ".private":
+                    return 0, ("true" if private else "false"), ""
+                return super().__call__(argv)
+
+        return Gh(pr=base_pr(statusCheckRollup=rollup, mergeStateStatus=mss))
+
+    def ci(self):
+        return {"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}
+
+    def test_cancelled_sonar_in_a_private_repo_merges_and_is_reported_not_verified(self):
+        self.allow.write_text(json.dumps(allow_doc(required_checks=["ci"])))
+        gh = self.gh([self.ci(), self.entry("CANCELLED")])
+        code, rec = self.go(gh)
+        self.assertEqual(code, 0, rec)
+        self.assertEqual(len(gh.merges()), 1)
+        self.assertEqual(rec["checks"]["not_verified"], [self.SONAR])
+        self.assertEqual(rec["checks"]["ci_class"], "CI_PASS")           # an unavailable analysis never makes the class an exception
+        self.assertEqual(rec["checks"]["local_equivalent"], [])
+
+    def test_everything_else_keeps_blocking(self):
+        self.allow.write_text(json.dumps(allow_doc(required_checks=["ci"])))
+        self.assertRefused(self.gh([self.ci(), self.entry("FAILURE")]), "SonarCloud Code Analysis is FAILURE")
+        self.assertRefused(self.gh([self.ci(), self.entry("CANCELLED")], private=False), "SonarCloud Code Analysis is CANCELLED")
+        self.assertRefused(self.gh([self.ci(), self.entry("CANCELLED"), self.entry("SUCCESS", "StatusContext")]), "is CANCELLED")
+        other = {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "CANCELLED"}
+        self.assertRefused(self.gh([self.ci(), self.entry("CANCELLED"), other]), "lint is CANCELLED")
+        self.allow.write_text(json.dumps(allow_doc(required_checks=["ci", self.SONAR])))
+        self.assertRefused(self.gh([self.ci(), self.entry("CANCELLED")]), "SonarCloud Code Analysis")
+
+    def test_the_privacy_read_is_one_fixed_gh_shape(self):
+        self.assertEqual(omr.check_argv(omr.repo_private_argv(REPO)), "repo-private")
+        for bad in (["api", "repos/%s" % REPO, "--jq", ".owner"], ["api", "repos/%s" % REPO, "--jq", ".private", "--method", "DELETE"],
+                    ["api", "repos/../x", "--jq", ".private"], ["api", "repos/%s" % REPO, "-q", ".private"]):
+            with self.assertRaises(RuntimeError):
+                omr.check_argv(bad)
+
+    def test_exemption_that_changes_between_reads_refuses(self):
+        self.allow.write_text(json.dumps(allow_doc(required_checks=["ci"])))
+        gh = self.gh([self.ci(), self.entry("CANCELLED")])
+        gh.later = base_pr(statusCheckRollup=[self.ci(), self.entry("FAILURE")], mergeStateStatus="UNSTABLE")
+        code, rec = self.go(gh)
+        self.assertEqual(code, omr.EXIT_REFUSED, rec)
+        self.assertEqual(gh.merges(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
