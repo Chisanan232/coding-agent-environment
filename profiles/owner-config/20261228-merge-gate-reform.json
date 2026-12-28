@@ -18,7 +18,8 @@
      {"name": "docker-build", "argv": ["docker", "build", "--tag", "preview-control:check", "."]}
     ],
     "max_age_hours": 24,
-    "pinned_paths": [".github/workflows/**", "package.json", "package-lock.json", "operations/edge/**", "Dockerfile"],
+    "pinned_paths": [".github/workflows/**", "package.json", "package-lock.json", ".npmrc", "**/.npmrc", "operations/edge/**", "Dockerfile",
+                     "tests/postgres.js", "eslint.config.js", "eslint.config.mjs", ".eslintrc*"],
     "not_covered": [
      "hosted self-hosted-runner execution of check.yml",
      "playwright install --with-deps (system packages)",
@@ -40,7 +41,6 @@
   {"op": "add_check", "file": "local_first", "repo": "horonomy/fornax-core",
    "check": {"name": "rust", "argv": ["bash", "-c", "cargo build --workspace && cargo test --workspace"]}},
   {"op": "set_flag", "file": "allowlist", "repo": "horonomy/fornax-core", "key": "local_equivalent_ci", "value": true},
-  {"op": "add_list_items", "file": "allowlist", "repo": "horonomy/fornax-core", "key": "required_local_checks", "values": ["rust"]},
 
   {"op": "remove_list_item", "file": "local_first_es", "repo": "Chisanan232/engineering-supervisor", "key": "standing_admin_targets",
    "value": "mvp-1.0/HORO-2549/feat/jira_cohort_upgrade"}

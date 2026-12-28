@@ -117,7 +117,10 @@ def apply_op(state, op):
                 return None
             raise RolloutError(f"add_repo {repo}: a different entry already exists; refusing to overwrite")
         repos[repo] = entry
-        return f"add repo entry {repo} ({len(entry.get('checks', []))} checks)"
+        detail = "; ".join(f"{c.get('name')}: {' '.join(c.get('argv', []))}" for c in entry.get("checks", []))
+        return (f"add repo entry {repo} ({len(entry.get('checks', []))} checks) max_age_hours={entry.get('max_age_hours')} "
+                f"pinned_paths={entry.get('pinned_paths')} env={sorted(entry.get('env', {})) if isinstance(entry.get('env'), dict) else entry.get('env')}"
+                f" checks=[{detail}]")
     if key is None:
         raise RolloutError(f"{kind} {repo}: the repository has no entry in {name}")
     entry = repos[key]
@@ -134,7 +137,7 @@ def apply_op(state, op):
                 return None
             raise RolloutError(f"add_check {repo}: check {check['name']!r} exists with a different argv; refusing to change it")
         entry.setdefault("checks", []).append(check)
-        return f"add check {check['name']} to {repo}"
+        return f"add check {check['name']} to {repo}: {' '.join(check['argv'])}"
     if kind in ("add_list_items", "remove_list_item"):
         lkey = need_str(op, "key")
         if kind == "add_list_items":
@@ -243,7 +246,8 @@ def show_plan(result, lines, out=None):
     for name, st in sorted(result.items()):
         state = "CHANGES" if st["after_sha"] != st["before_sha"] else "unchanged"
         print(f"{name}: {state}  before={st['before_sha']}  after={st['after_sha']}", file=out)
-    print("lock: " + " ".join(f"--expect-sha {n}={st['before_sha']}" for n, st in sorted(result.items()) if st["after_sha"] != st["before_sha"]), file=out)
+    print("lock: " + " ".join(f"--expect-sha {n}={st['before_sha']} --expect-after {n}={st['after_sha']}"
+                              for n, st in sorted(result.items()) if st["after_sha"] != st["before_sha"]), file=out)
 
 
 def write_private(path, data):
@@ -288,10 +292,13 @@ def cmd_apply(args):
     if not changing:
         print("nothing to apply: every operation is already in place")
         return 0
-    locks = parse_locks(args.expect_sha)
+    locks, afters = parse_locks(args.expect_sha), parse_locks(args.expect_after)
     for name, st in changing.items():
         if locks.get(name) != st["before_sha"]:
             raise RolloutError(f"{name}: --expect-sha {name}=<sha> must equal the live file's sha256 {st['before_sha']} (run plan)")
+        if afters.get(name) != st["after_sha"]:
+            raise RolloutError(f"{name}: --expect-after {name}=<sha> must equal the sha256 of the result you approved {st['after_sha']} "
+                               "(the change set or the loaders changed since the plan)")
     backup = pathlib.Path(os.path.expanduser(args.backup_dir))
     backup.mkdir(parents=True, exist_ok=True)
     os.chmod(backup, 0o700)
@@ -324,21 +331,35 @@ def cmd_verify(args):
 
 
 def cmd_rollback(args):
-    _, receipt = read_json(os.path.expanduser(args.receipt))
+    paths = locations(args)
+    backup_root = pathlib.Path(os.path.expanduser(args.backup_dir)).resolve()
+    receipt_path = pathlib.Path(os.path.expanduser(args.receipt))
+    if receipt_path.is_symlink() or not receipt_path.is_file() or receipt_path.stat().st_uid != os.getuid():
+        raise RolloutError("the receipt must be a regular file you own (not a symlink)")
+    _, receipt = read_json(receipt_path)
     if not isinstance(receipt, dict) or receipt.get("schema") != 1 or not isinstance(receipt.get("files"), dict):
         raise RolloutError("not an owner-config receipt")
     plan = []
     for name, rec in receipt["files"].items():
-        live = pathlib.Path(rec["path"]).read_bytes() if pathlib.Path(rec["path"]).exists() else b""
-        saved = pathlib.Path(rec["backup"]).read_bytes()
+        # The receipt only names a file; where it goes is decided here, never by the receipt.
+        if name not in paths or pathlib.Path(rec.get("path", "")) != paths[name]:
+            raise RolloutError(f"{name}: the receipt names {rec.get('path')!r}, not this tool's {paths.get(name)}; refusing")
+        saved_path = pathlib.Path(rec["backup"])
+        if saved_path.is_symlink() or not saved_path.is_file() or saved_path.stat().st_uid != os.getuid() \
+                or backup_root not in saved_path.resolve().parents:
+            raise RolloutError(f"{name}: the backup must be a regular file you own inside {backup_root}")
+        live = paths[name].read_bytes() if paths[name].exists() else b""
+        saved = saved_path.read_bytes()
         if sha(saved) != rec["sha_before"]:
             raise RolloutError(f"{name}: the backup no longer matches the receipt; refusing")
         if sha(live) != rec["sha_after"] and sha(live) != rec["sha_before"]:
             raise RolloutError(f"{name}: the live file changed after the apply (sha {sha(live)}); refusing to overwrite it")
-        plan.append((rec, saved))
-    for rec, saved in plan:
-        write_private(rec["path"], saved)
-        print(f"restored {rec['path']} (sha {rec['sha_before']})")
+        plan.append((name, paths[name], saved))
+    restored = {name: {"doc": json.loads(saved), "out": saved} for name, _, saved in plan}
+    validate(restored, {"ops": []})   # the bytes about to be restored must still pass the same loaders
+    for name, path, saved in plan:
+        write_private(path, saved)
+        print(f"restored {path} (sha {sha(saved)})")
     return 0
 
 
@@ -375,6 +396,7 @@ def main(argv=None):
     ap.add_argument("--backup-dir", default="~/.claude/backups/owner-config-rollout")
     ap.add_argument("--receipt")
     ap.add_argument("--expect-sha", action="append")
+    ap.add_argument("--expect-after", action="append")
     ap.add_argument("command", choices=("plan", "apply", "verify", "rollback", "files"))
     args = ap.parse_args(argv)
     try:

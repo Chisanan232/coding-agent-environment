@@ -25,7 +25,9 @@ allowlist `~/.claude/owner-merge-runner-allowlist.json`, backups `~/.claude/back
   existing entry or check, unknown operations or keys, any string that looks like a secret.
 - The result is validated by the gate's own `load_local_first` and the runner's own `load_allowlist` + `repo_config` before anything is written.
   A file that is already as wanted keeps its exact bytes; `apply` with nothing to do writes nothing.
-- `apply` needs `--expect-sha NAME=<sha256 of the live file>` for every file it will change (printed by `plan`), so it refuses if the file changed
-  since the plan. The receipt is written before the files, so a crash mid-apply is still restorable. `rollback` refuses if a file changed after the apply.
+- `plan` prints the full commands, `pinned_paths` and `max_age_hours` it would trust and, per changed file, the sha256 of the live file and of the result.
+  `apply` needs `--expect-sha NAME=<live sha>` and `--expect-after NAME=<result sha>` for every file it will change (printed by `plan`), so it refuses if the file
+  changed since the plan or if the result is not the one that was approved. The receipt is written before the files, so a crash mid-apply is still restorable. `rollback` ignores any path in the receipt (it only maps names through this tool's own locations), needs the backups to be regular files you own inside
+  `--backup-dir`, re-validates the bytes it restores, and refuses if a file changed after the apply.
 - Private files that cannot be regenerated (the Circinus SDK identity pattern file) are only checked with `files`: present, non-empty, mode 0600,
   owned by the caller. Contents are never read, created or printed.
