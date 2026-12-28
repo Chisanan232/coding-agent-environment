@@ -249,8 +249,8 @@ class Refusals(Base):
             self.refused({"op": "add_repo", "file": "local_first", "repo": "horonomy/new-repo", "entry": {"checks": [self.CHK], key: value}}, "entry keys")
 
     def test_only_the_narrow_operations_are_accepted(self):
-        self.refused({"op": "remove_list_item", "file": "local_first_es", "repo": "Chisanan232/engineering-supervisor", "key": "pinned_paths",
-                      "value": ".gitleaksignore"}, "only")
+        self.refused({"op": "remove_list_item", "file": "local_first_es", "repo": "Chisanan232/engineering-supervisor", "key": "not_covered",
+                      "value": "x"}, "only")
         self.refused({"op": "add_list_items", "file": "local_first", "repo": "horonomy/fornax-core", "key": "standing_admin_targets",
                       "values": ["main"]}, "not allowed")
         self.refused({"op": "set_flag", "file": "allowlist", "repo": "horonomy/fornax-core", "key": "accept_bypass_actors", "value": True}, "only")
@@ -364,6 +364,74 @@ class ReplaceCheck(Base):
         rc, _, err = self.run_cmd("plan", self.changes(self.op(check={"name": "backend", "argv": []})))
         self.assertEqual(rc, 2)
         self.assertEqual(self.snapshot(), before)
+
+
+BUNDLE_SET = ROOT / "profiles/owner-config/20261228-owner-bundle-2.json"
+CLOUD = "Lightning-Dust-Mite/agentic-preview-cloud"
+
+
+class BundleTwo(Base):
+    """SPE-597: one owner operation: backend static-only, the postgres test script unpinned for Cloud, the private pattern file checked."""
+
+    def setUp(self):
+        super().setUp()
+        doc = local_first()
+        doc["repos"]["horonomy/fornax-cloud"]["checks"].append({"name": "backend", "argv": list(OLD_BACKEND)})
+        doc["repos"][CLOUD] = {"checks": [{"name": "postgres", "argv": ["node", "tests/postgres.js"]}], "max_age_hours": 24,
+                               "pinned_paths": [".github/workflows/**", "tests/postgres.js", "Dockerfile"], "not_covered": ["x"]}
+        self.put(self.local / "local-first-ci.json", doc)
+
+    def entry(self, name):
+        return json.loads((self.local / "local-first-ci.json").read_text())["repos"][name]
+
+    def test_the_bundle_applies_exactly_its_three_changes_in_one_step_and_rolls_back(self):
+        before = self.snapshot()
+        rc, out, err = self.run_cmd("plan", str(BUNDLE_SET))
+        self.assertEqual(rc, 0, err)
+        rc, out, err = self.run_cmd("apply", str(BUNDLE_SET), *self.locks(out))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual([c["argv"] for c in self.entry("horonomy/fornax-cloud")["checks"] if c["name"] == "backend"], [NEW_BACKEND])
+        self.assertEqual(self.entry(CLOUD)["pinned_paths"], [".github/workflows/**", "Dockerfile"])     # only that one pin removed
+        self.assertEqual(self.entry(CLOUD)["checks"], [{"name": "postgres", "argv": ["node", "tests/postgres.js"]}])
+        self.assertEqual(self.run_cmd("verify", str(BUNDLE_SET))[0], 0)
+        receipt = next(self.backup.glob("owner-config.receipt.*.json"))
+        self.assertEqual(self.run_cmd("rollback", None, "--receipt", str(receipt))[0], 0)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_only_one_exact_pinned_path_can_be_removed(self):
+        before = self.snapshot()
+        for value in ("tests/*", "**", "tests/post?res.js"):
+            rc, _, err = self.run_cmd("plan", self.changes({"op": "remove_list_item", "file": "local_first", "repo": CLOUD,
+                                                            "key": "pinned_paths", "value": value}))
+            self.assertEqual(rc, 2, value)
+            self.assertIn("exact entry", err)
+        rc, _, err = self.run_cmd("plan", self.changes({"op": "remove_list_item", "file": "local_first", "repo": CLOUD,
+                                                        "key": "not_covered", "value": "x"}))
+        self.assertEqual(rc, 2)                                                                     # still only the two named keys
+        rc, _, err = self.run_cmd("plan", self.changes({"op": "remove_list_item", "file": "allowlist", "repo": "horonomy/fornax-core",
+                                                        "key": "pinned_paths", "value": "x"}))
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_removing_a_pin_that_is_not_there_is_a_no_op(self):
+        rc, out, _ = self.run_cmd("plan", self.changes({"op": "remove_list_item", "file": "local_first", "repo": CLOUD,
+                                                        "key": "pinned_paths", "value": "never-pinned.js"}))
+        self.assertEqual(rc, 0)
+        self.assertIn("no change", out)
+
+    def test_the_bundle_checks_the_private_pattern_file_without_reading_it(self):
+        spec = json.loads(BUNDLE_SET.read_text())["require_private_files"]
+        self.assertTrue(spec[0]["path"].endswith("circinus-sdk-identity-patterns.txt"))
+        self.assertIn("install -m 600", spec[0]["instructions"])
+        target = self.root / "patterns.txt"
+        path = self.changes({"op": "set_flag", "file": "allowlist", "repo": "horonomy/fornax-core", "key": "local_equivalent_ci", "value": True},
+                            require_private_files=[{"path": str(target), "purpose": "p", "instructions": spec[0]["instructions"]}])
+        self.assertEqual(self.run_cmd("files", path)[0], 1)
+        target.write_text("PRIVATE-RULE-CONTENT\n")
+        os.chmod(target, 0o600)
+        rc, out, _ = self.run_cmd("files", path)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("PRIVATE-RULE-CONTENT", out)
 
 
 if __name__ == "__main__":
