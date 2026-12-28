@@ -19,7 +19,7 @@ allowlist `~/.claude/owner-merge-runner-allowlist.json`, backups `~/.claude/back
 ## What it will and will not do
 
 - Operations: `add_repo` (a new local-first entry), `add_check` (a new same-named check; an existing check is never changed by it), `replace_check` (SPE-596: the only way to change one: same name, a local-first file, and only from the exact `old_argv` the change set was reviewed against; idempotent), `add_list_items`
-  (`required_local_checks` in the allowlist, `not_covered` in local-first), `remove_list_item` (only `standing_admin_targets`), `set_flag`
+  (`required_local_checks` in the allowlist, `not_covered` in local-first), `remove_list_item` (only `standing_admin_targets` or `pinned_paths`, and only one exact value, never a glob), `set_flag`
   (only allowlist `local_equivalent_ci: true`).
 - Refused: wildcard or malformed repositories, any entry carrying `standing_admin_targets`, `public_ok` or `controlled_*`, overwriting a different
   existing entry or check, unknown operations or keys, any string that looks like a secret.
