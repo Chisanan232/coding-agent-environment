@@ -393,6 +393,7 @@ class BundleTwo(Base):
         self.assertEqual([c["argv"] for c in self.entry("horonomy/fornax-cloud")["checks"] if c["name"] == "backend"], [NEW_BACKEND])
         self.assertEqual(self.entry(CLOUD)["pinned_paths"], [".github/workflows/**", "Dockerfile"])     # only that one pin removed
         self.assertEqual(self.entry(CLOUD)["checks"], [{"name": "postgres", "argv": ["node", "tests/postgres.js"]}])
+        self.assertTrue(any("tests/postgres.js" in n and "independent review" in n for n in self.entry(CLOUD)["not_covered"]))   # the caveat travels with the entry
         self.assertEqual(self.run_cmd("verify", str(BUNDLE_SET))[0], 0)
         receipt = next(self.backup.glob("owner-config.receipt.*.json"))
         self.assertEqual(self.run_cmd("rollback", None, "--receipt", str(receipt))[0], 0)
@@ -423,6 +424,7 @@ class BundleTwo(Base):
         spec = json.loads(BUNDLE_SET.read_text())["require_private_files"]
         self.assertTrue(spec[0]["path"].endswith("circinus-sdk-identity-patterns.txt"))
         self.assertIn("install -m 600", spec[0]["instructions"])
+        self.assertIn("privately yourself first", spec[0]["instructions"])
         target = self.root / "patterns.txt"
         path = self.changes({"op": "set_flag", "file": "allowlist", "repo": "horonomy/fornax-core", "key": "local_equivalent_ci", "value": True},
                             require_private_files=[{"path": str(target), "purpose": "p", "instructions": spec[0]["instructions"]}])
