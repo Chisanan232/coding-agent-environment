@@ -2422,12 +2422,37 @@ class SkippedRequiredCheckAndAdminLabel(unittest.TestCase):
 
     def test_enrolled_repo_no_skip_other_repo_or_admin_path_is_not_refused(self):
         enrolled = self.home_with({**self.BASE, "local_equivalent_ci": True, "required_local_checks": ["rust"]})
-        self.assertEqual(omg.runner_reviewer_reasons(enrolled, "horonomy/circinus", {"skipped_checks": ["rust"]}), [])   # runner decides with evidence
+        self.assertEqual(omg.runner_reviewer_reasons(enrolled, "horonomy/circinus", {"skipped_checks": ["rust"], "local_ci_passed": ["rust"]}), [])
         plain = self.home_with(self.BASE)
         self.assertEqual(omg.runner_reviewer_reasons(plain, "horonomy/circinus", {"skipped_checks": []}), [])
         self.assertEqual(omg.runner_reviewer_reasons(plain, "horonomy/circinus", {"skipped_checks": ["docs"]}), [])      # not a required name
         self.assertEqual(omg.runner_reviewer_reasons(plain, "other/repo", {"skipped_checks": ["rust"]}), [])
         self.assertEqual(omg.runner_reviewer_reasons(plain, "horonomy/circinus", {"skipped_checks": ["rust"], "standing_admin_merge": True}), [])
+
+    def test_enrolled_repo_needs_a_same_named_passing_local_command_in_the_posted_record(self):
+        # SPE-595 (Fornax #394): the record predates the trust entry that names `rust`, so the runner would refuse after a gate PASS.
+        enrolled = self.home_with({**self.BASE, "local_equivalent_ci": True})
+        for passed in (None, [], ["fmt", "clippy", "build", "test"]):
+            facts = {"skipped_checks": ["rust"]} if passed is None else {"skipped_checks": ["rust"], "local_ci_passed": passed}
+            reasons = omg.runner_reviewer_reasons(enrolled, "horonomy/circinus", facts)
+            self.assertEqual(len(reasons), 1, passed)
+            self.assertTrue(reasons[0].startswith("RUNNER_SKIPPED_REQUIRED_CHECK_NO_LOCAL_PASS"), reasons)
+            self.assertIn("rust", reasons[0])
+        self.assertEqual(omg.runner_reviewer_reasons(enrolled, "horonomy/circinus", {"skipped_checks": ["rust"], "local_ci_passed": ["RUST"]}), [])
+        self.assertEqual(omg.REASON_TABLE["RUNNER_SKIPPED_REQUIRED_CHECK_NO_LOCAL_PASS"][:2], (omg.ASK, "agent_records_local_ci"))
+
+    def test_posted_record_passes_come_only_from_this_head_and_exit_zero(self):
+        head = "a" * 40
+
+        def line(h, cmds):
+            return "OWNER-MERGE-LOCAL-CI " + json.dumps({"head": h, "commands": cmds})
+
+        ok = {"name": "rust", "exit_code": 0}
+        bad = {"name": "lint", "exit_code": 1}
+        texts = [line(head, [ok, bad, {"name": "x"}]), line("b" * 40, [{"name": "other", "exit_code": 0}]),
+                 "OWNER-MERGE-LOCAL-CI {not json", "prose with no record"]
+        self.assertEqual(omg.posted_local_ci_passes(texts, head), ["rust"])
+        self.assertEqual(omg.posted_local_ci_passes([], head), [])
 
     def test_name_match_is_case_insensitive_and_only_adds_a_refusal(self):
         # the reason only adds a refusal; it can never turn a skipped check into success
