@@ -165,6 +165,21 @@ def runner_required_checks(home, repo):
         return None
 
 
+def posted_local_ci_passes(texts, head):
+    """Names of commands that exited 0 in a posted OWNER-MERGE-LOCAL-CI record for exactly this head. Advisory (the gate's own
+    record validation and the runner's evidence check stay authoritative): it can only be used to add a refusal."""
+    names = set()
+    for text in texts:
+        for raw in LOCAL_RE.findall(text):
+            try:
+                rec = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and rec.get("head") == head and isinstance(rec.get("commands"), list):
+                names |= {c["name"] for c in rec["commands"] if isinstance(c, dict) and isinstance(c.get("name"), str) and c.get("exit_code") == 0}
+    return sorted(names)
+
+
 def skipped_check_names(checks):
     """Names whose every entry is SKIPPED. A name that also has a SUCCESS entry is the shape of a path-filtered skip, which the runner
     judges itself (SPE-159), so it is left out and never refused here."""
@@ -188,11 +203,21 @@ def allowlist_skipped_reasons(home, repo, facts):
             cfg = {k.lower(): v for k, v in json.load(fh)["repos"].items()}.get(repo.lower())
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return []
-    if not isinstance(cfg, dict) or cfg.get("local_equivalent_ci"):
+    if not isinstance(cfg, dict):
         return []
     hit = sorted(n for n in cfg.get("required_checks") or () if str(n).lower() in skipped)
     if not hit:
         return []
+    if cfg.get("local_equivalent_ci"):
+        # SPE-595: enrolled, so the runner may cover a skipped required check, but only with a same-named command that passed in a
+        # recorded local run of this head. Say so up front when the posted record has none (e.g. it predates the trust entry naming it).
+        passed = {str(n).lower() for n in facts.get("local_ci_passed") or ()}
+        missing = [n for n in hit if n.lower() not in passed]
+        if not missing:
+            return []
+        return ["RUNNER_SKIPPED_REQUIRED_CHECK_NO_LOCAL_PASS: required check(s) %s are SKIPPED on this head and no passing command of exactly that "
+                "name is in a posted OWNER-MERGE-LOCAL-CI record for it; the one missing proof is a fresh record (owner-merge-local-ci.py record) "
+                "made after the trust entry names the check; a skipped check is not a pass" % ", ".join(missing)]
     return ["RUNNER_SKIPPED_REQUIRED_CHECK_UNCOVERED: required check(s) %s are SKIPPED on this head and the runner never counts a skipped check; "
             "the one missing proof is the owner enrolling local_equivalent_ci (with a same-named signed local pass) in this repository's "
             "runner allowlist entry; a skipped check is not a pass" % ", ".join(hit)]
@@ -1783,6 +1808,7 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
     skipped = skipped_check_names(checks)
     if skipped:   # only present when a check was skipped, so every verdict without one keeps exactly its old facts
         facts["skipped_checks"] = skipped
+        facts["local_ci_passed"] = posted_local_ci_passes(texts, head)
     if sonar_nv:
         facts["not_verified_checks"] = [sonar_nv]
         # GitHub reports UNSTABLE for a non-required check that did not pass; the runner covers it the same way (unstable_is_covered).
@@ -2321,6 +2347,7 @@ REASON_TABLE = {
     "CI_PENDING": (ASK, "agent_revalidates", "ENGINEERING_GATE"),
     "NO_CI_EVIDENCE": (ASK, "founder_risk_decision", "ENGINEERING_GATE"),
     "RUNNER_SKIPPED_REQUIRED_CHECK_UNCOVERED": (ASK, "owner_enrolls_local_equivalent_ci", "ENGINEERING_GATE"),
+    "RUNNER_SKIPPED_REQUIRED_CHECK_NO_LOCAL_PASS": (ASK, "agent_records_local_ci", "ENGINEERING_GATE"),
     "NOT_PRIVATE": (DENY, "none", "GITHUB_MERGE_ELIGIBILITY"),
     "LOCAL_CI_FAILED": (DENY, "author_fixes_ci", "ENGINEERING_GATE"),  # a local run that executed and failed is never overridden by a later pass
     "LOCAL_CI_LOGS_UNVERIFIED": (ASK, "agent_reruns_local_ci", "ENGINEERING_GATE"),
