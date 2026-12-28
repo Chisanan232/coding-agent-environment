@@ -134,6 +134,14 @@ def sonar_unavailable_name(checks, private, required):
     return None
 
 
+def rollup_without_unavailable_sonar(raw, private, repo):
+    """(checks, name): the rollup with an unavailable SonarCloud analysis taken out (SPE-592/594), and its name or None. Every
+    decision that asks whether the rollup is empty or all green uses this list, so the Sonar row can never make a zero-check path
+    unreachable or a billing waiver refuse."""
+    name = sonar_unavailable_name(raw, private, runner_required_checks(os.path.expanduser("~"), repo))
+    return [c for c in raw if (c.get("name") or c.get("context")) != name], name
+
+
 def runner_required_checks(home, repo):
     """required_checks of this repository's runner allowlist entry. An absent allowlist file or a repository that is not
     enrolled gives an empty set (GitHub's own protection decides there). An allowlist that exists but cannot be read or has a
@@ -1705,7 +1713,10 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
         and base_policy_allowed and meta.get("isPrivate") is True and perm == "ADMIN" and klass == "A"
         and owner == me.lower() and (meta.get("owner") or {}).get("login", "").lower() == me.lower()
     )
-    hosted_checks = p.get("statusCheckRollup") or []
+    raw_checks = p.get("statusCheckRollup") or []
+    # SPE-594: an unavailable SonarCloud analysis (private repo, SPE-592) is not a check at all for every later decision: not a
+    # failure, not a waiver candidate, and not a reason the rollup is "not empty". It is reported as NOT_VERIFIED below.
+    hosted_checks, sonar_nv = rollup_without_unavailable_sonar(raw_checks, meta.get("isPrivate"), repo)
     hosted_green = (
         all((c.get("conclusion") or c.get("state") or "").upper() in OK
             and c.get("status") in (None, "COMPLETED") for c in hosted_checks)
@@ -1772,16 +1783,13 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
     skipped = skipped_check_names(checks)
     if skipped:   # only present when a check was skipped, so every verdict without one keeps exactly its old facts
         facts["skipped_checks"] = skipped
-    sonar_nv = sonar_unavailable_name(checks, meta.get("isPrivate"), runner_required_checks(os.path.expanduser("~"), repo))
     if sonar_nv:
         facts["not_verified_checks"] = [sonar_nv]
         # GitHub reports UNSTABLE for a non-required check that did not pass; the runner covers it the same way (unstable_is_covered).
-        if unstable_reason in reasons and all((c.get("conclusion") or c.get("state") or "").upper() in OK
-                                              for c in checks if (c.get("name") or c.get("context")) != sonar_nv):
+        if unstable_reason in reasons and all((c.get("conclusion") or c.get("state") or "").upper() in OK for c in checks):
             reasons.remove(unstable_reason)
     failed = [c.get("name") or c.get("context") for c in checks
-              if (c.get("conclusion") or c.get("state") or "").upper() in FAIL
-              and (c.get("name") or c.get("context")) != sonar_nv]
+              if (c.get("conclusion") or c.get("state") or "").upper() in FAIL]
     pending = [c.get("name") or c.get("context") for c in checks
                if c.get("status") not in (None, "COMPLETED") or (c.get("state") or "").upper() in ("PENDING", "EXPECTED")]
     waived = None
@@ -1840,7 +1848,7 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
                 facts["merge_state"] = "UNSTABLE, explained by billing-blocked zero-step Actions jobs (not a CI pass)"
         else:
             reasons.append("NO_CI_EVIDENCE: a non-failed check is not in a successful state alongside the billing-blocked jobs")
-    elif not checks or not all((c.get("conclusion") or c.get("state") or "").upper() in OK for c in checks if (c.get("name") or c.get("context")) != sonar_nv) \
+    elif not checks or not all((c.get("conclusion") or c.get("state") or "").upper() in OK for c in checks) \
             or not any((c.get("conclusion") or c.get("state") or "").upper() == "SUCCESS" for c in checks):
         ci = [m for t in texts for m in CI_RE.findall(t) if m[0] == head and m[2] == "PASS"]
         noci = [m for t in texts for m in NOCI_RE.findall(t) if m[0] == head and m[1] == "PASS"]
@@ -2496,7 +2504,12 @@ def review_comment(run, repo, pr, head, local_first=None):
     mine = [(c.get("createdAt"), re.sub(r"```.*?```", "", c.get("body") or "", flags=re.S)) for c in comments
             if (c.get("author") or {}).get("login", "").lower() == me]
     entry = (local_first or {}).get(repo.lower())
-    controlled = bool(entry and not (p.get("statusCheckRollup") or []) and _controlled_pin_candidate(p.get("files"), entry))
+    try:
+        private = _json(run, "repo", "view", repo, "--json", "isPrivate").get("isPrivate")
+    except Exception:
+        private = None   # cannot tell: the Sonar row keeps counting, exactly as before
+    visible, _ = rollup_without_unavailable_sonar(p.get("statusCheckRollup") or [], private, repo)
+    controlled = bool(entry and not visible and _controlled_pin_candidate(p.get("files"), entry))
     rejected = (me, *NOT_INDEPENDENT_IDS)
     if controlled:
         recipe = local_first_recipe_sha256(entry)
