@@ -125,7 +125,7 @@ def runner_reviewer_reasons(home, repo, facts):
 def sonar_unavailable_name(checks, private, required):
     """SONAR_CHECK_NAME when a private repository shows it only as completed CheckRuns that were cancelled, timed out or stale
     and it is not a required check; it is then NOT_VERIFIED and does not count as a failure (never a pass). Else None."""
-    if private is not True or SONAR_CHECK_NAME in required:
+    if private is not True or required is None or SONAR_CHECK_NAME in required:
         return None
     entries = [c for c in checks if (c.get("name") or c.get("context")) == SONAR_CHECK_NAME]
     if entries and all(c.get("__typename") == "CheckRun" and c.get("status") == "COMPLETED"
@@ -135,13 +135,26 @@ def sonar_unavailable_name(checks, private, required):
 
 
 def runner_required_checks(home, repo):
-    """required_checks of this repository's runner allowlist entry, empty when it is not enrolled or unreadable."""
+    """required_checks of this repository's runner allowlist entry. An absent allowlist file or a repository that is not
+    enrolled gives an empty set (GitHub's own protection decides there). An allowlist that exists but cannot be read or has a
+    malformed entry gives None: "cannot tell" never relaxes anything."""
     try:
         with open(os.path.join(home, ALLOWLIST_REL)) as fh:
-            cfg = {k.lower(): v for k, v in json.load(fh)["repos"].items()}.get(repo.lower())
-        return {str(n) for n in cfg.get("required_checks") or ()} if isinstance(cfg, dict) else set()
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            doc = json.load(fh)
+    except FileNotFoundError:
         return set()
+    except (OSError, ValueError):
+        return None
+    try:
+        cfg = {k.lower(): v for k, v in doc["repos"].items()}.get(repo.lower())
+        if cfg is None:
+            return set()
+        names = cfg["required_checks"]
+        if not isinstance(names, list):
+            return None
+        return {str(n) for n in names}
+    except (KeyError, TypeError, AttributeError):
+        return None
 
 
 def skipped_check_names(checks):

@@ -230,6 +230,10 @@ def repo_meta_argv(repo):
     return ["api", f"repos/{repo}", "--jq", "{default_branch,allow_squash_merge}"]
 
 
+def repo_private_argv(repo):
+    return ["api", f"repos/{repo}", "--jq", ".private"]
+
+
 def squash_argv_ok(a):
     """True only for exactly what squash_message would have built for this PR, repo and head."""
     if len(a) != 12 or a != squash_merge_argv(a[4], a[2], a[11], a[7], a[9]):
@@ -297,6 +301,8 @@ def check_argv(argv):
         return "merge"
     if len(a) == 4 and a[0] == "api" and REPO_RE.fullmatch(a[1].removeprefix("repos/")) and a == repo_meta_argv(a[1].removeprefix("repos/")):
         return "repo-meta"
+    if len(a) == 4 and a[0] == "api" and REPO_RE.fullmatch(a[1].removeprefix("repos/")) and a == repo_private_argv(a[1].removeprefix("repos/")):
+        return "repo-private"
     if len(a) == 12 and PR_RE.fullmatch(a[2]) and REPO_RE.fullmatch(a[4]) and SHA_RE.fullmatch(a[11]) and squash_argv_ok(a):
         return "merge"
     raise RuntimeError("refused gh argv outside the fixed shapes")
@@ -1249,7 +1255,7 @@ def sonar_unavailable(runner, repo, facts, cfg, notes=None):
     if not entries or not all(c.get("__typename") == "CheckRun" and c.get("status") == "COMPLETED"
                               and str(c.get("conclusion") or "").upper() in SONAR_UNAVAILABLE_CONCLUSIONS for c in entries):
         return frozenset()
-    rc, out, _ = runner.call(["api", f"repos/{repo}", "--jq", ".private"])
+    rc, out, _ = runner.call(repo_private_argv(repo))
     if rc != 0 or out.strip() != "true":
         return frozenset()
     if notes is not None:
@@ -1490,18 +1496,20 @@ def evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin=None):
         raise Refused(["base branch changed since the first read"])
     # With the exception enabled, check verdicts can only be judged after the local evidence is read, so every
     # other fact is validated first; a required check is never skipped by this pre-pass in the real decision below.
-    pre = frozenset(cfg["required_checks"]) | {check_entry(c)[0] for c in facts.get("statusCheckRollup") or ()} \
-        if cfg["local_equivalent_ci"] else frozenset()
+    notes = []
+    sonar = sonar_unavailable(runner, repo, facts, cfg, notes)   # NOT_VERIFIED analysis (SPE-592); judged before the pre-pass
+    pre = (frozenset(cfg["required_checks"]) | {check_entry(c)[0] for c in facts.get("statusCheckRollup") or ()}
+           if cfg["local_equivalent_ci"] else frozenset()) | sonar
     # Same pre-pass idea for path-filtered skips: assume every required skip is provable until the real proof runs.
     decide(facts, repo, pr, head, me, cfg, pre, frozenset(cfg["required_checks"]))
     digest, local = load_evidence(evidence, head, repo, pr, base, cfg, key, clock())
-    notes = []
     exempt = unavailable_checks(runner, repo, facts, head, cfg, local, notes)
     skip_path, skip_billing = skipped_equivalents(runner, repo, facts, head, cfg, local, notes)
-    exempt = exempt | skip_path | skip_billing | sonar_unavailable(runner, repo, facts, cfg, notes)
+    exempt = exempt | skip_path | skip_billing
+    blocking_exempt = exempt | sonar
     skip_ok = path_filtered_skips(runner, repo, facts, head, cfg)
     try:
-        pr_class, checks = decide(facts, repo, pr, head, me, cfg, exempt, skip_ok)
+        pr_class, checks = decide(facts, repo, pr, head, me, cfg, blocking_exempt, skip_ok)
     except Refused as e:
         raise Refused(e.reasons + notes) from None
     if pin is not None and digest != pin["evidence"]:
@@ -1516,11 +1524,12 @@ def evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin=None):
         raise Refused(["base branch or head changed while server-side state was being read"])
     after_path, after_billing = skipped_equivalents(runner, repo, after, head, cfg, local)
     exempt_after = unavailable_checks(runner, repo, after, head, cfg, local) | after_path | after_billing
-    if exempt_after != exempt:
+    sonar_after = sonar_unavailable(runner, repo, after, cfg)
+    if exempt_after != exempt or sonar_after != sonar:
         raise Refused(["required-check availability changed while server-side state was being read"])
     if path_filtered_skips(runner, repo, after, head, cfg) != skip_ok:
         raise Refused(["path-filtered skip proof changed while server-side state was being read"])
-    final_class, _ = decide(after, repo, pr, head, me, cfg, exempt_after, skip_ok)  # every blocking fact in the last read refuses
+    final_class, _ = decide(after, repo, pr, head, me, cfg, exempt_after | sonar_after, skip_ok)  # every blocking fact in the last read refuses
     if final_class != pr_class:
         raise Refused(["PR class changed while server-side state was being read"])
     req = set(cfg["required_checks"])
@@ -1531,6 +1540,7 @@ def evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin=None):
                   exempted_entries=sum(v != "SUCCESS" and n in exempt for n, v in entries),
                   path_filtered_skips=sorted(skip_ok), skipped_path_equivalents=sorted(skip_path),
                   skipped_billing_equivalents=sorted(skip_billing),
+                  not_verified=sorted(sonar),   # SPE-592: an analysis that never ran; it is reported, never counted as a pass
                   merge_state=after.get("mergeStateStatus"))  # an exempted check is never reported as CI_PASS
     return observed, pr_class, checks, info, {"base": base, "evidence": digest, "plan": merge_decision(runner, repo, pr, head, base, cfg, after)}
 
