@@ -64,9 +64,14 @@ def canonical(obj):
     return (json.dumps(obj, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
 
 
+CONTROL = re.compile(r"[\x00-\x1f\x7f\u2028\u2029\u202a-\u202e\u2066-\u2069]")   # nothing that could disguise what the plan prints
+
+
 def check_text(value, where):
-    """No secret-looking string may enter a trust file."""
+    """No secret-looking string and no control or bidi character may enter a trust file."""
     if isinstance(value, str):
+        if CONTROL.search(value):
+            raise RolloutError(f"{where}: a value contains a control character; refused")
         if SECRETISH.search(value):
             raise RolloutError(f"{where}: a value looks like a secret; refused")
     elif isinstance(value, list):
@@ -117,10 +122,7 @@ def apply_op(state, op):
                 return None
             raise RolloutError(f"add_repo {repo}: a different entry already exists; refusing to overwrite")
         repos[repo] = entry
-        detail = "; ".join(f"{c.get('name')}: {' '.join(c.get('argv', []))}" for c in entry.get("checks", []))
-        return (f"add repo entry {repo} ({len(entry.get('checks', []))} checks) max_age_hours={entry.get('max_age_hours')} "
-                f"pinned_paths={entry.get('pinned_paths')} env={sorted(entry.get('env', {})) if isinstance(entry.get('env'), dict) else entry.get('env')}"
-                f" checks=[{detail}]")
+        return f"add repo entry {repo}: " + json.dumps(entry, ensure_ascii=True, sort_keys=True)
     if key is None:
         raise RolloutError(f"{kind} {repo}: the repository has no entry in {name}")
     entry = repos[key]
@@ -137,7 +139,7 @@ def apply_op(state, op):
                 return None
             raise RolloutError(f"add_check {repo}: check {check['name']!r} exists with a different argv; refusing to change it")
         entry.setdefault("checks", []).append(check)
-        return f"add check {check['name']} to {repo}: {' '.join(check['argv'])}"
+        return f"add check to {repo}: " + json.dumps(check, ensure_ascii=True)
     if kind in ("add_list_items", "remove_list_item"):
         lkey = need_str(op, "key")
         if kind == "add_list_items":

@@ -19,7 +19,8 @@
     ],
     "max_age_hours": 24,
     "pinned_paths": [".github/workflows/**", "package.json", "package-lock.json", ".npmrc", "**/.npmrc", "operations/edge/**", "Dockerfile",
-                     "tests/postgres.js", "eslint.config.js", "eslint.config.mjs", ".eslintrc*"],
+                     "tests/postgres.js", "npm-shrinkwrap.json", "**/npm-shrinkwrap.json", "eslint.config.*", "**/eslint.config.*", ".eslintrc*", "**/.eslintrc*",
+                     ".eslintignore", ".dockerignore"],
     "not_covered": [
      "hosted self-hosted-runner execution of check.yml",
      "playwright install --with-deps (system packages)",
