@@ -1875,6 +1875,45 @@ class BillingCI(unittest.TestCase):
                 self.assertEqual(self.verdict([self.job("1", "t", **over)], {"1": [self.TEXT]})[0], "REFUSE")
 
 
+    # SPE-594 (HORO-3141 comment 34525): an unavailable SonarCloud row must not defeat the billing waiver or the zero-check paths.
+    SONAR = {"__typename": "CheckRun", "name": "SonarCloud Code Analysis", "status": "COMPLETED", "conclusion": "CANCELLED",
+             "detailsUrl": "https://sonarcloud.io/dashboard?id=x"}
+
+    def test_cancelled_sonar_beside_three_billing_blocked_jobs_still_waives_them(self):
+        checks = [self.job("1", "backend"), self.job("2", "browser"), self.job("3", "frontend"), dict(self.SONAR)]
+        notes = {"1": [self.TEXT], "2": [self.TEXT], "3": [self.TEXT]}
+        v, reasons, facts = self.verdict(checks, notes, mergeStateStatus="UNSTABLE")
+        self.assertEqual((v, reasons, facts["ci_exception"]), ("PASS", [], "billing"))
+        self.assertEqual(sorted(c["name"] for c in facts["ci_unavailable_checks"]), ["backend", "browser", "frontend"])
+        self.assertEqual(facts["not_verified_checks"], ["SonarCloud Code Analysis"])
+        self.assertTrue(facts["ci_verdict"].startswith("NOT_A_CI_PASS"))
+
+    def test_sonar_only_rollup_with_a_posted_ci_unavailable_record_is_accepted(self):
+        v, reasons, facts = self.verdict([dict(self.SONAR)], {}, mergeStateStatus="UNSTABLE")
+        self.assertEqual((v, reasons), ("PASS", []))
+        self.assertEqual(facts["ci_exception"], "billing")
+        self.assertEqual(facts["not_verified_checks"], ["SonarCloud Code Analysis"])
+
+    def test_sonar_only_rollup_without_any_record_still_refuses(self):
+        v, reasons, _ = run(self.fake([dict(self.SONAR)], {}, record="no record"), ci_unavailable=True)
+        self.assertEqual(v, "REFUSE")
+        self.assertTrue(any("NO_CI_EVIDENCE" in r for r in reasons), reasons)
+
+    def test_the_sonar_exemption_never_widens_the_waiver(self):
+        failing = dict(self.SONAR, conclusion="FAILURE")                       # a real finding is not exempt
+        v, reasons, _ = self.verdict([self.job("1", "backend"), failing], {"1": [self.TEXT]})
+        self.assertEqual(v, "REFUSE")
+        self.assertTrue(any("CI_FAILED" in r for r in reasons), reasons)
+        v, reasons, _ = self.verdict([self.job("1", "backend"), dict(self.SONAR)], {"1": ["Process completed with exit code 1."]},
+                                     steps={"1": [{"name": "s", "conclusion": "failure"}]})
+        self.assertEqual(v, "REFUSE")                                          # a job that ran steps is still not waived
+        pub = Fake(statusCheckRollup=[dict(self.SONAR)], comments=[{"author": {"login": "chisanan232"}, "body": REVIEW},
+                                                                  {"author": {"login": "chisanan232"}, "body": self.RECORD}])
+        pub.repo["isPrivate"] = False
+        v, reasons, _ = run(pub, ci_unavailable=True)
+        self.assertEqual(v, "REFUSE")                                          # public repository: Sonar keeps blocking
+
+
 class RestCommentSource(unittest.TestCase):
     """FORNX-503: the viewer's records are also read from the REST issue comments, because the GraphQL comments
     connection was measured empty for every PR of one repository. The union adds no trust: viewer only, outside code
