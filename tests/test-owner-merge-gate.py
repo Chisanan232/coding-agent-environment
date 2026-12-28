@@ -2466,6 +2466,29 @@ class SonarUnavailableParity(unittest.TestCase):
         self.assertTrue(notes and notes[0].startswith("NOT_VERIFIED"), notes)
         self.assertIn("not a pass", notes[0])
 
+    def test_an_unreadable_or_malformed_allowlist_never_relaxes_the_gate(self):
+        import json as _json, os, tempfile
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(os.path.join(home, ".claude"))
+            path = os.path.join(home, omg.ALLOWLIST_REL)
+            self.assertEqual(omg.runner_required_checks(home, "horonomy/x"), set())                 # no allowlist file: not enrolled
+            with open(path, "w") as fh:
+                _json.dump({"repos": {"other/repo": {"required_checks": ["lint"]}}}, fh)
+            self.assertEqual(omg.runner_required_checks(home, "horonomy/x"), set())                 # not enrolled
+            with open(path, "w") as fh:
+                fh.write("{not json")
+            self.assertIsNone(omg.runner_required_checks(home, "horonomy/x"))                       # corrupt: cannot tell
+            for broken in ({"repos": {"horonomy/x": {"required_checks": "SonarCloud Code Analysis"}}},
+                           {"repos": {"horonomy/x": {}}}, {"repos": ["horonomy/x"]}, []):
+                with open(path, "w") as fh:
+                    _json.dump(broken, fh)
+                self.assertIsNone(omg.runner_required_checks(home, "horonomy/x"), broken)
+            with open(path, "w") as fh:
+                _json.dump({"repos": {"horonomy/x": {"required_checks": ["SonarCloud Code Analysis"]}}}, fh)
+            required = omg.runner_required_checks(home, "horonomy/x")
+            self.assertIsNone(omg.sonar_unavailable_name([self.run_entry("CANCELLED")], True, required))   # required: blocks
+        self.assertIsNone(omg.sonar_unavailable_name([self.run_entry("CANCELLED")], True, None))            # unknown: blocks
+
     def test_an_api_doubt_keeps_the_check_blocking(self):
         omr = self.runner_module()
 
