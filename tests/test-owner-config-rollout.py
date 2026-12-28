@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""SPE-593: owner-config-rollout plans, applies, verifies and rolls back owner trust-config changes, and refuses anything wider."""
+import contextlib
+import copy
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import stat
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("ocr", ROOT / "scripts/owner-config-rollout.py")
+ocr = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(ocr)
+SHIPPED = ROOT / "profiles/owner-config/20261228-merge-gate-reform.json"
+
+ES_TARGETS = ["mvp-1.0/HORO-2550/fix/management_report_pipeline", "mvp-1.0/HORO-2549/feat/jira_cohort_upgrade"]
+
+
+def local_first():
+    chk = lambda n: {"name": n, "argv": ["python3", "-c", "pass"]}
+    return {"schema": 1, "repos": {
+        "horonomy/fornax-cloud": {"checks": [chk("frontend-lint")], "max_age_hours": 24, "pinned_paths": [".github/workflows/**"], "not_covered": ["x"]},
+        "horonomy/fornax-core": {"checks": [chk("fmt")], "max_age_hours": 24, "pinned_paths": ["Cargo.toml"], "not_covered": ["x"], "public_ok": True},
+    }}
+
+
+def supervisor():
+    return {"schema": 1, "repos": {"Chisanan232/engineering-supervisor": {
+        "checks": [{"name": "pytest", "argv": ["python3", "-c", "pass"]}], "max_age_hours": 24, "pinned_paths": [".gitleaksignore"],
+        "not_covered": ["x"], "standing_admin_targets": list(ES_TARGETS)}}}
+
+
+def allowlist():
+    return {"repos": {
+        "horonomy/fornax-cloud": {"required_checks": [], "reviewers": ["claude-independent-agent"], "require_server_side_protection": True,
+                                  "protection_capability": "private-free-app-level", "local_equivalent_ci": True,
+                                  "required_local_checks": ["frontend-lint"], "require_signed_evidence": False},
+        "horonomy/fornax-core": {"required_checks": ["rust"], "reviewers": ["claude-independent-agent"], "require_server_side_protection": True,
+                                 "accept_bypass_actors": True, "require_signed_evidence": False},
+    }}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=os.path.realpath(tempfile.gettempdir()))
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        os.chmod(self.root, 0o700)
+        self.local = self.root / "local"
+        self.local.mkdir(mode=0o700)
+        self.allow = self.root / "allowlist.json"
+        self.backup = self.root / "backup"
+        self.put(self.local / "local-first-ci.json", local_first())
+        self.put(self.local / "local-first-ci-engineering-supervisor.json", supervisor())
+        self.put(self.allow, allowlist())
+
+    def put(self, path, doc):
+        path.write_bytes(ocr.canonical(doc))
+        os.chmod(path, 0o600)
+
+    def changes(self, *ops, **extra):
+        path = self.root / "changes.json"
+        path.write_text(json.dumps({"schema": 1, "decision": "TEST-DECISION", "ops": list(ops), **extra}))
+        return str(path)
+
+    def run_cmd(self, command, changes=None, *extra):
+        argv = ["--changes", changes or str(SHIPPED), "--local-dir", str(self.local), "--allowlist", str(self.allow),
+                "--backup-dir", str(self.backup), *extra, command]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = ocr.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def snapshot(self):
+        return {p.name: p.read_bytes() for p in [*self.local.glob("*.json"), self.allow]}
+
+    def locks(self, out):
+        line = [l for l in out.splitlines() if l.startswith("lock: ")][0]
+        return line[len("lock: "):].split()   # flag/value pairs: --expect-sha N=S --expect-after N=A ...
+
+
+class Shipped(Base):
+    """The change set that ships in the repository, run against a copy of the current shape of the owner's files."""
+
+    def test_plan_lists_every_listed_change_and_writes_nothing(self):
+        before = self.snapshot()
+        rc, out, _ = self.run_cmd("plan")
+        self.assertEqual(rc, 0, out)
+        for needle in ("add repo entry Lightning-Dust-Mite/agentic-preview-cloud: {", "add check to horonomy/fornax-cloud: {\"name\": \"backend\"",
+                       "add check to horonomy/fornax-cloud: {\"name\": \"rust\"", "add check to horonomy/fornax-core: {\"name\": \"rust\"",
+                       "set horonomy/fornax-core.local_equivalent_ci = true", "required_local_checks",
+                       "remove 'mvp-1.0/HORO-2549/feat/jira_cohort_upgrade' from Chisanan232/engineering-supervisor.standing_admin_targets"):
+            self.assertIn(needle, out)
+        self.assertEqual(self.snapshot(), before)                    # a plan never writes
+
+    def test_apply_makes_exactly_the_listed_changes_with_backup_and_receipt(self):
+        before = self.snapshot()
+        _, out, _ = self.run_cmd("plan")
+        rc, out, err = self.run_cmd("apply", None, *sum([["--expect-sha", l] for l in ()], []))
+        self.assertEqual(rc, 2, err)                                  # no locks: refused
+        rc, out, err = self.run_cmd("apply", None, *self.locks(self.run_cmd("plan")[1]))
+        self.assertEqual(rc, 0, err)
+        lf = json.loads((self.local / "local-first-ci.json").read_text())["repos"]
+        self.assertIn("Lightning-Dust-Mite/agentic-preview-cloud", lf)
+        self.assertEqual([c["name"] for c in lf["horonomy/fornax-cloud"]["checks"]], ["frontend-lint", "backend", "rust"])
+        self.assertEqual([c["name"] for c in lf["horonomy/fornax-core"]["checks"]], ["fmt", "rust"])
+        es = json.loads((self.local / "local-first-ci-engineering-supervisor.json").read_text())["repos"]["Chisanan232/engineering-supervisor"]
+        self.assertEqual(es["standing_admin_targets"], ES_TARGETS[:1])      # HORO-2550 kept
+        al = json.loads(self.allow.read_text())["repos"]
+        self.assertTrue(al["horonomy/fornax-core"]["local_equivalent_ci"])
+        self.assertNotIn("required_local_checks", al["horonomy/fornax-core"])   # same-named local passes only; no by-set exemption
+        self.assertEqual(al["horonomy/fornax-cloud"]["required_local_checks"], ["frontend-lint", "backend", "rust"])
+        self.assertEqual(lf["horonomy/fornax-core"]["public_ok"], True)     # unrelated keys untouched
+        for p in [*self.local.glob("*.json"), self.allow, *self.backup.iterdir()]:
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode) & 0o077, 0, p)   # private
+        self.assertEqual(len(list(self.backup.glob("*.pre-owner-config.*"))), 3)
+        self.assertEqual(len(list(self.backup.glob("owner-config.receipt.*.json"))), 1)
+        self.assertNotEqual(self.snapshot(), before)
+
+    def apply_all(self):
+        return self.run_cmd("apply", None, *self.locks(self.run_cmd("plan")[1]))
+
+    def test_apply_is_idempotent_and_verify_reports_it(self):
+        self.assertEqual(self.apply_all()[0], 0)
+        after = self.snapshot()
+        rc, out, _ = self.run_cmd("apply")
+        self.assertEqual((rc, "nothing to apply" in out), (0, True))
+        self.assertEqual(self.snapshot(), after)                     # byte-stable
+        rc, out, _ = self.run_cmd("verify")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("verify OK", out)
+
+    def test_apply_is_bound_to_the_approved_result_not_only_the_starting_file(self):
+        before = self.snapshot()
+        args = self.locks(self.run_cmd("plan")[1])
+        for i in range(3, len(args), 4):                              # corrupt every after-sha lock
+            n, _, d = args[i].partition("=")
+            args[i] = n + "=" + ("0" if d[0] != "0" else "1") + d[1:]
+        rc, _, err = self.run_cmd("apply", None, *args)
+        self.assertEqual(rc, 2)
+        self.assertIn("--expect-after", err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_the_plan_shows_the_commands_and_scope_that_will_be_trusted(self):
+        _, out, _ = self.run_cmd("plan")
+        self.assertIn('"docker", "build", "--tag", "preview-control:check", "."', out)       # complete, escaped entry
+        self.assertIn('"pinned_paths": [', out)
+        self.assertIn('"max_age_hours": 24', out)
+        self.assertIn("cargo build --workspace && cargo test --workspace", out)
+        self.assertIn('"npm-shrinkwrap.json"', out)
+
+    def test_rollback_ignores_receipt_paths_and_refuses_foreign_or_linked_backups(self):
+        self.assertEqual(self.apply_all()[0], 0)
+        receipt = next(self.backup.glob("owner-config.receipt.*.json"))
+        original = json.loads(receipt.read_text())
+        victim = self.root / "victim.txt"
+        victim.write_text("keep")
+        forged = json.loads(json.dumps(original))
+        forged["files"]["allowlist"]["path"] = str(victim)
+        receipt.write_text(json.dumps(forged))
+        rc, _, err = self.run_cmd("rollback", None, "--receipt", str(receipt))
+        self.assertEqual(rc, 2)
+        self.assertIn("not this tool's", err)
+        self.assertEqual(victim.read_text(), "keep")
+        outside = self.root / "outside-backup.json"                 # a backup outside --backup-dir
+        outside.write_bytes(pathlib.Path(original["files"]["allowlist"]["backup"]).read_bytes())
+        forged = json.loads(json.dumps(original))
+        forged["files"]["allowlist"]["backup"] = str(outside)
+        receipt.write_text(json.dumps(forged))
+        rc, _, err = self.run_cmd("rollback", None, "--receipt", str(receipt))
+        self.assertEqual(rc, 2)
+        self.assertIn("inside", err)
+        link = self.backup / "linked.json"                          # a symlinked backup inside it
+        link.symlink_to(outside)
+        forged["files"]["allowlist"]["backup"] = str(link)
+        receipt.write_text(json.dumps(forged))
+        rc, _, err = self.run_cmd("rollback", None, "--receipt", str(receipt))
+        self.assertEqual(rc, 2)
+
+    def test_verify_fails_before_apply(self):
+        rc, out, _ = self.run_cmd("verify")
+        self.assertEqual(rc, 1)
+        self.assertIn("still to apply", out)
+
+    def test_rollback_restores_every_file_byte_for_byte(self):
+        before = self.snapshot()
+        self.assertEqual(self.apply_all()[0], 0)
+        receipt = next(self.backup.glob("owner-config.receipt.*.json"))
+        rc, out, err = self.run_cmd("rollback", None, "--receipt", str(receipt))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_rollback_refuses_when_a_file_changed_after_the_apply(self):
+        self.assertEqual(self.apply_all()[0], 0)
+        receipt = next(self.backup.glob("owner-config.receipt.*.json"))
+        doc = json.loads(self.allow.read_text())
+        doc["repos"]["horonomy/fornax-core"]["reviewers"].append("someone-else")
+        self.put(self.allow, doc)
+        edited = self.allow.read_bytes()
+        rc, _, err = self.run_cmd("rollback", None, "--receipt", str(receipt))
+        self.assertEqual(rc, 2)
+        self.assertIn("changed after the apply", err)
+        self.assertEqual(self.allow.read_bytes(), edited)
+
+    def test_apply_refuses_a_wrong_or_stale_lock_and_writes_nothing(self):
+        before = self.snapshot()
+        toks = self.locks(self.run_cmd("plan")[1])
+        args = list(toks)
+        for i in range(1, len(args), 4):                              # corrupt every before-sha lock
+            n, _, d = args[i].partition("=")
+            args[i] = n + "=" + ("0" if d[0] != "0" else "1") + d[1:]
+        rc, _, err = self.run_cmd("apply", None, *args)
+        self.assertEqual(rc, 2)
+        self.assertIn("--expect-sha", err)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(self.backup.exists() and any(self.backup.iterdir()))
+
+    def test_the_shipped_change_set_never_adds_admin_wildcards_or_secrets(self):
+        ops = json.loads(SHIPPED.read_text())["ops"]
+        text = json.dumps(ops)
+        self.assertNotIn("standing_admin_targets", json.dumps([o for o in ops if o["op"] != "remove_list_item"]))
+        self.assertNotIn("public_ok", text)
+        for op in ops:
+            self.assertNotIn("*", op["repo"])
+        self.assertIsNone(ocr.SECRETISH.search(text))
+
+
+class Refusals(Base):
+    def refused(self, op, needle):
+        before = self.snapshot()
+        rc, out, err = self.run_cmd("plan", self.changes(op))
+        self.assertEqual(rc, 2, (out, err))
+        self.assertIn(needle, err)
+        self.assertEqual(self.snapshot(), before)
+
+    CHK = {"name": "x", "argv": ["python3", "-c", "pass"]}
+
+    def test_wildcard_or_malformed_repositories_are_refused(self):
+        for repo in ("horonomy/*", "*/fornax-core", "horonomy", "../x/y", "a/b/c"):
+            self.refused({"op": "add_repo", "file": "local_first", "repo": repo, "entry": {"checks": [self.CHK]}}, "OWNER/NAME")
+
+    def test_an_entry_can_never_carry_standing_admin_or_public_ok_or_controlled_paths(self):
+        for key, value in (("standing_admin_targets", ["main"]), ("public_ok", True), ("controlled_script_paths", ["x"])):
+            self.refused({"op": "add_repo", "file": "local_first", "repo": "horonomy/new-repo", "entry": {"checks": [self.CHK], key: value}}, "entry keys")
+
+    def test_only_the_narrow_operations_are_accepted(self):
+        self.refused({"op": "remove_list_item", "file": "local_first_es", "repo": "Chisanan232/engineering-supervisor", "key": "pinned_paths",
+                      "value": ".gitleaksignore"}, "only")
+        self.refused({"op": "add_list_items", "file": "local_first", "repo": "horonomy/fornax-core", "key": "standing_admin_targets",
+                      "values": ["main"]}, "not allowed")
+        self.refused({"op": "set_flag", "file": "allowlist", "repo": "horonomy/fornax-core", "key": "accept_bypass_actors", "value": True}, "only")
+        self.refused({"op": "set_flag", "file": "allowlist", "repo": "horonomy/fornax-core", "key": "local_equivalent_ci", "value": False}, "only")
+        self.refused({"op": "wipe", "file": "local_first", "repo": "horonomy/fornax-core"}, "unknown operation")
+        self.refused({"op": "add_repo", "file": "nowhere", "repo": "horonomy/x", "entry": {"checks": [self.CHK]}}, "unknown file")
+
+    def test_control_and_bidi_characters_are_refused_so_the_plan_cannot_be_disguised(self):
+        for bad in ("echo ok\n+ remove something", "echo \u202eok", "tab\there", "nul\x00"):
+            self.refused({"op": "add_check", "file": "local_first", "repo": "horonomy/fornax-core",
+                          "check": {"name": "sneaky", "argv": ["echo", bad]}}, "control character")
+
+    def test_nothing_that_looks_like_a_secret_is_accepted(self):
+        # Built at run time so the repository holds no secret-shaped literal (gitleaks).
+        for bad in ("gh" + "p_" + "a1B2" * 9, "-----BEGIN " + "PRIVATE KEY-----", "tok" + "en=abc123def"):
+            self.refused({"op": "add_check", "file": "local_first", "repo": "horonomy/fornax-core",
+                          "check": {"name": "leak", "argv": ["echo", bad]}}, "looks like a secret")
+
+    def test_existing_entries_and_checks_are_never_overwritten(self):
+        self.refused({"op": "add_repo", "file": "local_first", "repo": "horonomy/fornax-core", "entry": {"checks": [self.CHK]}}, "different entry")
+        self.refused({"op": "add_check", "file": "local_first", "repo": "horonomy/fornax-core",
+                      "check": {"name": "fmt", "argv": ["python3", "-c", "raise SystemExit(0)"]}}, "different argv")
+        self.refused({"op": "add_check", "file": "local_first", "repo": "horonomy/not-enrolled", "check": self.CHK}, "no entry")
+
+    def test_a_result_the_real_loaders_reject_is_never_written(self):
+        # a check the gate's loader refuses (empty argv) and an allowlist entry the runner's validator refuses (duplicate names)
+        self.refused({"op": "add_check", "file": "local_first", "repo": "horonomy/fornax-core", "check": {"name": "bad", "argv": []}}, "would not validate")
+        self.refused({"op": "add_list_items", "file": "allowlist", "repo": "horonomy/fornax-core", "key": "required_local_checks",
+                      "values": ["dup", "dup"]}, "would not validate")
+
+    def test_files_check_reports_without_reading_or_creating(self):
+        missing = self.root / "private.txt"
+        spec = [{"path": str(missing), "purpose": "p", "instructions": "restore it"}]
+        path = self.changes({"op": "set_flag", "file": "allowlist", "repo": "horonomy/fornax-core", "key": "local_equivalent_ci", "value": True},
+                            require_private_files=spec)
+        rc, out, _ = self.run_cmd("files", path)
+        self.assertEqual(rc, 1)
+        self.assertIn("missing", out)
+        self.assertFalse(missing.exists())                            # never created
+        missing.write_text("SECRET-PATTERN-CONTENT\n")
+        os.chmod(missing, 0o644)
+        rc, out, _ = self.run_cmd("files", path)
+        self.assertEqual(rc, 1)
+        self.assertIn("readable by group/others", out)
+        self.assertNotIn("SECRET-PATTERN-CONTENT", out)               # contents are never read or printed
+        os.chmod(missing, 0o600)
+        rc, out, _ = self.run_cmd("files", path)
+        self.assertEqual(rc, 0)
+        self.assertIn("OK", out)
+        self.assertNotIn("SECRET-PATTERN-CONTENT", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5,3 +5,7 @@ c03144346bc5106970f48daa6ab8eabc07fe789d:tests/test-ask-observe.py:aws-access-to
 # Synthetic test sentinel, never a credential: tests/test-heavy-run-footprint.py named its argv sentinel SECRET_ARG at commit 647d735
 # (gitleaks keyed on the variable name). The tree now calls it ARGV_SENTINEL; history is not rewritten. Fingerprint = <commit>:<file>:<rule>:<line>.
 647d735aa49a5a3a55bdc9ef52e330bb34b03c23:tests/test-heavy-run-footprint.py:generic-api-key:21
+
+# Synthetic test value, never a credential: tests/test-owner-config-rollout.py held a GitHub-token-shaped placeholder as a literal in its
+# first commit (the test now assembles it at run time); history is not rewritten. Fingerprint = <commit>:<file>:<rule>:<line> for that one commit.
+f674482656f73ba871b7b62ceb2b5404f8e52e4d:tests/test-owner-config-rollout.py:github-pat:222
