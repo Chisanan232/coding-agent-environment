@@ -81,7 +81,7 @@ class Base(unittest.TestCase):
 
     def locks(self, out):
         line = [l for l in out.splitlines() if l.startswith("lock: ")][0]
-        return line[len("lock: "):].split()
+        return line[len("lock: "):].split()   # flag/value pairs: --expect-sha N=S --expect-after N=A ...
 
 
 class Shipped(Base):
@@ -103,11 +103,7 @@ class Shipped(Base):
         _, out, _ = self.run_cmd("plan")
         rc, out, err = self.run_cmd("apply", None, *sum([["--expect-sha", l] for l in ()], []))
         self.assertEqual(rc, 2, err)                                  # no locks: refused
-        args = []
-        toks = self.locks(self.run_cmd("plan")[1])
-        for i in range(0, len(toks), 2):
-            args += [toks[i], toks[i + 1]]
-        rc, out, err = self.run_cmd("apply", None, *args)
+        rc, out, err = self.run_cmd("apply", None, *self.locks(self.run_cmd("plan")[1]))
         self.assertEqual(rc, 0, err)
         lf = json.loads((self.local / "local-first-ci.json").read_text())["repos"]
         self.assertIn("Lightning-Dust-Mite/agentic-preview-cloud", lf)
@@ -117,7 +113,7 @@ class Shipped(Base):
         self.assertEqual(es["standing_admin_targets"], ES_TARGETS[:1])      # HORO-2550 kept
         al = json.loads(self.allow.read_text())["repos"]
         self.assertTrue(al["horonomy/fornax-core"]["local_equivalent_ci"])
-        self.assertEqual(al["horonomy/fornax-core"]["required_local_checks"], ["rust"])
+        self.assertNotIn("required_local_checks", al["horonomy/fornax-core"])   # same-named local passes only; no by-set exemption
         self.assertEqual(al["horonomy/fornax-cloud"]["required_local_checks"], ["frontend-lint", "backend", "rust"])
         self.assertEqual(lf["horonomy/fornax-core"]["public_ok"], True)     # unrelated keys untouched
         for p in [*self.local.glob("*.json"), self.allow, *self.backup.iterdir()]:
@@ -127,11 +123,7 @@ class Shipped(Base):
         self.assertNotEqual(self.snapshot(), before)
 
     def apply_all(self):
-        toks = self.locks(self.run_cmd("plan")[1])
-        args = []
-        for i in range(0, len(toks), 2):
-            args += [toks[i], toks[i + 1]]
-        return self.run_cmd("apply", None, *args)
+        return self.run_cmd("apply", None, *self.locks(self.run_cmd("plan")[1]))
 
     def test_apply_is_idempotent_and_verify_reports_it(self):
         self.assertEqual(self.apply_all()[0], 0)
@@ -142,6 +134,52 @@ class Shipped(Base):
         rc, out, _ = self.run_cmd("verify")
         self.assertEqual(rc, 0, out)
         self.assertIn("verify OK", out)
+
+    def test_apply_is_bound_to_the_approved_result_not_only_the_starting_file(self):
+        before = self.snapshot()
+        args = self.locks(self.run_cmd("plan")[1])
+        for i in range(3, len(args), 4):                              # corrupt every after-sha lock
+            n, _, d = args[i].partition("=")
+            args[i] = n + "=" + ("0" if d[0] != "0" else "1") + d[1:]
+        rc, _, err = self.run_cmd("apply", None, *args)
+        self.assertEqual(rc, 2)
+        self.assertIn("--expect-after", err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_the_plan_shows_the_commands_and_scope_that_will_be_trusted(self):
+        _, out, _ = self.run_cmd("plan")
+        self.assertIn("docker build --tag preview-control:check .", out)
+        self.assertIn("pinned_paths=", out)
+        self.assertIn("max_age_hours=24", out)
+        self.assertIn("cargo build --workspace && cargo test --workspace", out)
+
+    def test_rollback_ignores_receipt_paths_and_refuses_foreign_or_linked_backups(self):
+        self.assertEqual(self.apply_all()[0], 0)
+        receipt = next(self.backup.glob("owner-config.receipt.*.json"))
+        original = json.loads(receipt.read_text())
+        victim = self.root / "victim.txt"
+        victim.write_text("keep")
+        forged = json.loads(json.dumps(original))
+        forged["files"]["allowlist"]["path"] = str(victim)
+        receipt.write_text(json.dumps(forged))
+        rc, _, err = self.run_cmd("rollback", None, "--receipt", str(receipt))
+        self.assertEqual(rc, 2)
+        self.assertIn("not this tool's", err)
+        self.assertEqual(victim.read_text(), "keep")
+        outside = self.root / "outside-backup.json"                 # a backup outside --backup-dir
+        outside.write_bytes(pathlib.Path(original["files"]["allowlist"]["backup"]).read_bytes())
+        forged = json.loads(json.dumps(original))
+        forged["files"]["allowlist"]["backup"] = str(outside)
+        receipt.write_text(json.dumps(forged))
+        rc, _, err = self.run_cmd("rollback", None, "--receipt", str(receipt))
+        self.assertEqual(rc, 2)
+        self.assertIn("inside", err)
+        link = self.backup / "linked.json"                          # a symlinked backup inside it
+        link.symlink_to(outside)
+        forged["files"]["allowlist"]["backup"] = str(link)
+        receipt.write_text(json.dumps(forged))
+        rc, _, err = self.run_cmd("rollback", None, "--receipt", str(receipt))
+        self.assertEqual(rc, 2)
 
     def test_verify_fails_before_apply(self):
         rc, out, _ = self.run_cmd("verify")
@@ -171,9 +209,10 @@ class Shipped(Base):
     def test_apply_refuses_a_wrong_or_stale_lock_and_writes_nothing(self):
         before = self.snapshot()
         toks = self.locks(self.run_cmd("plan")[1])
-        args = []
-        for i in range(0, len(toks), 2):
-            args += [toks[i], toks[i + 1].replace(toks[i + 1][-1], "0" if toks[i + 1][-1] != "0" else "1")]
+        args = list(toks)
+        for i in range(1, len(args), 4):                              # corrupt every before-sha lock
+            n, _, d = args[i].partition("=")
+            args[i] = n + "=" + ("0" if d[0] != "0" else "1") + d[1:]
         rc, _, err = self.run_cmd("apply", None, *args)
         self.assertEqual(rc, 2)
         self.assertIn("--expect-sha", err)
