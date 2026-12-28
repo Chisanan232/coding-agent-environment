@@ -64,6 +64,10 @@ TRUSTED_RUN_EVENTS = {"pull_request", "workflow_dispatch", "push"}
 # A required check may be exempted only if it never executed (see unavailable_checks); these are the verdicts a
 # never-started hosted job shows. SKIPPED, TIMED_OUT, NEUTRAL, ACTION_REQUIRED and every other verdict stay blockers.
 NOT_EXECUTED_VERDICTS = {"FAILURE", "STARTUP_FAILURE", "CANCELLED"}
+# SPE-592 (FOUNDER-20261228-MERGE-GATE-REFORM item 2): in a private repository an analysis that never produced a result is
+# NOT_VERIFIED and does not block. Same constants and rule as owner-merge-gate.py (the parity test pins both).
+SONAR_CHECK_NAME = "SonarCloud Code Analysis"
+SONAR_UNAVAILABLE_CONCLUSIONS = frozenset({"CANCELLED", "TIMED_OUT", "STALE"})
 # SPE-259: the never-started proof also needs GitHub's own billing annotation (same text as owner-merge-gate.py BILLING_TEXT).
 ANNOTATIONS_RE = re.compile(r"repos/([A-Za-z0-9-]+/[A-Za-z0-9._-]+)/check-runs/([0-9]{1,15})/annotations\?per_page=100")
 BILLING_TEXT = "recent account payments have failed or your spending limit needs to be increased"
@@ -1234,6 +1238,25 @@ def local_covers(cfg, local, name, by_set, notes=None):
     return by_set and not hosted_platform_problem(name)
 
 
+def sonar_unavailable(runner, repo, facts, cfg, notes=None):
+    """{SONAR_CHECK_NAME} when this private repository's rollup shows that check only as completed CheckRuns that were cancelled,
+    timed out or stale, and the check is not required by the allowlist; else empty. A FAILURE (a real quality-gate finding),
+    a pending entry, a StatusContext, a required check, a public repository or any API doubt keeps blocking."""
+    rollup = facts.get("statusCheckRollup")
+    if not isinstance(rollup, list) or SONAR_CHECK_NAME in cfg["required_checks"]:
+        return frozenset()
+    entries = [c for c in rollup if isinstance(c, dict) and (c.get("name") or c.get("context")) == SONAR_CHECK_NAME]
+    if not entries or not all(c.get("__typename") == "CheckRun" and c.get("status") == "COMPLETED"
+                              and str(c.get("conclusion") or "").upper() in SONAR_UNAVAILABLE_CONCLUSIONS for c in entries):
+        return frozenset()
+    rc, out, _ = runner.call(["api", f"repos/{repo}", "--jq", ".private"])
+    if rc != 0 or out.strip() != "true":
+        return frozenset()
+    if notes is not None:
+        notes.append(f"NOT_VERIFIED: {SONAR_CHECK_NAME} did not produce a result (private repository); it is not a pass")
+    return frozenset({SONAR_CHECK_NAME})
+
+
 def unavailable_checks(runner, repo, facts, head, cfg, local, notes=None):
     """Checks the LOCAL_EQUIVALENT_CI exception may stand in for (SPE-259, one policy shared with owner-merge-gate.py).
     Hosted side: every non-SUCCESS entry of the check is a GitHub Actions CheckRun of this exact head that GitHub reports
@@ -1475,7 +1498,7 @@ def evaluate(runner, repo, pr, head, me, cfg, evidence, key, clock, pin=None):
     notes = []
     exempt = unavailable_checks(runner, repo, facts, head, cfg, local, notes)
     skip_path, skip_billing = skipped_equivalents(runner, repo, facts, head, cfg, local, notes)
-    exempt = exempt | skip_path | skip_billing
+    exempt = exempt | skip_path | skip_billing | sonar_unavailable(runner, repo, facts, cfg, notes)
     skip_ok = path_filtered_skips(runner, repo, facts, head, cfg)
     try:
         pr_class, checks = decide(facts, repo, pr, head, me, cfg, exempt, skip_ok)

@@ -122,6 +122,28 @@ def runner_reviewer_reasons(home, repo, facts):
             + allowlist_skipped_reasons(home, repo, facts))
 
 
+def sonar_unavailable_name(checks, private, required):
+    """SONAR_CHECK_NAME when a private repository shows it only as completed CheckRuns that were cancelled, timed out or stale
+    and it is not a required check; it is then NOT_VERIFIED and does not count as a failure (never a pass). Else None."""
+    if private is not True or SONAR_CHECK_NAME in required:
+        return None
+    entries = [c for c in checks if (c.get("name") or c.get("context")) == SONAR_CHECK_NAME]
+    if entries and all(c.get("__typename") == "CheckRun" and c.get("status") == "COMPLETED"
+                       and str(c.get("conclusion") or "").upper() in SONAR_UNAVAILABLE_CONCLUSIONS for c in entries):
+        return SONAR_CHECK_NAME
+    return None
+
+
+def runner_required_checks(home, repo):
+    """required_checks of this repository's runner allowlist entry, empty when it is not enrolled or unreadable."""
+    try:
+        with open(os.path.join(home, ALLOWLIST_REL)) as fh:
+            cfg = {k.lower(): v for k, v in json.load(fh)["repos"].items()}.get(repo.lower())
+        return {str(n) for n in cfg.get("required_checks") or ()} if isinstance(cfg, dict) else set()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return set()
+
+
 def skipped_check_names(checks):
     """Names whose every entry is SKIPPED. A name that also has a SUCCESS entry is the shape of a path-filtered skip, which the runner
     judges itself (SPE-159), so it is left out and never refused here."""
@@ -208,6 +230,9 @@ STAMP_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
 OWNER_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}")
 FAIL = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR", "STALE"}
+# SPE-592: same name and conclusions as owner-merge-runner.py (the parity test pins both).
+SONAR_CHECK_NAME = "SonarCloud Code Analysis"
+SONAR_UNAVAILABLE_CONCLUSIONS = frozenset({"CANCELLED", "TIMED_OUT", "STALE"})
 OK = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 DEPLOY_BASES = re.compile(r"(^|/)(prod|production|release|releases|gh-pages|deploy)([-/].*)?$", re.I)
 
@@ -1734,8 +1759,16 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
     skipped = skipped_check_names(checks)
     if skipped:   # only present when a check was skipped, so every verdict without one keeps exactly its old facts
         facts["skipped_checks"] = skipped
+    sonar_nv = sonar_unavailable_name(checks, meta.get("isPrivate"), runner_required_checks(os.path.expanduser("~"), repo))
+    if sonar_nv:
+        facts["not_verified_checks"] = [sonar_nv]
+        # GitHub reports UNSTABLE for a non-required check that did not pass; the runner covers it the same way (unstable_is_covered).
+        if unstable_reason in reasons and all((c.get("conclusion") or c.get("state") or "").upper() in OK
+                                              for c in checks if (c.get("name") or c.get("context")) != sonar_nv):
+            reasons.remove(unstable_reason)
     failed = [c.get("name") or c.get("context") for c in checks
-              if (c.get("conclusion") or c.get("state") or "").upper() in FAIL]
+              if (c.get("conclusion") or c.get("state") or "").upper() in FAIL
+              and (c.get("name") or c.get("context")) != sonar_nv]
     pending = [c.get("name") or c.get("context") for c in checks
                if c.get("status") not in (None, "COMPLETED") or (c.get("state") or "").upper() in ("PENDING", "EXPECTED")]
     waived = None
@@ -1794,7 +1827,7 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
                 facts["merge_state"] = "UNSTABLE, explained by billing-blocked zero-step Actions jobs (not a CI pass)"
         else:
             reasons.append("NO_CI_EVIDENCE: a non-failed check is not in a successful state alongside the billing-blocked jobs")
-    elif not checks or not all((c.get("conclusion") or c.get("state") or "").upper() in OK for c in checks) \
+    elif not checks or not all((c.get("conclusion") or c.get("state") or "").upper() in OK for c in checks if (c.get("name") or c.get("context")) != sonar_nv) \
             or not any((c.get("conclusion") or c.get("state") or "").upper() == "SUCCESS" for c in checks):
         ci = [m for t in texts for m in CI_RE.findall(t) if m[0] == head and m[2] == "PASS"]
         noci = [m for t in texts for m in NOCI_RE.findall(t) if m[0] == head and m[1] == "PASS"]
