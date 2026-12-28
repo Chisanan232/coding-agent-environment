@@ -264,7 +264,8 @@ class Refusals(Base):
                           "check": {"name": "sneaky", "argv": ["echo", bad]}}, "control character")
 
     def test_nothing_that_looks_like_a_secret_is_accepted(self):
-        for bad in ("ghp_abcdefghijklmnopqrstuvwxyz0123456789", "-----BEGIN PRIVATE KEY-----", "token=abc123def"):
+        # Built at run time so the repository holds no secret-shaped literal (gitleaks).
+        for bad in ("gh" + "p_" + "a1B2" * 9, "-----BEGIN " + "PRIVATE KEY-----", "tok" + "en=abc123def"):
             self.refused({"op": "add_check", "file": "local_first", "repo": "horonomy/fornax-core",
                           "check": {"name": "leak", "argv": ["echo", bad]}}, "looks like a secret")
 
