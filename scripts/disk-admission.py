@@ -586,6 +586,10 @@ def process_table():
 MAX_WORKLOAD_MEMBERS = 256
 WITNESSES_REQUIRED = 1  # inspections of the running wrapper, after the capture, needed before an exit can be certified
 NOT_WITNESSED = 'workload-not-witnessed'  # holder_status reason prefix: the wrapper is gone and was never inspected running (the stall monitor reads it)
+# SPE-591: a never-witnessed holder (wrapper gone before any inspection, nothing recorded still running) cannot be certified dead
+# by the process table, but it cannot hold its lane forever either: once it is this long past its own time limit it is reaped.
+# Residual risk: detached work that escaped the recorded process tree and still runs this long past its limit is invisible here.
+UNWITNESSED_REAP_GRACE_S = 4 * 3600
 MAX_PID = 2 ** 31
 
 
@@ -1466,6 +1470,10 @@ def live_reservations(state_path, now=None, token_fn=process_token, table_fn=Non
         status = holder_status(record['pid'], record['start_token'], record.get('workload'), token_fn, table)
         if status.state == 'exited':
             path.unlink()
+            continue
+        if (status.state == 'unresolved' and not status.failed and status.reason.startswith(NOT_WITNESSED)
+                and record['expires_at'] + timedelta(seconds=UNWITNESSED_REAP_GRACE_S) <= now):
+            path.unlink()   # wrapper gone, no recorded process runs, and twice its time limit has passed (SPE-591)
             continue
         if status.state == 'unresolved':
             record['unresolved'] = status.reason

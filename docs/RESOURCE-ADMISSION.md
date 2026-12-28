@@ -189,7 +189,11 @@ on the next inspection. A job that ends **before its first inspection** (shorter
 reserve-and-exit, or a wrapper that spawns detached work and ends before anyone looks) stays `unresolved` and keeps its lane
 until the owner releases it. That is a deliberate starvation trade-off: a short job whose owner never runs `release` blocks the
 lane (and its queue) rather than risk freeing a lane under hidden detached work. Wrappers should run `release --label` (or
-`queue release --id`) when their job ends.
+`queue release --id`) when their job ends. SPE-591 bounds that trade-off: a never-witnessed holder whose wrapper is gone, whose
+workload is fully recorded and has nothing running, and that is a further `UNWITNESSED_REAP_GRACE_S` (4 h) past its own time limit is
+reaped by the next `live_reservations` pass (a lane held ~22 h by a dead `reserve` pid is the case that motivated it). A holder
+with any recorded process still running, a live wrapper, or an uninspectable table is never reaped. Detached work that escaped the
+recorded process tree and still runs that long past its limit remains invisible to the guard.
 
 `unresolved` is a reported state, never a silent one: `live_reservations` returns it as `unresolved` on the record, lane-cap
 refusals print `UNRESOLVED: <reason>`, and the snapshot lists `reservation-unresolved: <label> ...` in `blockers`. The time
