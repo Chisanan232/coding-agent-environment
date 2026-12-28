@@ -303,5 +303,68 @@ class Refusals(Base):
         self.assertNotIn("SECRET-PATTERN-CONTENT", out)
 
 
+OLD_BACKEND = ["bash", "-c", "cd backend && uv run --offline ruff format --check . && uv run --offline ruff check . && uv run --offline mypy src tests && uv run --offline pytest -q"]
+NEW_BACKEND = ["bash", "-c", "cd backend && uv run --offline ruff format --check . && uv run --offline ruff check . && uv run --offline mypy src tests"]
+BACKEND_SET = ROOT / "profiles/owner-config/20261228-fornax-cloud-backend-offline.json"
+
+
+class ReplaceCheck(Base):
+    """SPE-596: the one way to change an existing check is a same-name replace from the exact argv that was reviewed."""
+
+    def setUp(self):
+        super().setUp()
+        doc = local_first()
+        doc["repos"]["horonomy/fornax-cloud"]["checks"].append({"name": "backend", "argv": list(OLD_BACKEND)})
+        self.put(self.local / "local-first-ci.json", doc)
+
+    def op(self, **over):
+        op = {"op": "replace_check", "file": "local_first", "repo": "horonomy/fornax-cloud", "old_argv": OLD_BACKEND,
+              "check": {"name": "backend", "argv": NEW_BACKEND}}
+        op.update(over)
+        return op
+
+    def backend_argv(self):
+        repos = json.loads((self.local / "local-first-ci.json").read_text())["repos"]
+        return [c["argv"] for c in repos["horonomy/fornax-cloud"]["checks"] if c["name"] == "backend"][0]
+
+    def test_the_shipped_change_set_replaces_backend_with_the_static_checks_and_lists_pytest_as_uncovered(self):
+        rc, out, err = self.run_cmd("plan", str(BACKEND_SET))
+        self.assertEqual(rc, 0, err)
+        self.assertIn("replace check in horonomy/fornax-cloud", out)
+        rc, _, err = self.run_cmd("apply", str(BACKEND_SET), *self.locks(out))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.backend_argv(), NEW_BACKEND)
+        self.assertNotIn("pytest", " ".join(self.backend_argv()))
+        entry = json.loads((self.local / "local-first-ci.json").read_text())["repos"]["horonomy/fornax-cloud"]
+        self.assertTrue(any("NOT_VERIFIED" in n and "pytest" in n for n in entry["not_covered"]))
+        rc, out, _ = self.run_cmd("verify", str(BACKEND_SET))                         # idempotent
+        self.assertEqual(rc, 0, out)
+
+    def test_it_refuses_unless_the_check_still_has_exactly_the_reviewed_argv(self):
+        before = self.snapshot()
+        drifted = self.changes(self.op(old_argv=["bash", "-c", "something else"]))
+        rc, _, err = self.run_cmd("plan", drifted)
+        self.assertEqual(rc, 2)
+        self.assertIn("no longer has the argv", err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_it_only_replaces_an_existing_check_in_a_local_first_file_with_a_well_formed_new_one(self):
+        for bad, needle in ((self.op(check={"name": "nope", "argv": NEW_BACKEND}), "no check named"),
+                            (self.op(file="allowlist"), "needs a local-first file"),
+                            (self.op(check={"name": "backend", "argv": NEW_BACKEND, "class": "x"}), "needs a local-first file"),
+                            (self.op(old_argv=[]), "needs a local-first file"),
+                            (self.op(check={"name": "backend", "argv": ["echo", "ok\nmore"]}), "control character"),
+                            (self.op(repo="horonomy/not-enrolled"), "no entry")):
+            rc, _, err = self.run_cmd("plan", self.changes(bad))
+            self.assertEqual(rc, 2, bad)
+            self.assertIn(needle, err)
+
+    def test_a_replacement_the_gate_loader_rejects_is_never_written(self):
+        before = self.snapshot()
+        rc, _, err = self.run_cmd("plan", self.changes(self.op(check={"name": "backend", "argv": []})))
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.snapshot(), before)
+
+
 if __name__ == "__main__":
     unittest.main()
