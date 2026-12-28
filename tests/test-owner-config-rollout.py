@@ -91,8 +91,8 @@ class Shipped(Base):
         before = self.snapshot()
         rc, out, _ = self.run_cmd("plan")
         self.assertEqual(rc, 0, out)
-        for needle in ("add repo entry Lightning-Dust-Mite/agentic-preview-cloud (11 checks)", "add check backend to horonomy/fornax-cloud",
-                       "add check rust to horonomy/fornax-cloud", "add check rust to horonomy/fornax-core",
+        for needle in ("add repo entry Lightning-Dust-Mite/agentic-preview-cloud: {", "add check to horonomy/fornax-cloud: {\"name\": \"backend\"",
+                       "add check to horonomy/fornax-cloud: {\"name\": \"rust\"", "add check to horonomy/fornax-core: {\"name\": \"rust\"",
                        "set horonomy/fornax-core.local_equivalent_ci = true", "required_local_checks",
                        "remove 'mvp-1.0/HORO-2549/feat/jira_cohort_upgrade' from Chisanan232/engineering-supervisor.standing_admin_targets"):
             self.assertIn(needle, out)
@@ -148,10 +148,11 @@ class Shipped(Base):
 
     def test_the_plan_shows_the_commands_and_scope_that_will_be_trusted(self):
         _, out, _ = self.run_cmd("plan")
-        self.assertIn("docker build --tag preview-control:check .", out)
-        self.assertIn("pinned_paths=", out)
-        self.assertIn("max_age_hours=24", out)
+        self.assertIn('"docker", "build", "--tag", "preview-control:check", "."', out)       # complete, escaped entry
+        self.assertIn('"pinned_paths": [', out)
+        self.assertIn('"max_age_hours": 24', out)
         self.assertIn("cargo build --workspace && cargo test --workspace", out)
+        self.assertIn('"npm-shrinkwrap.json"', out)
 
     def test_rollback_ignores_receipt_paths_and_refuses_foreign_or_linked_backups(self):
         self.assertEqual(self.apply_all()[0], 0)
@@ -256,6 +257,11 @@ class Refusals(Base):
         self.refused({"op": "set_flag", "file": "allowlist", "repo": "horonomy/fornax-core", "key": "local_equivalent_ci", "value": False}, "only")
         self.refused({"op": "wipe", "file": "local_first", "repo": "horonomy/fornax-core"}, "unknown operation")
         self.refused({"op": "add_repo", "file": "nowhere", "repo": "horonomy/x", "entry": {"checks": [self.CHK]}}, "unknown file")
+
+    def test_control_and_bidi_characters_are_refused_so_the_plan_cannot_be_disguised(self):
+        for bad in ("echo ok\n+ remove something", "echo \u202eok", "tab\there", "nul\x00"):
+            self.refused({"op": "add_check", "file": "local_first", "repo": "horonomy/fornax-core",
+                          "check": {"name": "sneaky", "argv": ["echo", bad]}}, "control character")
 
     def test_nothing_that_looks_like_a_secret_is_accepted(self):
         for bad in ("ghp_abcdefghijklmnopqrstuvwxyz0123456789", "-----BEGIN PRIVATE KEY-----", "token=abc123def"):
