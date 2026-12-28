@@ -1,0 +1,13 @@
+{
+ "schema": 1,
+ "decision": "FOUNDER-20261228-MERGE-GATE-REFORM",
+ "ops": [
+  {"op": "replace_check", "file": "local_first", "repo": "horonomy/fornax-cloud",
+   "old_argv": ["bash", "-c", "cd backend && uv run --offline ruff format --check . && uv run --offline ruff check . && uv run --offline mypy src tests && uv run --offline pytest -q"],
+   "check": {"name": "backend", "argv": ["bash", "-c", "cd backend && uv run --offline ruff format --check . && uv run --offline ruff check . && uv run --offline mypy src tests"]}},
+  {"op": "add_list_items", "file": "local_first", "repo": "horonomy/fornax-cloud", "key": "not_covered",
+   "values": [
+    "backend: the local check is static only (ruff format, ruff check, mypy). The pytest suite is NOT_VERIFIED locally: every backend test needs a real Postgres (session-autouse migration and a table truncate between tests), and no live database is touched"
+   ]}
+ ]
+}

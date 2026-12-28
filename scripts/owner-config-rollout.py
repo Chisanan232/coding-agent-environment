@@ -140,6 +140,23 @@ def apply_op(state, op):
             raise RolloutError(f"add_check {repo}: check {check['name']!r} exists with a different argv; refusing to change it")
         entry.setdefault("checks", []).append(check)
         return f"add check to {repo}: " + json.dumps(check, ensure_ascii=True)
+    if kind == "replace_check":
+        # The one way to change an existing check: same name, and only from the exact argv the owner reviewed (SPE-596).
+        check, old_argv = op.get("check"), op.get("old_argv")
+        if name == "allowlist" or not isinstance(check, dict) or set(check) != {"name", "argv"} \
+                or not isinstance(old_argv, list) or not old_argv or not all(isinstance(a, str) for a in old_argv):
+            raise RolloutError(f"replace_check {repo}: needs a local-first file, a check {{name, argv}} and the exact old_argv")
+        check_text(check, f"replace_check {repo}")
+        check_text(old_argv, f"replace_check {repo}")
+        existing = [c for c in entry.get("checks", []) if isinstance(c, dict) and c.get("name") == check["name"]]
+        if not existing:
+            raise RolloutError(f"replace_check {repo}: no check named {check['name']!r}")
+        if existing[0].get("argv") == check["argv"]:
+            return None
+        if existing[0].get("argv") != old_argv:
+            raise RolloutError(f"replace_check {repo}: check {check['name']!r} no longer has the argv this change was reviewed against; refusing")
+        existing[0]["argv"] = check["argv"]
+        return f"replace check in {repo}: " + json.dumps({"name": check["name"], "old_argv": old_argv, "argv": check["argv"]}, ensure_ascii=True)
     if kind in ("add_list_items", "remove_list_item"):
         lkey = need_str(op, "key")
         if kind == "add_list_items":
