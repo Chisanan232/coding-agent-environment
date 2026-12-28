@@ -2409,5 +2409,94 @@ class SkippedRequiredCheckAndAdminLabel(unittest.TestCase):
         self.assertNotIn("admin_rule", sel2)
 
 
+class SonarUnavailableParity(unittest.TestCase):
+    """SPE-592: an unavailable SonarCloud analysis in a private repository is NOT_VERIFIED and non-blocking, and the gate and the
+    runner decide every case the same way."""
+
+    def runner_module(self):
+        import importlib.util, pathlib
+        spec = importlib.util.spec_from_file_location("omr_sonar_parity", pathlib.Path(omg.__file__).with_name("owner-merge-runner.py"))
+        omr = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(omr)
+        return omr
+
+    @staticmethod
+    def run_entry(conclusion, status="COMPLETED", typename="CheckRun", name="SonarCloud Code Analysis"):
+        if typename == "StatusContext":
+            return {"__typename": "StatusContext", "context": name, "state": conclusion}
+        return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion}
+
+    def cases(self):
+        e = self.run_entry
+        return [
+            ("cancelled, private", [e("CANCELLED")], True, [], True),
+            ("timed out, private", [e("TIMED_OUT")], True, [], True),
+            ("stale, private", [e("STALE")], True, [], True),
+            ("quality gate FAILURE keeps blocking", [e("FAILURE")], True, [], False),
+            ("public repository keeps blocking", [e("CANCELLED")], False, [], False),
+            ("required check keeps blocking", [e("CANCELLED")], True, ["SonarCloud Code Analysis"], False),
+            ("still running keeps blocking", [e(None, status="IN_PROGRESS")], True, [], False),
+            ("status context keeps blocking", [e("ERROR", typename="StatusContext")], True, [], False),
+            ("a SUCCESS entry beside a cancelled one", [e("CANCELLED"), e("SUCCESS")], True, [], False),
+            ("another check is never exempted", [e("CANCELLED", name="lint")], True, [], False),
+        ]
+
+    def test_gate_and_runner_agree_on_every_case(self):
+        omr = self.runner_module()
+        self.assertEqual(omr.SONAR_CHECK_NAME, omg.SONAR_CHECK_NAME)
+        self.assertEqual(omr.SONAR_UNAVAILABLE_CONCLUSIONS, omg.SONAR_UNAVAILABLE_CONCLUSIONS)
+        for label, rollup, private, required, expected in self.cases():
+            class Gh:
+                def call(self, argv, private=private):
+                    return 0, ("true" if private else "false"), ""
+            gate = omg.sonar_unavailable_name(rollup, private, set(required)) is not None
+            run = bool(omr.sonar_unavailable(Gh(), "horonomy/x", {"statusCheckRollup": rollup}, {"required_checks": list(required)}))
+            self.assertEqual((gate, run), (expected, expected), label)
+
+    def test_runner_reports_not_verified_and_never_a_pass(self):
+        omr = self.runner_module()
+        notes = []
+
+        class Gh:
+            def call(self, argv):
+                return 0, "true", ""
+
+        exempt = omr.sonar_unavailable(Gh(), "horonomy/x", {"statusCheckRollup": [self.run_entry("CANCELLED")]}, {"required_checks": ["lint"]}, notes)
+        self.assertEqual(exempt, frozenset({"SonarCloud Code Analysis"}))
+        self.assertTrue(notes and notes[0].startswith("NOT_VERIFIED"), notes)
+        self.assertIn("not a pass", notes[0])
+
+    def test_an_api_doubt_keeps_the_check_blocking(self):
+        omr = self.runner_module()
+
+        class Down:
+            def call(self, argv):
+                return 1, "", "boom"
+
+        self.assertEqual(omr.sonar_unavailable(Down(), "horonomy/x", {"statusCheckRollup": [self.run_entry("CANCELLED")]},
+                                               {"required_checks": []}), frozenset())
+
+    def test_gate_evaluates_a_cancelled_sonar_as_not_verified_in_private_repos_only(self):
+        ok = {"name": "t", "status": "COMPLETED", "conclusion": "SUCCESS"}
+        sonar = lambda c: {"__typename": "CheckRun", "name": "SonarCloud Code Analysis", "status": "COMPLETED", "conclusion": c}
+        verdict, reasons, facts = run(Fake(statusCheckRollup=[ok, sonar("CANCELLED")]))
+        self.assertEqual((verdict, reasons), ("PASS", []))
+        self.assertEqual(facts["not_verified_checks"], ["SonarCloud Code Analysis"])    # recorded, never a pass
+        unstable = Fake(statusCheckRollup=[ok, sonar("CANCELLED")])
+        unstable.pr["mergeStateStatus"] = "UNSTABLE"                                       # what GitHub reports for a failed optional check
+        self.assertEqual(run(unstable)[0], "PASS")
+        broken = Fake(statusCheckRollup=[{"name": "t", "status": "COMPLETED", "conclusion": "FAILURE"}, sonar("CANCELLED")])
+        broken.pr["mergeStateStatus"] = "UNSTABLE"
+        self.assertEqual(run(broken)[0], "REFUSE")                                          # a real failure still blocks
+        verdict, reasons, _ = run(Fake(statusCheckRollup=[ok, sonar("FAILURE")]))        # a real finding still blocks
+        self.assertEqual(verdict, "REFUSE")
+        self.assertTrue(any("CI_FAILED" in r for r in reasons), reasons)
+        public = Fake(statusCheckRollup=[ok, sonar("CANCELLED")])
+        public.repo["isPrivate"] = False
+        verdict, reasons, facts = run(public)
+        self.assertEqual(verdict, "REFUSE")
+        self.assertNotIn("not_verified_checks", facts)
+
+
 if __name__ == "__main__":
     unittest.main()
