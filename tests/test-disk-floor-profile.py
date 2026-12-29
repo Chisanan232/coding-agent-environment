@@ -522,6 +522,11 @@ class MemoryGateStillHolds(Base):
 CIB_PIN = '8eedef5faaf8d14fd14587a58c69162197c4d3dbc9e74e49df9a90feee14eb85'
 CIB_LAUNCHER = '/Users/bryantliu/lightning-dust-mite/cbx-CIB-30-ab/tools/chrome-e2e/storeQuotaRun.mjs'
 CIB_ARGV = ['node', CIB_LAUNCHER, '--arm', 'all', '--out', '/tmp/cib-30-out.json']
+CIB_42_PINS = {
+    'phaseBoundaryRun.mjs': 'cd27fc5b0976c4eaacb64b48e7036289ad6664ca75ffce0fee9d5c24aeea9122',
+    'productPathRun.mjs': '099c4d7c0dcedc884624991854558c02d4b1001d07d38146c0fa919a8832520c',
+    'recoveryKillRun.mjs': 'c311460b2bd5cfbe175728c8ca93ca5150242c78c17e0000223c2582de41c90d',
+}
 
 
 class ShippedCibLauncherPin(Base):
@@ -537,8 +542,28 @@ class ShippedCibLauncherPin(Base):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def test_the_shipped_pin_is_exactly_the_cib_30_launcher_hash(self):
-        self.assertEqual(list(SHIPPED_LAUNCHERS['chrome-bench-isolated']), [CIB_PIN])
+    def test_the_shipped_pins_are_exactly_the_cib_30_launcher_and_the_three_cib_42_producers(self):
+        self.assertEqual(sorted(SHIPPED_LAUNCHERS['chrome-bench-isolated']), sorted([CIB_PIN] + list(CIB_42_PINS.values())))
+
+    def test_each_cib_42_producer_is_proven_and_admitted_at_78_gib(self):
+        for name, pin in CIB_42_PINS.items():
+            launcher = '/work/cbx/tools/chrome-e2e/%s' % name
+            self.served[launcher] = pin
+            argv = ['node', launcher, '--out', '/tmp/cib-42-out.json']
+            fields, error = self.declare('chrome-bench-isolated', argv, 2 * GIB)
+            self.assertIsNone(error, name)
+            self.assertEqual(fields['floor_proof'], 'chrome-bench-isolated', name)
+            self.assertEqual(da.record_floor(fields), 40 * GIB, name)
+            if name == 'phaseBoundaryRun.mjs':   # the low tier offers ONE lane, so only the first reservation is made
+                self.assertTrue(self.reserve('cib-42-' + name[:6], fields, 2 * GIB, 78 * GIB)['admit'], name)
+
+    def test_a_cib_42_producer_with_one_changed_byte_is_refused(self):
+        for name in CIB_42_PINS:
+            launcher = '/work/cbx/tools/chrome-e2e/%s' % name
+            self.served[launcher] = '0' * 64
+            fields, error = self.declare('chrome-bench-isolated', ['node', launcher], 2 * GIB)
+            self.assertIsNone(fields, name)
+            self.assertIn('not pinned', error, name)
 
     def test_pinned_launcher_with_matching_hash_is_proven_and_admitted_at_89_gib(self):
         fields, error = self.declare('chrome-bench-isolated', CIB_ARGV, 2 * GIB)
