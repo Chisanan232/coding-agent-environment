@@ -116,6 +116,10 @@ def runner_reviewer_reasons(home, repo, facts):
     """allowlist_reviewer_reasons, but only where the owner-merge-runner would be the executor (installed, repo enrolled, no standing admin
     merge): the direct `gh pr merge` path never consults the runner's reviewer list, so it must not start refusing."""
     installed, repos = runner_available(home)
+    if facts.get("standing_normal_merge"):
+        if installed and repo.lower() in repos:
+            return ["STANDING_NORMAL_RUNNER_UNSUPPORTED: this local-validation basis is not supported by the enrolled runner; use hosted CI"]
+        return []
     if facts.get("standing_admin_merge") or not installed or repo.lower() not in repos:
         return []
     return (allowlist_reviewer_reasons(home, repo, facts) + allowlist_ci_reasons(home, repo, facts)
@@ -492,7 +496,7 @@ def load_local_first(obj):
     for repo, entry in obj["repos"].items():
         if not isinstance(repo, str) or not REPO_RE.fullmatch(repo) or not isinstance(entry, dict) \
                 or set(entry) - {"checks", "max_age_hours", "pinned_paths", "not_covered", "env", "controlled_script_paths",
-                                 "controlled_package_scripts", "standing_admin_targets", "public_ok"}:
+                                 "controlled_package_scripts", "standing_admin_targets", "standing_normal_targets", "public_ok"}:
             raise ValueError(f"local-first config repo {repo!r} is malformed")
         checks, names, platforms, archs = [], set(), {}, {}
         if not isinstance(entry.get("checks"), list) or not entry["checks"]:
@@ -561,6 +565,14 @@ def load_local_first(obj):
             raise ValueError(f"local-first standing_admin_targets for {repo} must be unique exact git refs")
         if "standing_admin_targets" in entry:
             out[repo.lower()]["standing_admin_targets"] = tuple(standing_targets)
+        normal_targets = entry.get("standing_normal_targets", [])
+        if (not isinstance(normal_targets, list)
+                or not all(isinstance(ref, str) and VERSION_REF_RE.fullmatch(ref) and ".." not in ref
+                           and not bad_ref_parts(ref) and not ref.endswith("/") for ref in normal_targets)
+                or len(normal_targets) != len(set(normal_targets))):
+            raise ValueError(f"local-first standing_normal_targets for {repo} must be unique exact git refs")
+        if "standing_normal_targets" in entry:
+            out[repo.lower()]["standing_normal_targets"] = tuple(normal_targets)
         # Owner opt-in, per repo: lets the local-first basis apply to a PUBLIC repository (default: private only). It never
         # widens the standing admin-merge path, which keeps its own private-only check.
         if "public_ok" in entry:
@@ -1434,7 +1446,7 @@ def parse_local_record(rec):
 
 
 def local_first_basis(run, repo, pr, base, head, p, meta, me, texts_meta, raw_bodies, cfg, now,
-                      standing_admin_reason=None):
+                      standing_admin_reason=None, standing_normal_reason=None):
     """Third CI basis. Returns (reasons, wait, facts). Only called for an empty rollup, --ci-exception and a repo in the owner's
     trust file. Every uncertainty refuses; a pass is never a CI pass (hosted checks stay NOT_RUN)."""
     reasons, wait, facts = [], [], {}
@@ -1478,7 +1490,8 @@ def local_first_basis(run, repo, pr, base, head, p, meta, me, texts_meta, raw_bo
             scope_invalid = True
     if scope_invalid:
         reasons.append("LOCAL_FIRST_SCOPE: the file list is unknown, truncated or inconsistent, or the PR renames a file or changes a workflow or an owner-pinned path")
-    if standing_admin_reason is None:
+    standing_reason = standing_admin_reason or standing_normal_reason
+    if standing_reason is None:
         if int(run("api", f"repos/{repo}/actions/runs?head_sha={head}&per_page=1", "--jq", ".total_count").strip()):
             wait.append("CI_PENDING: GitHub Actions has a run for this head; the hosted result decides, not the local-first basis")
         elif not has_skip_directive(run("api", f"repos/{repo}/commits/{head}", "--jq", ".commit.message")):
@@ -1543,7 +1556,7 @@ def local_first_basis(run, repo, pr, base, head, p, meta, me, texts_meta, raw_bo
         return reasons + ["LOCAL_CI_COMMANDS_MISMATCH: the recorded commands or environment are not exactly the owner's configured checks, in order"], wait, facts
     if rec["context"] != masked_local_context(p.get("headRefName"), p.get("title"), rec["base_sha"]):
         return reasons + ["LOCAL_CI_CONTEXT_MISMATCH: the record's PR branch, title or base differ from the PR now; rerun the local checks"], wait, facts
-    age_anchor = min(_stamp(c["started_at"]) for c in rec["commands"]) if standing_admin_reason else max(finished)
+    age_anchor = min(_stamp(c["started_at"]) for c in rec["commands"]) if standing_reason else max(finished)
     if now - age_anchor > cfg["max_age_hours"] * 3600:
         return reasons + [f"LOCAL_CI_STALE: the record is older than {cfg['max_age_hours']} hours; rerun the local checks"], wait, facts
     if controlled_scope and not scope_invalid:
@@ -1556,11 +1569,11 @@ def local_first_basis(run, repo, pr, base, head, p, meta, me, texts_meta, raw_bo
             stable = False
         if not stable:
             reasons.append("CONTROLLED_SCOPE_CHANGED: the PR base or head changed or became unverifiable during gate evaluation; re-read and review the current commits")
-    if not reasons and not wait and standing_admin_reason is not None and not verify_standing_local_record(rec):
+    if not reasons and not wait and standing_reason is not None and not verify_standing_local_record(rec):
         reasons.append("LOCAL_CI_LOGS_UNVERIFIED: the posted record or its logs do not match the private recorder evidence")
     if not reasons and not wait:
         hosted = {"billing-never-started": "BILLING_BLOCKED_NOT_RUN",
-                  "github-actions-queue-stall": "QUEUED_NEVER_STARTED"}.get(standing_admin_reason, "NOT_RUN")
+                  "github-actions-queue-stall": "QUEUED_NEVER_STARTED"}.get(standing_reason, "NOT_RUN")
         facts.update(ci_exception="local-first",
                      hosted_checks=hosted,
                      ci_verdict="NOT_A_CI_PASS: LOCAL_EQUIVALENT_PASS; hosted results are recorded separately",
@@ -1568,6 +1581,8 @@ def local_first_basis(run, repo, pr, base, head, p, meta, me, texts_meta, raw_bo
                      not_covered=cfg["not_covered"])
         if standing_admin_reason is not None:
             facts.update(standing_admin_merge=True, standing_admin_reason=standing_admin_reason)
+        elif standing_normal_reason is not None:
+            facts.update(standing_normal_merge=True, standing_normal_reason=standing_normal_reason)
     return reasons, wait, facts
 
 
@@ -1607,6 +1622,7 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
         touched = non_exempt_paths(p.get("files") or [])  # advisory for A (changes no verdict); forces the owner route for the exception
         if touched:
             facts["non_exempt_paths_touched"] = touched
+    org_admin_verified = False
     if klass == "A":
         if perm != "ADMIN":
             co = ""
@@ -1630,6 +1646,7 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
             facts["authority"] = "repository administrator"
             if owner != me.lower():  # an org is trusted only if the authenticated user administers it
                 role = run("api", f"orgs/{owner}/memberships/{me}", "--jq", ".role + \" \" + .state").strip()
+                org_admin_verified = role == "admin active"
                 if role != "admin active":
                     reasons.append(f"OWNER_NOT_ADMINISTERED_BY_VIEWER: {owner!r} is neither the authenticated account nor an org it administers")
     elif klass in ("B", "C"):
@@ -1738,6 +1755,11 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
         and base_policy_allowed and meta.get("isPrivate") is True and perm == "ADMIN" and klass == "A"
         and owner == me.lower() and (meta.get("owner") or {}).get("login", "").lower() == me.lower()
     )
+    standing_normal_eligible = bool(
+        ci_exception and configured_local and base in configured_local.get("standing_normal_targets", ())
+        and base_policy_allowed and meta.get("isPrivate") is True and perm == "ADMIN" and klass == "A"
+        and owner != me.lower() and org_admin_verified
+    )
     raw_checks = p.get("statusCheckRollup") or []
     # SPE-594: an unavailable SonarCloud analysis (private repo, SPE-592) is not a check at all for every later decision: not a
     # failure, not a waiver candidate, and not a reason the rollup is "not empty". It is reported as NOT_VERIFIED below.
@@ -1748,7 +1770,7 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
         and any((c.get("conclusion") or c.get("state") or "").upper() == "SUCCESS" for c in hosted_checks)
     )
     controlled_review_required = (
-        ci_exception and configured_local and (not hosted_checks or standing_admin_eligible and not hosted_green)
+        ci_exception and configured_local and (not hosted_checks or (standing_admin_eligible or standing_normal_eligible) and not hosted_green)
         and _controlled_pin_candidate(p.get("files"), configured_local)
     )
     if controlled_review_required:
@@ -1820,7 +1842,7 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
                if c.get("status") not in (None, "COMPLETED") or (c.get("state") or "").upper() in ("PENDING", "EXPECTED")]
     waived = None
     standing_billing_waived = None
-    if failed and ci_unavailable and not standing_admin_eligible:
+    if failed and ci_unavailable and not standing_admin_eligible and not standing_normal_eligible:
         recs = [m for t in texts for m in CI_RE.findall(t) if m[0] == head and m[2] == "PASS"]
         if recs and recs[-1][1] == "billing":  # quota and outage keep the old behaviour: a failed check still refuses
             waived, why = billing_waiver(run, repo, head, checks)
@@ -1830,6 +1852,10 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
         standing_billing_waived, why = billing_waiver(run, repo, head, checks)
         if standing_billing_waived is None:
             facts["standing_admin_billing_refused"] = why[:10]
+    elif failed and standing_normal_eligible:
+        standing_billing_waived, why = billing_waiver(run, repo, head, checks)
+        if standing_billing_waived is None:
+            facts["standing_normal_billing_refused"] = why[:10]
     if failed and waived is None and standing_billing_waived is None:
         reasons.append(f"CI_FAILED: {sorted(set(failed))[:5]}")
     elif pending:
@@ -1864,12 +1890,14 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
         if all((c.get("conclusion") or c.get("state") or "").upper() in OK for c in done):
             lf_reasons, lf_wait, lf_facts = local_first_basis(
                 run, repo, pr, base, head, p, meta, me, list(zip(mine, texts)), [c["body"] or "" for c in mine],
-                configured_local, time.time() if now is None else now, standing_admin_reason="billing-never-started")
+                configured_local, time.time() if now is None else now,
+                **({"standing_admin_reason": "billing-never-started"} if standing_admin_eligible else
+                   {"standing_normal_reason": "billing-never-started"}))
             reasons.extend(lf_reasons)
             wait.extend(lf_wait)
             facts.update(lf_facts)
-            facts["standing_admin_billing_checks"] = standing_billing_waived
-            if facts.get("standing_admin_merge") and unstable_reason in reasons:
+            facts["standing_admin_billing_checks" if standing_admin_eligible else "standing_normal_billing_checks"] = standing_billing_waived
+            if (facts.get("standing_admin_merge") or facts.get("standing_normal_merge")) and unstable_reason in reasons:
                 reasons.remove(unstable_reason)
                 facts["merge_state"] = "UNSTABLE, explained by billing-blocked zero-step Actions jobs (not a CI pass)"
         else:
@@ -1878,8 +1906,17 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
             or not any((c.get("conclusion") or c.get("state") or "").upper() == "SUCCESS" for c in checks):
         ci = [m for t in texts for m in CI_RE.findall(t) if m[0] == head and m[2] == "PASS"]
         noci = [m for t in texts for m in NOCI_RE.findall(t) if m[0] == head and m[1] == "PASS"]
-        if ci_unavailable and ci and not checks and not standing_admin_eligible:
+        if ci_unavailable and ci and not checks and not standing_admin_eligible and not standing_normal_eligible:
             facts["ci_exception"] = ci[-1][1]
+        elif standing_normal_eligible and not checks \
+                and no_hosted_ci(run, repo, base, head, p.get("files") or [], bool(p.get("isCrossRepository"))) \
+                and run("api", f"repos/{repo}/actions/runs?head_sha={head}&per_page=1", "--jq", ".total_count").strip() == "0":
+            lf_reasons, lf_wait, lf_facts = local_first_basis(
+                run, repo, pr, base, head, p, meta, me, list(zip(mine, texts)), [c["body"] or "" for c in mine],
+                configured_local, time.time() if now is None else now, standing_normal_reason="no-hosted-ci")
+            reasons.extend(lf_reasons)
+            wait.extend(lf_wait)
+            facts.update(lf_facts)
         elif standing_admin_eligible and not checks \
                 and no_hosted_ci(run, repo, base, head, p.get("files") or [], bool(p.get("isCrossRepository"))) \
                 and run("api", f"repos/{repo}/actions/runs?head_sha={head}&per_page=1", "--jq", ".total_count").strip() == "0":
@@ -1889,7 +1926,7 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
             reasons.extend(lf_reasons)
             wait.extend(lf_wait)
             facts.update(lf_facts)
-        elif ci_exception and noci and not checks and not standing_admin_eligible and no_hosted_ci(run, repo, base, head, p.get("files") or [], bool(p.get("isCrossRepository"))):
+        elif ci_exception and noci and not checks and not standing_admin_eligible and not standing_normal_eligible and no_hosted_ci(run, repo, base, head, p.get("files") or [], bool(p.get("isCrossRepository"))):
             facts["ci_exception"] = "no-hosted-ci"
         elif ci_exception and not checks and (local_first or {}).get(repo.lower()):
             lf_reasons, lf_wait, lf_facts = local_first_basis(run, repo, pr, base, head, p, meta, me, list(zip(mine, texts)), [c["body"] or "" for c in mine],
@@ -1902,18 +1939,18 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
     facts["checks"] = len(checks)
     facts["formal_github_approval"] = "APPROVED" in latest.values()  # any reviewer; see owner_approved for the one that counts
     facts["owner_approved"] = owner_approved
-    if facts.get("standing_admin_merge"):
+    if facts.get("standing_admin_merge") or facts.get("standing_normal_merge"):
         try:
             current = _json(run, "pr", "view", str(pr), "--repo", repo,
                             "--json", "baseRefName,baseRefOid,headRefOid,mergeStateStatus,reviewDecision,statusCheckRollup")
             stable = all(current.get(field) == p.get(field) for field in (
                 "baseRefName", "baseRefOid", "headRefOid", "mergeStateStatus", "reviewDecision", "statusCheckRollup"))
-            if stable and facts["standing_admin_reason"] == "github-actions-queue-stall":
+            if stable and facts.get("standing_admin_reason") == "github-actions-queue-stall":
                 stable = queued_actions_stall(run, repo, head, checks, now_value) == stalled
         except Exception:
             stable = False
         if not stable:
-            wait.append("CONTROLLED_SCOPE_CHANGED: the standing-admin target head or base changed or became unverifiable during gate evaluation")
+            wait.append("CONTROLLED_SCOPE_CHANGED: the standing local-validation target head or base changed or became unverifiable during gate evaluation")
     if klass == "B" and not owner_approved and not reasons and wait and all(w.startswith("AWAITING_BOT_APPROVAL") for w in wait):
         apply_maintenance_exception(run, repo, pr, p, head, base, facts, texts, bots, hosted_green, wait)
     if reasons or [w for w in wait if not w.startswith("AWAITING_BOT_APPROVAL")]:
@@ -2171,6 +2208,10 @@ def select_executor(settings, facts, home, installed, repos):
                               "entry (reason %s). A plain command needs the owner to remove that base from standing_admin_targets; "
                               "missing CI evidence is a separate refusal (NO_CI_EVIDENCE) and stays one."
                               % (facts.get("base"), facts.get("standing_admin_reason"))}
+    if facts.get("standing_normal_merge"):
+        command = merge_command(facts)
+        return {"executor": "direct-gh", "command": command, "host": host_permission(settings, command),
+                "normal_rule": "standing_normal_targets authorizes only this exact base and uses the ordinary merge command; GitHub protections and required reviews still apply"}
     if installed and facts["repo"].lower() in repos:
         command = runner_command(facts, home)
         host = host_permission(settings, command, rtk_twin=False)

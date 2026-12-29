@@ -136,6 +136,31 @@ head, base and recipe.
    merge. A successful hosted pipeline follows the normal merge path. Verify
    the merge parent, target and actual merged state in a separate call.
 
+## Standing local validation with a normal merge
+
+An owner may separately authorize a private organization repository for local
+validation followed by the ordinary merge command. Add exact refs to
+`standing_normal_targets` in that repository's existing `local-first-ci.json`
+entry. This setting is distinct from `standing_admin_targets`; it never grants
+or prints `--admin`. The gate requires the authenticated user to have active
+organization-admin membership and repository `ADMIN` permission, an owner
+authored PR, an exact listed base, the existing fresh local evidence and review,
+and the ordinary clean/mergeable state. GitHub branch protection and required
+formal reviews continue to apply, and a blocked ordinary merge remains refused.
+
+The standing path accepts an empty check rollup only when neither the base nor
+head has workflow files, the PR file inventory is complete, and GitHub reports
+zero Actions runs for the head. It also accepts the existing billing waiver only
+when every failed check is authoritatively a GitHub Actions job with zero steps
+and GitHub's billing annotation. A real or pending job, unknown job/quota
+evidence, stale or mismatched local evidence, or a changed PR/base during
+evaluation refuses or waits. Reports keep hosted checks as `NOT_RUN` or
+`BILLING_BLOCKED_NOT_RUN`; local-equivalent evidence is never described as a
+hosted CI pass. The repo must still use the normal merge path: no runner
+enrollment or admin exception is implied. If the repository is already enrolled
+in the owner-merge-runner, this basis refuses and asks for hosted CI; it does not
+route around the runner's validation contract.
+
 Hosted CI that ran and genuinely failed still blocks. The gate requires
 affirmative hosted evidence before substituting local results and reports the
 hosted state separately. Healthy pending CI and ambiguous evidence remain
