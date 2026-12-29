@@ -9,6 +9,9 @@ loader = SourceFileLoader('heavy_run_ext', ROOT + '/scripts/heavy-run'); hr = mo
 import external_default as E, hdd_route as R
 sys.path.insert(0, ROOT + '/tests')
 spec = __import__('importlib.util').util.spec_from_file_location('tdef', ROOT + '/tests/test-external-default.py'); T = module_from_spec(spec); spec.loader.exec_module(T)
+# Route-decision log isolation: a caller-built env dict without the override must never fall through to the machine's real
+# ~/.cache/coding-agent-environment/external-route/decisions.jsonl, so every test process points the override at a fresh retained file.
+os.environ.setdefault('CAE_EXTERNAL_DECISIONS', os.path.join(tempfile.mkdtemp(prefix='route-log-iso-'), 'decisions.jsonl'))
 G = 2**30
 BASE = os.environ.get('HR_EXT_TEST_OUT') or tempfile.mkdtemp(prefix='hr-ext-test-')
 
@@ -160,6 +163,21 @@ class Lifecycle(Case):
         self.assertEqual((calls[1]['bytes'], calls[1]['proof'], calls[1]['target'], calls[1]['res']), (10 * G, '', self.e.orig, False)); self.assertEqual(a.external_enrolment, '')
     def test_no_third_attempt(self):
         a = self.args(); rc, calls, err = self.run_ext(a, [dict(rc=64, pre=True), dict(rc=64, pre=True)]); self.assertEqual(rc, 64); self.assertEqual(len(calls), 2)
+    def test_unchanged_warm_target_is_a_neutral_note_not_output_and_not_the_warning(self):
+        a = self.args(); route, _ = self.run_default(a); target = route['plan']['target']; os.makedirs(os.path.join(target, 'debug', 'deps'))
+        route['plan']['baseline'], route['plan']['baseline_complete'] = E.signature(target); calls = []
+        def fake(args, env): args.prestart_failure = False; return 0
+        err = io.StringIO()
+        with unittest.mock.patch.object(hr, 'admitted', fake), contextlib.redirect_stderr(err):
+            rc = hr.admitted_external(a, self.env, route)
+        self.assertEqual(rc, 0); self.assertNotIn('WARNING', err.getvalue()); self.assertIn('not counted as this job', err.getvalue())
+    def test_a_log_that_is_not_private_is_skipped_and_the_job_outcome_is_unchanged(self):
+        log = os.path.join(self.e.root, 'shared.jsonl'); open(log, 'w').close(); os.chmod(log, 0o644); self.env[E.DECISIONS_ENV] = log      # group/other readable
+        for command_rc in (0, 101):
+            self.env['CARGO_TARGET_DIR'] = self.e.orig                                                                        # a fresh job: the previous one rewrote the env
+            a = self.args(); rc, calls, err = self.run_ext(a, [dict(rc=command_rc, write=True)])
+            self.assertEqual(rc, command_rc); self.assertEqual(len(calls), 1); self.assertFalse(os.path.exists(os.path.join(self.e.res, 'job1.res')))   # same exit code, released
+        self.assertEqual(os.path.getsize(log), 0); self.assertEqual(os.stat(log).st_mode & 0o777, 0o644)       # nothing written, nothing repaired
     def test_not_honoured_warns(self):
         a = self.args(); rc, calls, err = self.run_ext(a, [dict(rc=0, write=False)]); self.assertIn('wrote nothing', err)
     def test_release_even_when_admitted_raises(self):
