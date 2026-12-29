@@ -887,6 +887,151 @@ class StandingAdminMerge(unittest.TestCase):
         self.assertNotEqual(verdict, "PASS", reasons)
 
 
+class StandingNormalLocalValidation(unittest.TestCase):
+    """Synthetic organization enrollment exercises ordinary, protected merges without admin authority."""
+
+    REPO = "SyntheticOrg/widget"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.evidence = pathlib.Path(directory.name)
+        patcher = patch.object(omg, "LOCAL_EVIDENCE_DIRS", {"codex": str(self.evidence)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def install_local_evidence(self, rec):
+        tag = "SyntheticOrg__widget-7"
+        for check in rec["commands"]:
+            path = self.evidence / omg.local_ci_evidence_filename(tag, HEAD, check["name"])
+            payload = (check["name"] + " genuine fixture output").encode()
+            path.write_bytes(payload)
+            path.chmod(0o600)
+            check["log_sha256"] = hashlib.sha256(payload).hexdigest()
+        path = self.evidence / omg.local_ci_evidence_filename(tag, HEAD)
+        path.write_text(json.dumps(rec))
+        path.chmod(0o600)
+
+    def fake(self, record=None, *, review=REVIEW, checks=None, **over):
+        if record is not None:
+            self.install_local_evidence(record)
+        comments = [lf_comment(record)] if record is not None else []
+        if review:
+            comments.append({"author": {"login": "chisanan232"}, "body": review})
+        fake = Fake(comments=comments, statusCheckRollup=checks or [], **over)
+        fake.repo.update(nameWithOwner=self.REPO, owner={"login": "SyntheticOrg"})
+        fake.pr["files"] = SRC
+        fake.message = "fix: apply reviewed change"
+        return fake
+
+    def config(self, **over):
+        entry = {**LF_CONFIG["repos"]["Chisanan232/r"], "standing_normal_targets": ["main"], **over}
+        return omg.load_local_first({"schema": 1, "repos": {self.REPO: entry}})
+
+    def evaluate_normal(self, fake, *, config=None):
+        return omg.evaluate(fake, self.REPO, 7, ["SyntheticOrg"], ci_exception=True,
+                            local_first=config or self.config(), now=NOW)
+
+    def test_private_org_no_workflows_uses_local_evidence_and_plain_merge(self):
+        record = lf_record(repo=self.REPO)
+        fake = self.fake(record)
+        verdict, reasons, facts = self.evaluate_normal(fake)
+        self.assertEqual((verdict, reasons), ("PASS", []))
+        self.assertTrue(facts["standing_normal_merge"])
+        self.assertNotIn("standing_admin_merge", facts)
+        command = omg.select_executor(None, facts, "/home/owner", True, {self.REPO.lower()})["command"]
+        self.assertNotIn("--admin", command.split())
+        self.assertEqual(command.split()[:3], ["gh", "pr", "merge"])
+        self.assertIn(f"repos/{self.REPO}/contents/.github/workflows?ref=main", " ".join(map(str, fake.calls)))
+        self.assertIn(f"repos/{self.REPO}/contents/.github/workflows?ref={HEAD}", " ".join(map(str, fake.calls)))
+
+    def test_existing_runner_enrollment_refuses_standing_local_basis(self):
+        record = lf_record(repo=self.REPO)
+        verdict, reasons, facts = self.evaluate_normal(self.fake(record))
+        self.assertEqual((verdict, reasons), ("PASS", []))
+        with patch.object(omg, "runner_available", return_value=(True, {self.REPO.lower()})):
+            self.assertTrue(any(r.startswith("STANDING_NORMAL_RUNNER_UNSUPPORTED")
+                                for r in omg.runner_reviewer_reasons("/unused", self.REPO, facts)))
+
+    def test_enrolled_target_does_not_fall_back_when_workflows_exist_or_are_unreadable(self):
+        for workflow_answer in (["ci.yml"], "error"):
+            with self.subTest(workflow_answer=workflow_answer):
+                record = lf_record(repo=self.REPO)
+                fake = self.fake(record)
+                fake.message = "fix: apply reviewed change [skip actions]"
+                fake.workflows = workflow_answer
+                for evidence in self.evidence.iterdir():
+                    evidence.unlink()
+                verdict, reasons, facts = self.evaluate_normal(fake)
+                self.assertNotEqual(verdict, "PASS", reasons)
+                self.assertFalse(facts.get("standing_normal_merge", False))
+                self.assertNotIn("local_ci_digest", facts)
+
+    def test_exact_target_admin_membership_and_local_record_are_required(self):
+        cases = [
+            (self.fake(lf_record(repo=self.REPO), org_role="member active"), self.config(), "OWNER_NOT_ADMINISTERED_BY_VIEWER"),
+            (self.fake(lf_record(repo=self.REPO), isPrivate=False), self.config(), "NOT_PRIVATE"),
+            (self.fake(), self.config(), "LOCAL_CI_MISSING"),
+        ]
+        for fake, config, expected in cases:
+            with self.subTest(expected=expected):
+                verdict, reasons, facts = self.evaluate_normal(fake, config=config)
+                self.assertNotEqual(verdict, "PASS", reasons)
+                self.assertTrue(any(expected in reason for reason in reasons), reasons)
+                self.assertFalse(facts.get("standing_normal_merge", False))
+
+    def test_wrong_exact_target_does_not_enable_standing_normal_merge(self):
+        fake = self.fake(lf_record(repo=self.REPO))
+        fake.message = "fix: no skip directive"
+        verdict, reasons, facts = self.evaluate_normal(fake, config=self.config(standing_normal_targets=["integration/other"]))
+        self.assertEqual(verdict, "WAIT", reasons)
+        self.assertFalse(facts.get("standing_normal_merge", False), facts)
+        self.assertNotIn("standing_normal_merge", facts)
+
+    def test_another_repo_entry_cannot_authorize_this_target(self):
+        record = lf_record(repo=self.REPO)
+        fake = self.fake(record)
+        config = omg.load_local_first({"schema": 1, "repos": {"SyntheticOrg/other": {
+            **LF_CONFIG["repos"]["Chisanan232/r"], "standing_normal_targets": ["main"]}}})
+        verdict, reasons, facts = self.evaluate_normal(fake, config=config)
+        self.assertNotEqual(verdict, "PASS", reasons)
+        self.assertFalse(facts.get("standing_normal_merge", False))
+
+    def test_real_failed_checks_and_repository_protection_still_refuse(self):
+        for fake, expected in (
+            (self.fake(lf_record(repo=self.REPO), checks=[{"name": "test", "status": "COMPLETED", "conclusion": "FAILURE"}]), "CI_FAILED"),
+            (self.fake(lf_record(repo=self.REPO), mergeStateStatus="BLOCKED"), "BLOCKED_BY_REPOSITORY_RULES"),
+            (self.fake(lf_record(repo=self.REPO), reviewDecision="REVIEW_REQUIRED"), "FORMAL_APPROVAL_REQUIRED"),
+        ):
+            with self.subTest(expected=expected):
+                verdict, reasons, _ = self.evaluate_normal(fake)
+                self.assertEqual(verdict, "REFUSE", reasons)
+                self.assertTrue(any(reason.startswith(expected) for reason in reasons), reasons)
+
+    def test_billing_never_started_uses_existing_waiver_without_admin(self):
+        record = lf_record(repo=self.REPO)
+        self.install_local_evidence(record)
+        check = {"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "FAILURE",
+                 "detailsUrl": f"https://github.com/{self.REPO}/actions/runs/901/job/17"}
+        fake = self.fake(record, checks=[check], mergeStateStatus="UNSTABLE")
+        def call(*args):
+            if args[0] == "api" and args[1] == f"repos/{self.REPO}/check-runs/17":
+                return json.dumps({"id": 17, "head_sha": HEAD, "name": "ci", "app": {"slug": "github-actions"}})
+            if args[0] == "api" and args[1] == f"repos/{self.REPO}/actions/jobs/17":
+                return json.dumps({"id": 17, "run_id": 901, "head_sha": HEAD, "steps": []})
+            if args[0] == "api" and args[1] == f"repos/{self.REPO}/check-runs/17/annotations?per_page=100":
+                return json.dumps([{"message": BillingCI.TEXT}])
+            return fake(*args)
+        verdict, reasons, facts = self.evaluate_normal(call)
+        self.assertEqual((verdict, reasons), ("PASS", []))
+        self.assertEqual(facts["standing_normal_reason"], "billing-never-started")
+        self.assertEqual(facts["hosted_checks"], "BILLING_BLOCKED_NOT_RUN")
+        self.assertNotIn("standing_admin_merge", facts)
+        command = omg.merge_command(facts)
+        self.assertNotIn("--admin", command.split())
+
+
+
 class LocalFirst(unittest.TestCase):
     """Third CI basis: the head's own skip directive left no hosted CI, and owner-fixed local commands passed at this exact head."""
 
