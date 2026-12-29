@@ -953,6 +953,20 @@ class StandingNormalLocalValidation(unittest.TestCase):
             self.assertTrue(any(r.startswith("STANDING_NORMAL_RUNNER_UNSUPPORTED")
                                 for r in omg.runner_reviewer_reasons("/unused", self.REPO, facts)))
 
+    def test_enrolled_target_does_not_fall_back_when_workflows_exist_or_are_unreadable(self):
+        for workflow_answer in (["ci.yml"], "error"):
+            with self.subTest(workflow_answer=workflow_answer):
+                record = lf_record(repo=self.REPO)
+                fake = self.fake(record)
+                fake.message = "fix: apply reviewed change [skip actions]"
+                fake.workflows = workflow_answer
+                for evidence in self.evidence.iterdir():
+                    evidence.unlink()
+                verdict, reasons, facts = self.evaluate_normal(fake)
+                self.assertNotEqual(verdict, "PASS", reasons)
+                self.assertFalse(facts.get("standing_normal_merge", False))
+                self.assertNotIn("local_ci_digest", facts)
+
     def test_exact_target_admin_membership_and_local_record_are_required(self):
         cases = [
             (self.fake(lf_record(repo=self.REPO), org_role="member active"), self.config(), "OWNER_NOT_ADMINISTERED_BY_VIEWER"),

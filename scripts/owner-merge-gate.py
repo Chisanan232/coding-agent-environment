@@ -1928,7 +1928,7 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
             facts.update(lf_facts)
         elif ci_exception and noci and not checks and not standing_admin_eligible and not standing_normal_eligible and no_hosted_ci(run, repo, base, head, p.get("files") or [], bool(p.get("isCrossRepository"))):
             facts["ci_exception"] = "no-hosted-ci"
-        elif ci_exception and not checks and (local_first or {}).get(repo.lower()):
+        elif ci_exception and not checks and not standing_normal_eligible and (local_first or {}).get(repo.lower()):
             lf_reasons, lf_wait, lf_facts = local_first_basis(run, repo, pr, base, head, p, meta, me, list(zip(mine, texts)), [c["body"] or "" for c in mine],
                                                               local_first[repo.lower()], time.time() if now is None else now)
             reasons.extend(lf_reasons)
