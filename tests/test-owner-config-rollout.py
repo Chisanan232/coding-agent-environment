@@ -248,21 +248,28 @@ class Refusals(Base):
         for key, value in (("public_ok", True), ("controlled_script_paths", ["x"])):
             self.refused({"op": "add_repo", "file": "local_first", "repo": "horonomy/new-repo", "entry": {"checks": [self.CHK], key: value}}, "entry keys")
 
-    def test_standing_admin_targets_must_be_few_exact_refs(self):
-        for bad in (["*"], ["release/*"], ["main", "main"], ["../main"], ["main/"], [], "main", ["a", "b", "c", "d"], ["a//b"], [""]):
+    def test_standing_normal_targets_must_be_few_exact_refs_by_the_gates_own_rules(self):
+        for bad in (["*"], ["release/*"], ["main", "main"], ["../main"], ["main/"], [], "main", ["a", "b", "c", "d"], ["a//b"], [""],
+                    ["a/.b"], ["main."], ["x.lock"], ["a/./b"], ["m" * 201]):
             self.refused({"op": "add_repo", "file": "local_first", "repo": "horonomy/new-repo",
-                          "entry": {"checks": [self.CHK], "standing_admin_targets": bad}}, "standing_admin_targets")
+                          "entry": {"checks": [self.CHK], "standing_normal_targets": bad}}, "standing_normal_targets")
 
-    def test_standing_admin_targets_are_refused_in_the_allowlist_file(self):
-        self.refused({"op": "add_repo", "file": "allowlist", "repo": "horonomy/new-repo",
+    def test_standing_admin_targets_are_never_accepted_and_normal_targets_never_in_the_allowlist(self):
+        self.refused({"op": "add_repo", "file": "local_first", "repo": "horonomy/new-repo",
                       "entry": {"checks": [self.CHK], "standing_admin_targets": ["main"]}}, "entry keys")
+        self.refused({"op": "add_repo", "file": "allowlist", "repo": "horonomy/new-repo",
+                      "entry": {"checks": [self.CHK], "standing_normal_targets": ["main"]}}, "entry keys")
 
-    def test_exact_standing_admin_targets_are_accepted_and_written_unchanged(self):
+    def test_exact_standing_normal_targets_are_accepted_and_loaded_by_the_gate(self):
         op = {"op": "add_repo", "file": "local_first", "repo": "horonomy/new-repo",
-              "entry": {"checks": [self.CHK], "max_age_hours": 24, "standing_admin_targets": ["main"]}}
+              "entry": {"checks": [self.CHK], "max_age_hours": 24, "standing_normal_targets": ["main", "release/1.0"]}}
         rc, out, err = self.run_cmd("plan", self.changes(op))
         self.assertEqual(rc, 0, (out, err))
-        self.assertIn('"standing_admin_targets": ["main"]', out)
+        self.assertIn('"standing_normal_targets": ["main", "release/1.0"]', out)
+        gate = ocr.load_module("owner_merge_gate_loader_check", "owner-merge-gate.py")
+        loaded = gate.load_local_first({"schema": 1, "repos": {"horonomy/new-repo": op["entry"]}})
+        self.assertEqual(loaded["horonomy/new-repo"]["standing_normal_targets"], ("main", "release/1.0"))
+        self.assertNotIn("standing_admin_targets", loaded["horonomy/new-repo"])
 
     def test_only_the_narrow_operations_are_accepted(self):
         self.refused({"op": "remove_list_item", "file": "local_first_es", "repo": "Chisanan232/engineering-supervisor", "key": "not_covered",
@@ -467,7 +474,8 @@ class CodebaxCloud(Base):
         rc, out, err = self.run_cmd("apply", str(CODEBAX_SET), *self.locks(out))
         self.assertEqual(rc, 0, err)
         entry = json.loads((self.local / "local-first-ci.json").read_text())["repos"][CODEBAX]
-        self.assertEqual(entry["standing_admin_targets"], ["main"])
+        self.assertEqual(entry["standing_normal_targets"], ["main"])
+        self.assertNotIn("standing_admin_targets", entry)
         self.assertEqual([c["name"] for c in entry["checks"]], ["node-major-24", "typecheck", "test"])
         self.assertIn(".github/workflows/**", entry["pinned_paths"])
         self.assertTrue(any("independent review must read" in n for n in entry["not_covered"]))
