@@ -452,5 +452,39 @@ class BundleTwo(Base):
         self.assertNotIn("PRIVATE-RULE-CONTENT", out)
 
 
+CODEBAX_SET = ROOT / "profiles/owner-config/20261231-codebax-cloud-local-first.json"
+CODEBAX = "Lightning-Dust-Mite/codebax-in-browser-cloud"
+
+
+class CodebaxCloud(Base):
+    """SPE-599: one new local-first entry, standing admin on main only, applied and rolled back in one step."""
+
+    def test_the_entry_is_added_with_main_as_the_only_standing_target_and_rolls_back(self):
+        before = self.snapshot()
+        rc, out, err = self.run_cmd("plan", str(CODEBAX_SET))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.snapshot(), before)                                    # plan writes nothing
+        rc, out, err = self.run_cmd("apply", str(CODEBAX_SET), *self.locks(out))
+        self.assertEqual(rc, 0, err)
+        entry = json.loads((self.local / "local-first-ci.json").read_text())["repos"][CODEBAX]
+        self.assertEqual(entry["standing_admin_targets"], ["main"])
+        self.assertEqual([c["name"] for c in entry["checks"]], ["node-major-24", "npm-ci", "typecheck", "test"])
+        self.assertIn(".github/workflows/**", entry["pinned_paths"])
+        self.assertTrue(any("independent review must read" in n for n in entry["not_covered"]))
+        self.assertNotIn("public_ok", entry)
+        self.assertEqual(self.run_cmd("verify", str(CODEBAX_SET))[0], 0)
+        applied = self.snapshot()
+        self.run_cmd("apply", str(CODEBAX_SET), *self.locks(out))                 # a second apply changes nothing
+        self.assertEqual(self.snapshot(), applied)
+        receipt = next(self.backup.glob("owner-config.receipt.*.json"))
+        self.assertEqual(self.run_cmd("rollback", None, "--receipt", str(receipt))[0], 0)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_the_profile_touches_only_the_local_first_file_and_the_one_repo(self):
+        ops = json.loads(CODEBAX_SET.read_text())["ops"]
+        self.assertEqual([(o["op"], o["file"], o["repo"]) for o in ops], [("add_repo", "local_first", CODEBAX)])
+        self.assertIsNone(ocr.SECRETISH.search(json.dumps(ops)))
+
+
 if __name__ == "__main__":
     unittest.main()
