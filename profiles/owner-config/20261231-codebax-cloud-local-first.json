@@ -24,7 +24,9 @@
           ".npmrc",
           "**/.npmrc",
           "tsconfig*.json",
-          "**/tsconfig*.json"
+          "**/tsconfig*.json",
+          "node_modules/**",
+          "**/node_modules/**"
         ],
         "not_covered": [
           "hosted ci job on ubuntu-latest: runner image and its node 24 build; locally the node-major-24 check only proves a node 24 toolchain, not the same patch version",
