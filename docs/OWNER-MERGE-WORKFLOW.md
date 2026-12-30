@@ -113,6 +113,23 @@ The same early check covers a SKIPPED required check (SPE-590): the gate counts 
 
 GitHub reports `mergeStateStatus` UNSTABLE while a non-required check has failed. When the billing waiver covers every failed check and nothing is pending, the gate treats that UNSTABLE as explained (`facts.merge_state`) and does not refuse on it; any other merge state (BLOCKED, DIRTY, BEHIND, unrecognized) and any failure the waiver does not cover still refuse.
 
+## Canonical gate flags per CI class (SPE-600)
+
+`--ci-unavailable` and `--ci-exception` are different paths. They read different records and one never stands in for the other.
+Run `check` with the flags in this table; `--owners` is the repository's owning account (the organization for an organization
+repository, the user for a personal one), never a list widened to make a path match.
+
+| CI class | Flags | Record the gate needs | Never accepts |
+|---|---|---|---|
+| Hosted CI green | `check --owners <owner>` | review comment | any waiver |
+| CI exists but Actions could not start (billing annotation, quota, outage; completed failed or cancelled jobs with zero steps) | `check --owners <owner> --ci-unavailable` | `OWNER-MERGE-CI-UNAVAILABLE head=<sha> cause=billing local_equivalent=PASS` | a job that ran a step, a pending or queued job, a non-Actions failure, the trust file or an `OWNER-MERGE-LOCAL-CI` record |
+| Head skips hosted CI (`[skip actions]`) in a trusted private repository | `check --owners <owner> --ci-exception` | `OWNER-MERGE-LOCAL-CI` record from the recorder plus the repository's local-first trust entry | any hosted check that ran, failed or is pending; an `OWNER-MERGE-CI-UNAVAILABLE` record |
+| Repository with no workflows | `check --owners <owner> --ci-exception` | `OWNER-MERGE-CI-EXCEPTION basis=no-hosted-ci` | a repository that has a workflow directory |
+
+A queued run with no runner and no annotation is neither: it stays `CI_PENDING` until it completes. `tests/test-owner-merge-gate.py`
+`CanonicalFlags` pins that `--ci-unavailable` ignores the local-first basis and that `--ci-exception` does not accept a billing
+record for failed checks.
+
 ## Standing admin merge for an approved personal repository
 
 The owner may authorize standing CI substitution for a private repository they
