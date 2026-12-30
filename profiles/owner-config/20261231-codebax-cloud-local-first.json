@@ -9,7 +9,6 @@
       "entry": {
         "checks": [
           {"name": "node-major-24", "argv": ["bash", "-c", "test \"$(node -p 'process.versions.node.split(\".\")[0]')\" = 24"]},
-          {"name": "npm-ci", "argv": ["npm", "ci", "--ignore-scripts"]},
           {"name": "typecheck", "argv": ["npm", "run", "typecheck"]},
           {"name": "test", "argv": ["npm", "test"]}
         ],
@@ -29,7 +28,8 @@
         ],
         "not_covered": [
           "hosted ci job on ubuntu-latest: runner image and its node 24 build; locally the node-major-24 check only proves a node 24 toolchain, not the same patch version",
-          "npm ci lifecycle scripts: the local check uses --ignore-scripts (the only dependencies are typescript and @types/node)",
+          "hosted npm ci from a clean registry install: omitted locally because worktrees symlink node_modules and npm ci would delete it; the local run uses the installed dependencies, so a dependency change is pinned (package.json, lockfiles) and never covered",
+          "pgCell.proof.ts, deviceInstalled.proof.ts (real PostgreSQL) and dashboardBrowser.proof.ts (headless Chromium) are not in ci.yml or npm test; they run only through heavy-run as separate LOCAL_EQUIVALENT evidence",
           "test files (packages/*/test, packages/*/integration) are not pinned: a PR can change what the tests assert, so the exact-head independent review must read any diff touching them and may not rely on the exit code"
         ],
         "standing_admin_targets": ["main"]
