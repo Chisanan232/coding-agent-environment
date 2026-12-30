@@ -493,7 +493,8 @@ class CodebaxCloud(Base):
         pins = json.loads(CODEBAX_SET.read_text())["ops"][0]["entry"]["pinned_paths"]
         for path in ("tsconfig.json", "tsconfig.base.json", "package.json", "package-lock.json", "npm-shrinkwrap.json", ".npmrc",
                      ".github/workflows/ci.yml", "packages/core/package.json", "packages/core/tsconfig.json",
-                     "packages/core/package-lock.json", "packages/core/npm-shrinkwrap.json", "packages/core/.npmrc"):
+                     "packages/core/package-lock.json", "packages/core/npm-shrinkwrap.json", "packages/core/.npmrc",
+                     "node_modules/typescript/lib/tsc.js", "packages/core/node_modules/.bin/tsc"):
             self.assertTrue(gate._matches_any(path, pins), path)
         self.assertFalse(gate._matches_any("packages/core/src/proofKey.ts", pins))
 
