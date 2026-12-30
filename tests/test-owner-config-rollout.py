@@ -244,9 +244,25 @@ class Refusals(Base):
         for repo in ("horonomy/*", "*/fornax-core", "horonomy", "../x/y", "a/b/c"):
             self.refused({"op": "add_repo", "file": "local_first", "repo": repo, "entry": {"checks": [self.CHK]}}, "OWNER/NAME")
 
-    def test_an_entry_can_never_carry_standing_admin_or_public_ok_or_controlled_paths(self):
-        for key, value in (("standing_admin_targets", ["main"]), ("public_ok", True), ("controlled_script_paths", ["x"])):
+    def test_an_entry_can_never_carry_public_ok_or_controlled_paths(self):
+        for key, value in (("public_ok", True), ("controlled_script_paths", ["x"])):
             self.refused({"op": "add_repo", "file": "local_first", "repo": "horonomy/new-repo", "entry": {"checks": [self.CHK], key: value}}, "entry keys")
+
+    def test_standing_admin_targets_must_be_few_exact_refs(self):
+        for bad in (["*"], ["release/*"], ["main", "main"], ["../main"], ["main/"], [], "main", ["a", "b", "c", "d"], ["a//b"], [""]):
+            self.refused({"op": "add_repo", "file": "local_first", "repo": "horonomy/new-repo",
+                          "entry": {"checks": [self.CHK], "standing_admin_targets": bad}}, "standing_admin_targets")
+
+    def test_standing_admin_targets_are_refused_in_the_allowlist_file(self):
+        self.refused({"op": "add_repo", "file": "allowlist", "repo": "horonomy/new-repo",
+                      "entry": {"checks": [self.CHK], "standing_admin_targets": ["main"]}}, "entry keys")
+
+    def test_exact_standing_admin_targets_are_accepted_and_written_unchanged(self):
+        op = {"op": "add_repo", "file": "local_first", "repo": "horonomy/new-repo",
+              "entry": {"checks": [self.CHK], "max_age_hours": 24, "standing_admin_targets": ["main"]}}
+        rc, out, err = self.run_cmd("plan", self.changes(op))
+        self.assertEqual(rc, 0, (out, err))
+        self.assertIn('"standing_admin_targets": ["main"]', out)
 
     def test_only_the_narrow_operations_are_accepted(self):
         self.refused({"op": "remove_list_item", "file": "local_first_es", "repo": "Chisanan232/engineering-supervisor", "key": "not_covered",
