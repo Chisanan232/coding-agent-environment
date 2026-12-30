@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "decision": "FOUNDER-20261231-D1-D7-01 D1 option (a)",
+  "ops": [
+    {
+      "op": "add_repo",
+      "file": "local_first",
+      "repo": "Lightning-Dust-Mite/codebax-in-browser-cloud",
+      "entry": {
+        "checks": [
+          {"name": "node-major-24", "argv": ["bash", "-c", "test \"$(node -p 'process.versions.node.split(\".\")[0]')\" = 24"]},
+          {"name": "npm-ci", "argv": ["npm", "ci", "--ignore-scripts"]},
+          {"name": "typecheck", "argv": ["npm", "run", "typecheck"]},
+          {"name": "test", "argv": ["npm", "test"]}
+        ],
+        "max_age_hours": 24,
+        "pinned_paths": [
+          ".github/workflows/**",
+          "package.json",
+          "**/package.json",
+          "package-lock.json",
+          "npm-shrinkwrap.json",
+          ".npmrc",
+          "**/.npmrc",
+          "tsconfig.base.json",
+          "**/tsconfig*.json"
+        ],
+        "not_covered": [
+          "hosted ci job on ubuntu-latest: runner image and its node 24 build; locally the node-major-24 check only proves a node 24 toolchain, not the same patch version",
+          "npm ci lifecycle scripts: the local check uses --ignore-scripts (the only dependencies are typescript and @types/node)",
+          "test files (packages/*/test, packages/*/integration) are not pinned: a PR can change what the tests assert, so the exact-head independent review must read any diff touching them and may not rely on the exit code"
+        ],
+        "standing_admin_targets": ["main"]
+      }
+    }
+  ]
+}
