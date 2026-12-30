@@ -480,6 +480,15 @@ class CodebaxCloud(Base):
         self.assertEqual(self.run_cmd("rollback", None, "--receipt", str(receipt))[0], 0)
         self.assertEqual(self.snapshot(), before)
 
+    def test_pinned_paths_match_root_and_nested_build_files_with_the_gates_own_matcher(self):
+        gate = ocr.load_module("owner_merge_gate_pins", "owner-merge-gate.py")
+        pins = json.loads(CODEBAX_SET.read_text())["ops"][0]["entry"]["pinned_paths"]
+        for path in ("tsconfig.json", "tsconfig.base.json", "package.json", "package-lock.json", "npm-shrinkwrap.json", ".npmrc",
+                     ".github/workflows/ci.yml", "packages/core/package.json", "packages/core/tsconfig.json",
+                     "packages/core/package-lock.json", "packages/core/npm-shrinkwrap.json", "packages/core/.npmrc"):
+            self.assertTrue(gate._matches_any(path, pins), path)
+        self.assertFalse(gate._matches_any("packages/core/src/proofKey.ts", pins))
+
     def test_the_profile_touches_only_the_local_first_file_and_the_one_repo(self):
         ops = json.loads(CODEBAX_SET.read_text())["ops"]
         self.assertEqual([(o["op"], o["file"], o["repo"]) for o in ops], [("add_repo", "local_first", CODEBAX)])
