@@ -19,10 +19,12 @@
           "package.json",
           "**/package.json",
           "package-lock.json",
+          "**/package-lock.json",
           "npm-shrinkwrap.json",
+          "**/npm-shrinkwrap.json",
           ".npmrc",
           "**/.npmrc",
-          "tsconfig.base.json",
+          "tsconfig*.json",
           "**/tsconfig*.json"
         ],
         "not_covered": [
