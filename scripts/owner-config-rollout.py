@@ -13,7 +13,7 @@ exact rollback.
   files     report whether each required private file exists, is non-empty and is private; never reads or creates one
 
 Scope is deliberately narrow: only the operations below, exact OWNER/NAME repositories (no wildcard), no way to add a
-standing_admin_target except exact refs on a new local-first entry (SPE-599), only `local_equivalent_ci: true` as a flag, and nothing that looks like a secret. The result is validated with
+standing_admin_target, `standing_normal_targets` only as exact refs on a new local-first entry (SPE-599; the normal merge, never --admin), only `local_equivalent_ci: true` as a flag, and nothing that looks like a secret. The result is validated with
 the gate's own `load_local_first` and the runner's own allowlist loader before anything is written.
 """
 import argparse
@@ -30,8 +30,7 @@ import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 FILE_NAMES = {"local_first": "local-first-ci.json", "local_first_es": "local-first-ci-engineering-supervisor.json"}
-ENTRY_KEYS = {"checks", "env", "max_age_hours", "pinned_paths", "not_covered", "standing_admin_targets"}   # no public_ok, no controlled_*
-TARGET_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./-]*")
+ENTRY_KEYS = {"checks", "env", "max_age_hours", "pinned_paths", "not_covered", "standing_normal_targets"}   # no standing_admin_targets, no public_ok, no controlled_*
 MAX_STANDING_TARGETS = 3
 ADD_LIST_KEYS = {"allowlist": {"required_local_checks"}, "local_first": {"not_covered"}, "local_first_es": {"not_covered"}}
 REMOVE_LIST_KEYS = {"standing_admin_targets", "pinned_paths"}   # only as one exact value, from a local-first entry
@@ -119,14 +118,15 @@ def apply_op(state, op):
         if name == "allowlist" or not isinstance(entry, dict) or set(entry) - ENTRY_KEYS:
             raise RolloutError(f"add_repo {repo}: entry keys must be within {sorted(ENTRY_KEYS)} (no public_ok, no controlled_*)")
         check_text(entry, f"add_repo {repo}")
-        targets = entry.get("standing_admin_targets")
-        if "standing_admin_targets" in entry and (
-                name != "local_first" or not isinstance(targets, list) or not 0 < len(targets) <= MAX_STANDING_TARGETS
-                or len(set(targets)) != len(targets)
-                or not all(isinstance(t, str) and TARGET_RE.fullmatch(t) and ".." not in t and not t.endswith("/") and "//" not in t
-                           for t in targets)):
-            raise RolloutError(f"add_repo {repo}: standing_admin_targets must be 1-{MAX_STANDING_TARGETS} unique exact git refs "
-                               "(no glob, no '..', no trailing slash) and only in the local_first file")
+        targets = entry.get("standing_normal_targets")
+        if "standing_normal_targets" in entry:
+            gate = load_module("owner_merge_gate_for_targets", "owner-merge-gate.py")   # the gate's own ref rules, so nothing valid here is refused there
+            if (name != "local_first" or not isinstance(targets, list) or not 0 < len(targets) <= MAX_STANDING_TARGETS
+                    or len(set(targets)) != len(targets)
+                    or not all(isinstance(t, str) and gate.VERSION_REF_RE.fullmatch(t) and ".." not in t and not t.endswith("/")
+                               and not gate.bad_ref_parts(t) for t in targets)):
+                raise RolloutError(f"add_repo {repo}: standing_normal_targets must be 1-{MAX_STANDING_TARGETS} unique exact git refs "
+                                   "(the gate's ref rules, no glob) and only in the local_first file")
         if key is not None:
             if repos[key] == entry:
                 return None
