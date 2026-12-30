@@ -468,7 +468,7 @@ class CodebaxCloud(Base):
         self.assertEqual(rc, 0, err)
         entry = json.loads((self.local / "local-first-ci.json").read_text())["repos"][CODEBAX]
         self.assertEqual(entry["standing_admin_targets"], ["main"])
-        self.assertEqual([c["name"] for c in entry["checks"]], ["node-major-24", "npm-ci", "typecheck", "test"])
+        self.assertEqual([c["name"] for c in entry["checks"]], ["node-major-24", "typecheck", "test"])
         self.assertIn(".github/workflows/**", entry["pinned_paths"])
         self.assertTrue(any("independent review must read" in n for n in entry["not_covered"]))
         self.assertNotIn("public_ok", entry)
