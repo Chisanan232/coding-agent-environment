@@ -30,9 +30,10 @@
           "hosted ci job on ubuntu-latest: runner image and its node 24 build; locally the node-major-24 check only proves a node 24 toolchain, not the same patch version",
           "hosted npm ci from a clean registry install: omitted locally because worktrees symlink node_modules and npm ci would delete it; the local run uses the installed dependencies, so a dependency change is pinned (package.json, lockfiles) and never covered",
           "pgCell.proof.ts, deviceInstalled.proof.ts (real PostgreSQL) and dashboardBrowser.proof.ts (headless Chromium) are not in ci.yml or npm test; they run only through heavy-run as separate LOCAL_EQUIVALENT evidence",
+          "queued hosted runs: this org-owned repository uses standing_normal_targets, so the gate's 2 h queue-stall exception (admin path only) does not apply and a queued run stays CI_PENDING; the entry serves a head that skips hosted CI and the billing-annotated zero-step case",
           "test files (packages/*/test, packages/*/integration) are not pinned: a PR can change what the tests assert, so the exact-head independent review must read any diff touching them and may not rely on the exit code"
         ],
-        "standing_admin_targets": ["main"]
+        "standing_normal_targets": ["main"]
       }
     }
   ]
