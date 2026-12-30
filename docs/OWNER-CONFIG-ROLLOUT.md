@@ -21,7 +21,7 @@ allowlist `~/.claude/owner-merge-runner-allowlist.json`, backups `~/.claude/back
 - Operations: `add_repo` (a new local-first entry), `add_check` (a new same-named check; an existing check is never changed by it), `replace_check` (SPE-596: the only way to change one: same name, a local-first file, and only from the exact `old_argv` the change set was reviewed against; idempotent), `add_list_items`
   (`required_local_checks` in the allowlist, `not_covered` in local-first), `remove_list_item` (only `standing_admin_targets` or `pinned_paths`, and only one exact value, never a glob), `set_flag`
   (only allowlist `local_equivalent_ci: true`).
-- Refused: wildcard or malformed repositories, any entry carrying `standing_admin_targets`, `public_ok` or `controlled_*`, overwriting a different
+- Refused: wildcard or malformed repositories, an entry carrying `public_ok` or `controlled_*`, or `standing_admin_targets` that is not 1-3 unique exact refs on a new local-first entry (SPE-599: no glob, no `..`, never in the allowlist file), overwriting a different
   existing entry or check, unknown operations or keys, any string that looks like a secret.
 - The result is validated by the gate's own `load_local_first` and the runner's own `load_allowlist` + `repo_config` before anything is written.
   A file that is already as wanted keeps its exact bytes; `apply` with nothing to do writes nothing.
