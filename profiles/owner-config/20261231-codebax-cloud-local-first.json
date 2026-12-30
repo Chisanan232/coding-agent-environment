@@ -25,6 +25,7 @@
           "**/.npmrc",
           "tsconfig*.json",
           "**/tsconfig*.json",
+          "*.config.*",
           "**/*.config.*",
           ".nvmrc",
           "node_modules",
