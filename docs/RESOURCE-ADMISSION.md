@@ -218,6 +218,17 @@ inspections happen only when a reserve, claim or queue command runs, so a short 
 unresolved until an owner runs `release --label` / `queue release`. Callers of `run` and `claim` should release when their job
 ends.
 
+Runbook: a dead holder that blocks the queue (SPE-602). Symptom: `queue status` shows waiters QUEUED, nothing running, and `status --json`
+lists a holder (`budget.holders`) whose wrapper pid no longer exists, usually reported `workload-not-witnessed`. Verify, then release:
+1. `kill -0 <pid>` fails and `ps -p <pid>` prints nothing (the wrapper is gone, not a reused pid).
+2. No cargo, rustc, nextest, docker or other job of that label is still running (`ps aux | grep -E 'cargo|rustc|nextest'`, `docker ps`), and
+   the job's owner session says it finished. When in doubt keep the lane: work behind a gone wrapper is invisible here.
+3. `disk-admission.py release --label <label>`, then `disk-admission.py queue advance`; the waiters are granted in order (a waiter whose
+   own byte floor or lane budget still fails stays QUEUED, which is a normal resource wait). A claimed queue entry needs
+   `queue release --id qNNNNNN --confirm-ended` instead.
+Without this the SPE-591 reap frees an unwitnessed holder only once it is 4 hours past its own expiry. A faster certification (the
+launcher records an inspection at registration) is deliberately not built until this recurs with evidence.
+
 Known limits (not guaranteed):
 
 - Detached work is found only if it was seen while linked to the workload. Work that left the wrapper's process tree and group
