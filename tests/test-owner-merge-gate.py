@@ -1876,6 +1876,32 @@ class ReviewHardening(unittest.TestCase):
         self.assertEqual(omg.verify(lambda *a: self.fail("gh"), "Chisanan232/r", 7, "abc")["verdict"], "ERROR")
 
 
+class CanonicalFlags(unittest.TestCase):
+    """SPE-600: --ci-unavailable and --ci-exception are different paths with different records; neither stands in for the other."""
+
+    def test_ci_unavailable_never_uses_the_local_first_basis(self):
+        # an empty rollup, a posted OWNER-MERGE-LOCAL-CI record and a trust entry: only --ci-exception reads them
+        lf = LocalFirst()
+        fake = lf.fake()
+        verdict, reasons, facts = omg.evaluate(fake, "Chisanan232/r", 7, OWNERS, ci_unavailable=True,
+                                               local_first=omg.load_local_first(LF_CONFIG), now=NOW)
+        self.assertEqual(verdict, "REFUSE", reasons)
+        self.assertTrue(any(r.startswith("NO_CI_EVIDENCE") for r in reasons), reasons)
+        self.assertNotIn("ci_exception", facts)
+        verdict, reasons, facts = lf.evaluate(lf.fake())                                   # the same evidence under --ci-exception
+        self.assertEqual((verdict, reasons, facts["ci_exception"]), ("PASS", [], "local-first"))
+
+    def test_ci_exception_never_accepts_a_billing_record_for_failed_checks(self):
+        bc = BillingCI()
+        fake = bc.fake([bc.job("1", "t")], {"1": [bc.TEXT]})
+        verdict, reasons, _ = omg.evaluate(fake, "Chisanan232/r", 7, OWNERS, ci_exception=True,
+                                           local_first=omg.load_local_first(LF_CONFIG), now=NOW)
+        self.assertEqual(verdict, "REFUSE", reasons)
+        self.assertTrue(any(r.startswith("CI_FAILED") for r in reasons), reasons)
+        verdict, reasons, facts = omg.evaluate(bc.fake([bc.job("1", "t")], {"1": [bc.TEXT]}), "Chisanan232/r", 7, OWNERS, ci_unavailable=True)
+        self.assertEqual((verdict, facts["ci_exception"]), ("PASS", "billing"))           # the same evidence under --ci-unavailable
+
+
 class BillingCI(unittest.TestCase):
     """--ci-unavailable with cause=billing waives only Actions jobs that never ran a step (SPE-149)."""
 
