@@ -967,6 +967,28 @@ class StandingNormalLocalValidation(unittest.TestCase):
                 self.assertFalse(facts.get("standing_normal_merge", False))
                 self.assertNotIn("local_ci_digest", facts)
 
+    def test_a_repository_with_workflows_uses_the_plain_local_first_entry_without_standing_targets(self):
+        # SPE-604: standing_normal_targets serves a repository with NO workflows; with workflows and a skip directive the same record and
+        # review pass only when the entry carries no standing target (the plain local-first basis). The first half pins the refusal.
+        record = lf_record(repo=self.REPO)
+        entry = {k: v for k, v in LF_CONFIG["repos"]["Chisanan232/r"].items() if k != "standing_normal_targets"}
+        plain = omg.load_local_first({"schema": 1, "repos": {self.REPO: entry}})
+        for config, expect_pass in ((self.config(), False), (plain, True)):
+            with self.subTest(standing=expect_pass is False):
+                for evidence in self.evidence.iterdir():
+                    evidence.unlink()
+                fake = self.fake(record)
+                fake.message = "fix: apply reviewed change [skip actions]"
+                fake.workflows = ["ci.yml"]
+                verdict, reasons, facts = self.evaluate_normal(fake, config=config)
+                if expect_pass:
+                    self.assertEqual((verdict, reasons), ("PASS", []))
+                    self.assertEqual(facts["ci_exception"], "local-first")
+                    self.assertNotIn("standing_normal_merge", facts)
+                else:
+                    self.assertEqual(verdict, "REFUSE", reasons)
+                    self.assertTrue(any(r.startswith("NO_CI_EVIDENCE") for r in reasons), reasons)
+
     def test_exact_target_admin_membership_and_local_record_are_required(self):
         cases = [
             (self.fake(lf_record(repo=self.REPO), org_role="member active"), self.config(), "OWNER_NOT_ADMINISTERED_BY_VIEWER"),
