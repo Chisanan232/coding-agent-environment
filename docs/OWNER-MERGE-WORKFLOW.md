@@ -138,6 +138,20 @@ exception is a base listed in `standing_admin_targets`, where a run queued uncha
 `tests/test-owner-merge-gate.py` `CanonicalFlags` pins, for an entry with no standing targets, that `--ci-unavailable` ignores the
 local-first basis and that `--ci-exception` does not accept a billing record for failed checks.
 
+## A required check cancelled before it ran a step (SPE-603)
+
+The gate reports a completed `CANCELLED` required check as `CI_FAILED`, and that stays true: nothing is waived. On 2026-12-31 the
+`macos-15` check `native-resource-wire` of this repository concluded `CANCELLED` with zero steps on the first attempt for PRs #482,
+#483 and #485 (PR #482 needed a second rerun, #484 passed first time); every rerun that ran its steps passed. The agent may rerun
+such a check itself instead of waiting or asking:
+
+1. Confirm no step ran: `gh run view <run-id> --json jobs` shows the job `cancelled` and its `steps` list empty (zero steps ran,
+   the same evidence rule the billing waiver uses). A job with any executed step, failed or cancelled mid-run (a timeout, a hung step),
+   is a real failure: reproduce it, never rerun it into a pass.
+2. `gh run rerun <run-id> --failed`, then wait for the attempt to finish; the same exact head and its review stay valid.
+3. Run `owner-merge-gate.py check` again. Only a genuinely green required check, on the attempt that ran its steps, lets the merge
+   proceed. A repeated cancellation after several reruns is a runner-capacity problem to report, not a pass.
+
 ## Standing admin merge for an approved personal repository
 
 The owner may authorize standing CI substitution for a private repository they
