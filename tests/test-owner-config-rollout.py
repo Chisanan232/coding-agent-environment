@@ -244,9 +244,32 @@ class Refusals(Base):
         for repo in ("horonomy/*", "*/fornax-core", "horonomy", "../x/y", "a/b/c"):
             self.refused({"op": "add_repo", "file": "local_first", "repo": repo, "entry": {"checks": [self.CHK]}}, "OWNER/NAME")
 
-    def test_an_entry_can_never_carry_standing_admin_or_public_ok_or_controlled_paths(self):
-        for key, value in (("standing_admin_targets", ["main"]), ("public_ok", True), ("controlled_script_paths", ["x"])):
+    def test_an_entry_can_never_carry_public_ok_or_controlled_paths(self):
+        for key, value in (("public_ok", True), ("controlled_script_paths", ["x"])):
             self.refused({"op": "add_repo", "file": "local_first", "repo": "horonomy/new-repo", "entry": {"checks": [self.CHK], key: value}}, "entry keys")
+
+    def test_standing_normal_targets_must_be_few_exact_refs_by_the_gates_own_rules(self):
+        for bad in (["*"], ["release/*"], ["main", "main"], ["../main"], ["main/"], [], "main", ["a", "b", "c", "d"], ["a//b"], [""],
+                    ["a/.b"], ["main."], ["x.lock"], ["a/./b"], ["m" * 201]):
+            self.refused({"op": "add_repo", "file": "local_first", "repo": "horonomy/new-repo",
+                          "entry": {"checks": [self.CHK], "standing_normal_targets": bad}}, "standing_normal_targets")
+
+    def test_standing_admin_targets_are_never_accepted_and_normal_targets_never_in_the_allowlist(self):
+        self.refused({"op": "add_repo", "file": "local_first", "repo": "horonomy/new-repo",
+                      "entry": {"checks": [self.CHK], "standing_admin_targets": ["main"]}}, "entry keys")
+        self.refused({"op": "add_repo", "file": "allowlist", "repo": "horonomy/new-repo",
+                      "entry": {"checks": [self.CHK], "standing_normal_targets": ["main"]}}, "entry keys")
+
+    def test_exact_standing_normal_targets_are_accepted_and_loaded_by_the_gate(self):
+        op = {"op": "add_repo", "file": "local_first", "repo": "horonomy/new-repo",
+              "entry": {"checks": [self.CHK], "max_age_hours": 24, "standing_normal_targets": ["main", "release/1.0"]}}
+        rc, out, err = self.run_cmd("plan", self.changes(op))
+        self.assertEqual(rc, 0, (out, err))
+        self.assertIn('"standing_normal_targets": ["main", "release/1.0"]', out)
+        gate = ocr.load_module("owner_merge_gate_loader_check", "owner-merge-gate.py")
+        loaded = gate.load_local_first({"schema": 1, "repos": {"horonomy/new-repo": op["entry"]}})
+        self.assertEqual(loaded["horonomy/new-repo"]["standing_normal_targets"], ("main", "release/1.0"))
+        self.assertNotIn("standing_admin_targets", loaded["horonomy/new-repo"])
 
     def test_only_the_narrow_operations_are_accepted(self):
         self.refused({"op": "remove_list_item", "file": "local_first_es", "repo": "Chisanan232/engineering-supervisor", "key": "not_covered",
@@ -434,6 +457,52 @@ class BundleTwo(Base):
         rc, out, _ = self.run_cmd("files", path)
         self.assertEqual(rc, 0)
         self.assertNotIn("PRIVATE-RULE-CONTENT", out)
+
+
+CODEBAX_SET = ROOT / "profiles/owner-config/20261231-codebax-cloud-local-first.json"
+CODEBAX = "Lightning-Dust-Mite/codebax-in-browser-cloud"
+
+
+class CodebaxCloud(Base):
+    """SPE-599: one new local-first entry, standing admin on main only, applied and rolled back in one step."""
+
+    def test_the_entry_is_added_with_main_as_the_only_standing_target_and_rolls_back(self):
+        before = self.snapshot()
+        rc, out, err = self.run_cmd("plan", str(CODEBAX_SET))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.snapshot(), before)                                    # plan writes nothing
+        rc, out, err = self.run_cmd("apply", str(CODEBAX_SET), *self.locks(out))
+        self.assertEqual(rc, 0, err)
+        entry = json.loads((self.local / "local-first-ci.json").read_text())["repos"][CODEBAX]
+        self.assertEqual(entry["standing_normal_targets"], ["main"])
+        self.assertNotIn("standing_admin_targets", entry)
+        self.assertEqual([c["name"] for c in entry["checks"]], ["node-major-24", "typecheck", "test"])
+        self.assertIn(".github/workflows/**", entry["pinned_paths"])
+        self.assertTrue(any("independent review must read" in n for n in entry["not_covered"]))
+        self.assertNotIn("public_ok", entry)
+        self.assertEqual(self.run_cmd("verify", str(CODEBAX_SET))[0], 0)
+        applied = self.snapshot()
+        self.run_cmd("apply", str(CODEBAX_SET), *self.locks(out))                 # a second apply changes nothing
+        self.assertEqual(self.snapshot(), applied)
+        receipt = next(self.backup.glob("owner-config.receipt.*.json"))
+        self.assertEqual(self.run_cmd("rollback", None, "--receipt", str(receipt))[0], 0)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_pinned_paths_match_root_and_nested_build_files_with_the_gates_own_matcher(self):
+        gate = ocr.load_module("owner_merge_gate_pins", "owner-merge-gate.py")
+        pins = json.loads(CODEBAX_SET.read_text())["ops"][0]["entry"]["pinned_paths"]
+        for path in ("tsconfig.json", "tsconfig.base.json", "package.json", "package-lock.json", "npm-shrinkwrap.json", ".npmrc",
+                     ".github/workflows/ci.yml", "packages/core/package.json", "packages/core/tsconfig.json",
+                     "packages/core/package-lock.json", "packages/core/npm-shrinkwrap.json", "packages/core/.npmrc",
+                     "node_modules/typescript/lib/tsc.js", "packages/core/node_modules/.bin/tsc", "node_modules", "packages/core/node_modules",
+                     "vitest.config.ts", "packages/core/eslint.config.js", ".nvmrc"):
+            self.assertTrue(gate._matches_any(path, pins), path)
+        self.assertFalse(gate._matches_any("packages/core/src/proofKey.ts", pins))
+
+    def test_the_profile_touches_only_the_local_first_file_and_the_one_repo(self):
+        ops = json.loads(CODEBAX_SET.read_text())["ops"]
+        self.assertEqual([(o["op"], o["file"], o["repo"]) for o in ops], [("add_repo", "local_first", CODEBAX)])
+        self.assertIsNone(ocr.SECRETISH.search(json.dumps(ops)))
 
 
 if __name__ == "__main__":
