@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "decision": "FOUNDER-20261228-MERGE-GATE-REFORM (fix trust enrollment); Command Center request for PeekFinch infra PR #68",
+  "ops": [
+    {
+      "op": "add_repo",
+      "file": "local_first",
+      "repo": "Lightning-Dust-Mite/agentic-preview-infra",
+      "entry": {
+        "checks": [
+          {"name": "check", "argv": ["bash", "scripts/check.sh"]},
+          {"name": "unittest", "argv": ["python3", "-B", "-m", "unittest", "discover", "-s", "tests"]}
+        ],
+        "max_age_hours": 24,
+        "pinned_paths": [
+          ".github/workflows/**",
+          "scripts/**",
+          "*.tf",
+          "**/*.tf",
+          ".terraform.lock.hcl",
+          "**/.terraform.lock.hcl",
+          "*.tf.json",
+          "**/*.tf.json",
+          "*.tfvars",
+          "**/*.tfvars",
+          "*.tfvars.json",
+          "**/*.tfvars.json",
+          "*.tftest.hcl",
+          "**/*.tftest.hcl",
+          "*.tftest.json",
+          "**/*.tftest.json",
+          "unittest.py",
+          "unittest/**",
+          "tests/__init__.py",
+          "studio.projects",
+          "studio.inventory",
+          "**/*.tftest.hcl.in",
+          "tests/fixture.*",
+          "versions.tf"
+        ],
+        "not_covered": [
+          "hosted job 'validate' on a disposable self-hosted Linux runner: it downloads and checks terraform 1.17.3; locally the installed terraform (1.16.0 at enrollment) runs fmt, init -backend=false, validate and terraform test",
+          "terraform init downloads providers; the local check needs the lockfile-pinned provider packages available and does not prove the registry is reachable from the hosted runner",
+          "Python test files (tests/test_*.py, tests/*.test.mjs) are not pinned: a PR can change what the tests assert, so the exact-head independent review must read any diff touching them and may not rely on the exit code; this includes a module in tests/ or the repository root that shadows a standard-library name (the unittest check has the working directory on sys.path, exactly as scripts/check.sh does, because the tests import scripts, executor and tests; only unittest.py, unittest/ and tests/__init__.py are pinned)",
+          "executor/** and acceptance/** (the code under test) and the root studio.projects and studio.inventory data files that terraform validate reads are not pinned: a change there is a normal reviewed code or data change, not a change to what the check runs",
+          "scripts/check.sh already ends with the unittest discovery; the separate unittest check records its own result and count"
+        ],
+        "standing_normal_targets": ["main"]
+      }
+    }
+  ]
+}
