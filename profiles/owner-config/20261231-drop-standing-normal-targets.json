@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "decision": "SPE-604: standing_normal_targets is wrong for a repository that has workflows (the gate's normal-merge standing path needs none and the plain local-first path excludes it); drop it from the two entries enrolled by SPE-599 and SPE-601",
+  "ops": [
+    {
+      "op": "remove_list_item",
+      "file": "local_first",
+      "repo": "Lightning-Dust-Mite/codebax-in-browser-cloud",
+      "key": "standing_normal_targets",
+      "value": "main"
+    },
+    {
+      "op": "remove_list_item",
+      "file": "local_first",
+      "repo": "Lightning-Dust-Mite/agentic-preview-infra",
+      "key": "standing_normal_targets",
+      "value": "main"
+    }
+  ]
+}
