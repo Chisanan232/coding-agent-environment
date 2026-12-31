@@ -522,6 +522,7 @@ class InfraLocalFirst(Base):
         entry = json.loads((self.local / "local-first-ci.json").read_text())["repos"][INFRA]
         self.assertEqual([c["name"] for c in entry["checks"]], ["check", "unittest"])
         self.assertEqual(entry["checks"][0]["argv"], ["bash", "scripts/check.sh"])
+        self.assertEqual(entry["checks"][1]["argv"][:3], ["python3", "-P", "-B"])      # the working directory is never on sys.path
         self.assertEqual(entry["standing_normal_targets"], ["main"])
         self.assertNotIn("standing_admin_targets", entry)
         self.assertTrue(any("must read any diff" in n for n in entry["not_covered"]))
@@ -535,7 +536,9 @@ class InfraLocalFirst(Base):
         pins = json.loads(INFRA_SET.read_text())["ops"][0]["entry"]["pinned_paths"]
         for path in ("scripts/check.sh", ".github/workflows/check.yml", "main.tf", "modules/x/main.tf", "versions.tf", ".terraform.lock.hcl",
                      "tests/closed.tftest.hcl", "tests/stage-device.tftest.hcl", "tests/assigned-delivery.tftest.hcl.in",
-                     "tests/fixture.inventory", "tests/fixture.projects"):
+                     "tests/fixture.inventory", "tests/fixture.projects",
+                     "main_override.tf.json", "modules/x/main.tf.json", "terraform.tfvars", "x.auto.tfvars.json", "tests/a.tftest.json",
+                     "unittest.py", "unittest/__init__.py", "tests/__init__.py"):
             self.assertTrue(gate._matches_any(path, pins), path)
         for path in ("tests/test_studio.py", "tests/github.test.mjs", "README.md"):     # PR #68 changes tests/test_studio.py only
             self.assertFalse(gate._matches_any(path, pins), path)
