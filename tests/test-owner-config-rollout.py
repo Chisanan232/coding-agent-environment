@@ -475,7 +475,7 @@ class CodebaxCloud(Base):
         rc, out, err = self.run_cmd("apply", str(CODEBAX_SET), *self.locks(out))
         self.assertEqual(rc, 0, err)
         entry = json.loads((self.local / "local-first-ci.json").read_text())["repos"][CODEBAX]
-        self.assertEqual(entry["standing_normal_targets"], ["main"])
+        self.assertNotIn("standing_normal_targets", entry)       # SPE-604: the repository has workflows, so the plain local-first path applies
         self.assertNotIn("standing_admin_targets", entry)
         self.assertEqual([c["name"] for c in entry["checks"]], ["node-major-24", "typecheck", "test"])
         self.assertIn(".github/workflows/**", entry["pinned_paths"])
@@ -524,7 +524,7 @@ class InfraLocalFirst(Base):
         self.assertEqual([c["name"] for c in entry["checks"]], ["check", "unittest"])
         self.assertEqual(entry["checks"][0]["argv"], ["bash", "scripts/check.sh"])
         self.assertEqual(entry["checks"][1]["argv"], ["python3", "-B", "-m", "unittest", "discover", "-s", "tests"])   # exactly check.sh's last line
-        self.assertEqual(entry["standing_normal_targets"], ["main"])
+        self.assertNotIn("standing_normal_targets", entry)       # SPE-604
         self.assertNotIn("standing_admin_targets", entry)
         self.assertTrue(any("must read any diff" in n for n in entry["not_covered"]))
         self.assertEqual(self.run_cmd("verify", str(INFRA_SET))[0], 0)
@@ -560,6 +560,51 @@ class InfraLocalFirst(Base):
         ops = json.loads(INFRA_SET.read_text())["ops"]
         self.assertEqual([(o["op"], o["file"], o["repo"]) for o in ops], [("add_repo", "local_first", INFRA)])
         self.assertIsNone(ocr.SECRETISH.search(json.dumps(ops)))
+
+
+DROP_SET = ROOT / "profiles/owner-config/20261231-drop-standing-normal-targets.json"
+
+
+class DropStandingNormal(Base):
+    """SPE-604: the two enrolled entries lose standing_normal_targets (wrong for a repository that has workflows); nothing else changes."""
+
+    def setUp(self):
+        super().setUp()
+        doc = local_first()
+        for repo, shipped in ((CODEBAX, CODEBAX_SET), (INFRA, INFRA_SET)):
+            entry = json.loads(shipped.read_text())["ops"][0]["entry"]
+            doc["repos"][repo] = dict(entry, standing_normal_targets=["main"])
+        self.put(self.local / "local-first-ci.json", doc)
+
+    def test_the_migration_removes_only_that_key_and_rolls_back(self):
+        before = self.snapshot()
+        rc, out, err = self.run_cmd("plan", str(DROP_SET))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.snapshot(), before)
+        rc, out, err = self.run_cmd("apply", str(DROP_SET), *self.locks(out))
+        self.assertEqual(rc, 0, err)
+        repos = json.loads((self.local / "local-first-ci.json").read_text())["repos"]
+        for repo, shipped in ((CODEBAX, CODEBAX_SET), (INFRA, INFRA_SET)):
+            self.assertEqual(repos[repo], json.loads(shipped.read_text())["ops"][0]["entry"])     # exactly the corrected profile entry
+        self.assertEqual(self.run_cmd("verify", str(DROP_SET))[0], 0)
+        self.assertEqual(self.run_cmd("verify", str(CODEBAX_SET))[0], 0)
+        self.assertEqual(self.run_cmd("verify", str(INFRA_SET))[0], 0)
+        receipt = next(self.backup.glob("owner-config.receipt.*.json"))
+        self.assertEqual(self.run_cmd("rollback", None, "--receipt", str(receipt))[0], 0)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_only_one_exact_value_of_the_two_named_keys_can_be_removed(self):
+        ops = json.loads(DROP_SET.read_text())["ops"]
+        self.assertEqual({(o["op"], o["file"], o["key"], o["value"]) for o in ops}, {("remove_list_item", "local_first", "standing_normal_targets", "main")})
+        self.assertEqual({o["repo"] for o in ops}, {CODEBAX, INFRA})
+        before = self.snapshot()
+        rc, _, err = self.run_cmd("plan", self.changes({"op": "remove_list_item", "file": "local_first", "repo": INFRA,
+                                                        "key": "standing_normal_targets", "value": "ma*"}))
+        self.assertEqual(rc, 2)
+        rc, _, err = self.run_cmd("plan", self.changes({"op": "remove_list_item", "file": "allowlist", "repo": "horonomy/fornax-core",
+                                                        "key": "standing_normal_targets", "value": "main"}))
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.snapshot(), before)
 
 
 if __name__ == "__main__":
