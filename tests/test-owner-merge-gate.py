@@ -2000,16 +2000,17 @@ class BillingCI(unittest.TestCase):
         v, reasons, _ = run(self.fake([self.job("1", "t")], {"1": [self.TEXT]}, record="no record"))
         self.assertTrue(any(r.startswith("CI_FAILED") for r in reasons), reasons)
         self.assertFalse(any(r.startswith("CI_UNAVAILABLE_RECORD_MISSING") for r in reasons), reasons)
-        # a record of another cause is not the billing record and keeps the old behaviour
+        # a record of another cause keeps the old behaviour
         rec = f"OWNER-MERGE-CI-UNAVAILABLE head={HEAD} cause=quota local_equivalent=PASS"
         v, reasons, _ = run(self.fake([self.job("1", "t")], {"1": [self.TEXT]}, record=rec), ci_unavailable=True)
         self.assertEqual(v, "REFUSE")
         self.assertTrue(any(r.startswith("CI_FAILED") for r in reasons), reasons)
         self.assertFalse(any(r.startswith("CI_UNAVAILABLE_RECORD_MISSING") for r in reasons), reasons)
-        # a billing record for another head is no record for this one: the missing-record reason applies
+        # any CI-UNAVAILABLE comment, even for another head or with another result, keeps the old reason: only a wholly absent record is "missing"
         rec = f"OWNER-MERGE-CI-UNAVAILABLE head={'b' * 40} cause=billing local_equivalent=PASS"
         v, reasons, _ = run(self.fake([self.job("1", "t")], {"1": [self.TEXT]}, record=rec), ci_unavailable=True)
-        self.assertTrue(any(r.startswith("CI_UNAVAILABLE_RECORD_MISSING") for r in reasons), reasons)
+        self.assertTrue(any(r.startswith("CI_FAILED") for r in reasons), reasons)
+        self.assertFalse(any(r.startswith("CI_UNAVAILABLE_RECORD_MISSING") for r in reasons), reasons)
 
     def test_unstable_merge_state_is_explained_only_by_a_fully_waived_billing_failure(self):
         v, reasons, facts = self.verdict([self.job("1", "t"), self.job("2", "lint", "SUCCESS")], {"1": [self.TEXT]}, mergeStateStatus="UNSTABLE")
