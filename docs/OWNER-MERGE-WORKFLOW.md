@@ -145,8 +145,9 @@ The gate reports a completed `CANCELLED` required check as `CI_FAILED`, and that
 #483 and #485 (PR #482 needed a second rerun, #484 passed first time); every rerun that ran its steps passed. The agent may rerun
 such a check itself instead of waiting or asking:
 
-1. Confirm no step ran or failed: `gh run view <run-id> --json jobs` shows the job `cancelled` and no step with conclusion
-   `failure` (a job whose step failed is a real failure: reproduce and fix it, never rerun it into a pass).
+1. Confirm no step ran: `gh run view <run-id> --json jobs` shows the job `cancelled` and its `steps` list empty (zero steps ran,
+   the same evidence rule the billing waiver uses). A job with any executed step, failed or cancelled mid-run (a timeout, a hung step),
+   is a real failure: reproduce it, never rerun it into a pass.
 2. `gh run rerun <run-id> --failed`, then wait for the attempt to finish; the same exact head and its review stay valid.
 3. Run `owner-merge-gate.py check` again. Only a genuinely green required check, on the attempt that ran its steps, lets the merge
    proceed. A repeated cancellation after several reruns is a runner-capacity problem to report, not a pass.
