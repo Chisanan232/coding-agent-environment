@@ -505,5 +505,46 @@ class CodebaxCloud(Base):
         self.assertIsNone(ocr.SECRETISH.search(json.dumps(ops)))
 
 
+INFRA_SET = ROOT / "profiles/owner-config/20261231-infra-local-first.json"
+INFRA = "Lightning-Dust-Mite/agentic-preview-infra"
+
+
+class InfraLocalFirst(Base):
+    """SPE-601: one new local-first entry for the PeekFinch infrastructure repository, normal-merge standing target main only."""
+
+    def test_the_entry_is_added_with_two_checks_and_main_only_and_rolls_back(self):
+        before = self.snapshot()
+        rc, out, err = self.run_cmd("plan", str(INFRA_SET))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.snapshot(), before)
+        rc, out, err = self.run_cmd("apply", str(INFRA_SET), *self.locks(out))
+        self.assertEqual(rc, 0, err)
+        entry = json.loads((self.local / "local-first-ci.json").read_text())["repos"][INFRA]
+        self.assertEqual([c["name"] for c in entry["checks"]], ["check", "unittest"])
+        self.assertEqual(entry["checks"][0]["argv"], ["bash", "scripts/check.sh"])
+        self.assertEqual(entry["standing_normal_targets"], ["main"])
+        self.assertNotIn("standing_admin_targets", entry)
+        self.assertTrue(any("must read any diff" in n for n in entry["not_covered"]))
+        self.assertEqual(self.run_cmd("verify", str(INFRA_SET))[0], 0)
+        receipt = next(self.backup.glob("owner-config.receipt.*.json"))
+        self.assertEqual(self.run_cmd("rollback", None, "--receipt", str(receipt))[0], 0)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_what_the_check_runs_is_pinned_but_a_test_only_pull_request_is_not(self):
+        gate = ocr.load_module("owner_merge_gate_infra_pins", "owner-merge-gate.py")
+        pins = json.loads(INFRA_SET.read_text())["ops"][0]["entry"]["pinned_paths"]
+        for path in ("scripts/check.sh", ".github/workflows/check.yml", "main.tf", "modules/x/main.tf", "versions.tf", ".terraform.lock.hcl",
+                     "tests/closed.tftest.hcl", "tests/stage-device.tftest.hcl", "tests/assigned-delivery.tftest.hcl.in",
+                     "tests/fixture.inventory", "tests/fixture.projects"):
+            self.assertTrue(gate._matches_any(path, pins), path)
+        for path in ("tests/test_studio.py", "tests/github.test.mjs", "README.md"):     # PR #68 changes tests/test_studio.py only
+            self.assertFalse(gate._matches_any(path, pins), path)
+
+    def test_the_profile_touches_only_the_local_first_file_and_the_one_repo(self):
+        ops = json.loads(INFRA_SET.read_text())["ops"]
+        self.assertEqual([(o["op"], o["file"], o["repo"]) for o in ops], [("add_repo", "local_first", INFRA)])
+        self.assertIsNone(ocr.SECRETISH.search(json.dumps(ops)))
+
+
 if __name__ == "__main__":
     unittest.main()
