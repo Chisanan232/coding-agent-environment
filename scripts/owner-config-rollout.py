@@ -33,7 +33,7 @@ FILE_NAMES = {"local_first": "local-first-ci.json", "local_first_es": "local-fir
 ENTRY_KEYS = {"checks", "env", "max_age_hours", "pinned_paths", "not_covered", "standing_normal_targets"}   # no standing_admin_targets, no public_ok, no controlled_*
 MAX_STANDING_TARGETS = 3
 ADD_LIST_KEYS = {"allowlist": {"required_local_checks"}, "local_first": {"not_covered"}, "local_first_es": {"not_covered"}}
-REMOVE_LIST_KEYS = {"standing_admin_targets", "pinned_paths"}   # only as one exact value, from a local-first entry
+REMOVE_LIST_KEYS = {"standing_admin_targets", "standing_normal_targets", "pinned_paths"}   # only as one exact value, from a local-first entry
 REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*")
 SECRETISH = re.compile(r"(ghp_|gho_|github_pat_|AKIA[0-9A-Z]{8}|-----BEGIN|sk-[A-Za-z0-9]{16}|xox[baprs]-|(?i:(password|passwd|secret|token|apikey|api_key)\s*[=:]\s*\S))")
 
