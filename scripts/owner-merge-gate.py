@@ -1842,12 +1842,18 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
                if c.get("status") not in (None, "COMPLETED") or (c.get("state") or "").upper() in ("PENDING", "EXPECTED")]
     waived = None
     standing_billing_waived = None
+    record_missing = False
     if failed and ci_unavailable and not standing_admin_eligible and not standing_normal_eligible:
         recs = [m for t in texts for m in CI_RE.findall(t) if m[0] == head and m[2] == "PASS"]
         if recs and recs[-1][1] == "billing":  # quota and outage keep the old behaviour: a failed check still refuses
             waived, why = billing_waiver(run, repo, head, checks)
             if waived is None:
                 facts["ci_unavailable_refused"] = why[:10]
+        elif not any(CI_RE.search(t) for t in texts):
+            # SPE-606: wording only. The verdict is REFUSE either way; when no CI-UNAVAILABLE comment exists at all and every failed job
+            # would qualify, say the record is missing instead of presenting billing-blocked jobs as an executed failure. Anything else keeps CI_FAILED.
+            would_waive, _ = billing_waiver(run, repo, head, checks)
+            record_missing = would_waive is not None
     if failed and standing_admin_eligible:
         standing_billing_waived, why = billing_waiver(run, repo, head, checks)
         if standing_billing_waived is None:
@@ -1856,7 +1862,10 @@ def evaluate(run, repo, pr, owners, ci_unavailable=False, bots=None, version_pol
         standing_billing_waived, why = billing_waiver(run, repo, head, checks)
         if standing_billing_waived is None:
             facts["standing_normal_billing_refused"] = why[:10]
-    if failed and waived is None and standing_billing_waived is None:
+    if failed and waived is None and standing_billing_waived is None and record_missing:
+        reasons.append(f"CI_UNAVAILABLE_RECORD_MISSING: {sorted(set(failed))[:5]} never ran a step (GitHub billing annotation), but this head has "
+                       "no OWNER-MERGE-CI-UNAVAILABLE cause=billing local_equivalent=PASS comment; post it after the local-equivalent run passes")
+    elif failed and waived is None and standing_billing_waived is None:
         reasons.append(f"CI_FAILED: {sorted(set(failed))[:5]}")
     elif pending:
         now_value = time.time() if now is None else now
@@ -2354,6 +2363,7 @@ REASON_TABLE = {
     "OWNER_NOT_ADMINISTERED_BY_VIEWER": (DENY, "none", "GITHUB_MERGE_ELIGIBILITY"),
     "OWNER_IDENTITY_NOT_VERIFIED": (DENY, "none", "GITHUB_MERGE_ELIGIBILITY"),
     "CI_FAILED": (DENY, "author_fixes_ci", "ENGINEERING_GATE"),  # a genuinely failed check is not waivable here; remediate
+    "CI_UNAVAILABLE_RECORD_MISSING": (ASK, "agent_posts_ci_unavailable_record", "ENGINEERING_GATE"),
     "DRAFT": (ASK, "author_marks_ready", "GITHUB_MERGE_ELIGIBILITY"), "CONFLICTS": (ASK, "author_resolves_conflicts", "GITHUB_MERGE_ELIGIBILITY"),
     "STALE_BRANCH": (ASK, "agent_revalidates", "GITHUB_MERGE_ELIGIBILITY"),
     "MERGE_STATE_NOT_CLEAN": (ASK, "agent_revalidates", "GITHUB_MERGE_ELIGIBILITY"),

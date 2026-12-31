@@ -1968,6 +1968,50 @@ class BillingCI(unittest.TestCase):
         self.assertEqual(facts["ci_unavailable_checks"][0]["conclusion"], "FAILURE")
         self.assertTrue(facts["ci_verdict"].startswith("NOT_A_CI_PASS"))
 
+    def test_missing_ci_unavailable_record_is_named_not_reported_as_an_executed_failure(self):
+        # SPE-606: every failed job qualifies for the waiver but the CI-UNAVAILABLE comment is absent. Still a refusal,
+        # but the reason says what is missing instead of calling billing-blocked jobs a CI failure.
+        v, reasons, facts = run(self.fake([self.job("1", "t"), self.job("2", "u")], {"1": [self.TEXT], "2": [self.TEXT]},
+                                          record="no record"), ci_unavailable=True)
+        self.assertEqual(v, "REFUSE")
+        self.assertTrue(any(r.startswith("CI_UNAVAILABLE_RECORD_MISSING") for r in reasons), reasons)
+        self.assertFalse(any(r.startswith("CI_FAILED") for r in reasons), reasons)
+        self.assertNotIn("ci_exception", facts)
+        self.assertEqual(omg.REASON_TABLE["CI_UNAVAILABLE_RECORD_MISSING"][:2], (omg.ASK, "agent_posts_ci_unavailable_record"))
+
+    def test_missing_record_keeps_ci_failed_unless_every_failed_job_qualifies(self):
+        # a job that ran a step is a real failure: no new reason, the old one stays
+        v, reasons, _ = run(self.fake([self.job("1", "t")], {"1": ["Process completed with exit code 1."]},
+                                      steps={"1": [{"conclusion": "failure"}]}, record="no record"), ci_unavailable=True)
+        self.assertEqual(v, "REFUSE")
+        self.assertTrue(any(r.startswith("CI_FAILED") for r in reasons), reasons)
+        self.assertFalse(any(r.startswith("CI_UNAVAILABLE_RECORD_MISSING") for r in reasons), reasons)
+        # one qualifying job next to one real failure: still CI_FAILED
+        v, reasons, _ = run(self.fake([self.job("1", "t"), self.job("2", "u")], {"1": [self.TEXT], "2": ["boom"]},
+                                      record="no record"), ci_unavailable=True)
+        self.assertTrue(any(r.startswith("CI_FAILED") for r in reasons), reasons)
+        self.assertFalse(any(r.startswith("CI_UNAVAILABLE_RECORD_MISSING") for r in reasons), reasons)
+        # unreadable evidence fails closed to the old reason
+        v, reasons, _ = run(self.fake([self.job("1", "t")], {"1": [self.TEXT]}, record="no record", errors=("1",)), ci_unavailable=True)
+        self.assertTrue(any(r.startswith("CI_FAILED") for r in reasons), reasons)
+
+    def test_missing_record_reason_needs_the_ci_unavailable_flag_and_ignores_other_causes(self):
+        # without --ci-unavailable nothing changes
+        v, reasons, _ = run(self.fake([self.job("1", "t")], {"1": [self.TEXT]}, record="no record"))
+        self.assertTrue(any(r.startswith("CI_FAILED") for r in reasons), reasons)
+        self.assertFalse(any(r.startswith("CI_UNAVAILABLE_RECORD_MISSING") for r in reasons), reasons)
+        # a record of another cause keeps the old behaviour
+        rec = f"OWNER-MERGE-CI-UNAVAILABLE head={HEAD} cause=quota local_equivalent=PASS"
+        v, reasons, _ = run(self.fake([self.job("1", "t")], {"1": [self.TEXT]}, record=rec), ci_unavailable=True)
+        self.assertEqual(v, "REFUSE")
+        self.assertTrue(any(r.startswith("CI_FAILED") for r in reasons), reasons)
+        self.assertFalse(any(r.startswith("CI_UNAVAILABLE_RECORD_MISSING") for r in reasons), reasons)
+        # any CI-UNAVAILABLE comment, even for another head or with another result, keeps the old reason: only a wholly absent record is "missing"
+        rec = f"OWNER-MERGE-CI-UNAVAILABLE head={'b' * 40} cause=billing local_equivalent=PASS"
+        v, reasons, _ = run(self.fake([self.job("1", "t")], {"1": [self.TEXT]}, record=rec), ci_unavailable=True)
+        self.assertTrue(any(r.startswith("CI_FAILED") for r in reasons), reasons)
+        self.assertFalse(any(r.startswith("CI_UNAVAILABLE_RECORD_MISSING") for r in reasons), reasons)
+
     def test_unstable_merge_state_is_explained_only_by_a_fully_waived_billing_failure(self):
         v, reasons, facts = self.verdict([self.job("1", "t"), self.job("2", "lint", "SUCCESS")], {"1": [self.TEXT]}, mergeStateStatus="UNSTABLE")
         self.assertEqual((v, reasons), ("PASS", []))
