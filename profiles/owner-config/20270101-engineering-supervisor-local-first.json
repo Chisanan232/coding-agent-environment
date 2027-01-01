@@ -88,7 +88,19 @@
           "mypy.ini",
           ".mypy.ini",
           "sitecustomize.py",
-          "usercustomize.py"
+          "usercustomize.py",
+          "*/sitecustomize.py",
+          "*/usercustomize.py",
+          "sitecustomize/*",
+          "*/sitecustomize/*",
+          "usercustomize/*",
+          "*/usercustomize/*",
+          "pytest.toml",
+          ".pytest.toml",
+          ".pytest.ini",
+          "*/pyproject.toml",
+          "*/ruff.toml",
+          "*/mypy.ini"
         ],
         "not_covered": [
           "Live Claude, ZeroClaw and Telegram acceptance requires separate evidence",
