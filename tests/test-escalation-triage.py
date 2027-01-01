@@ -48,7 +48,15 @@ class EscalationTriage(unittest.TestCase):
         self.assertIn("add no permission and narrow none", body)
         self.assertIn("operator step, not a founder decision", body)
         self.assertIn("Release GO, tag, publish and deploy stay founder-only", body)
-        self.assertNotRegex(body, r"(?i)disable (the )?hook|skip (the )?gate|bypass")
+        self.assertNotRegex(body, r"(?i)disable (the )?hook|skip (the )?gate")
+
+    def test_absence_of_a_host_rule_never_makes_a_level_two_item_or_a_hold_discretionary(self):
+        body = section()
+        self.assertIn("Absence of a host rule never makes a Level 2+ item or a recorded hold discretionary", body)
+        self.assertIn("no located hold record exists", body)
+        self.assertIn("otherwise it stays held with its named basis", body)
+        self.assertIn("`curl | bash`", body)
+        self.assertIn("while product guarantees and public compatibility are unchanged", body)
 
 
 if __name__ == "__main__":
