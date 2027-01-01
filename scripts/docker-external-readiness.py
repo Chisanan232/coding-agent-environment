@@ -34,6 +34,7 @@ MEASURE_MAX = 256 * 1024 * 1024
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_SETTINGS = os.path.expanduser('~/Library/Group Containers/group.com.docker/settings-store.json')
 DEFAULT_DATA_FOLDER = os.path.expanduser('~/Library/Containers/com.docker.docker/Data/vms/0/data')
+INTERNAL_PATH = os.path.expanduser('~')   # the internal data volume; never derived from Docker.raw, which may already be on the external one
 BLOCKING_STATES = ('CLAIMED', 'GRANTED')
 _LOAD = object()
 
@@ -86,7 +87,8 @@ def default_probes():
 
 
 def _under(path, root):
-    path, root = os.path.realpath(path), os.path.realpath(root)
+    """Case-insensitive (macOS volumes usually are; matching too much only makes the guard refuse, never fail open)."""
+    path, root = os.path.realpath(path).casefold(), os.path.realpath(root).casefold()
     return path == root or path.startswith(root.rstrip('/') + '/')
 
 
@@ -200,24 +202,36 @@ def check_saving(raw, measurements):
     return _step('PASS' if measured else 'NOT_MEASURED', '' if measured else 'the per-job fall has insufficient evidence; judge by host free space', **out)
 
 
+def _identity_step(enrol, probes):
+    ok, why = volume_identity(enrol, probes)
+    return _step('PASS' if ok else 'FAIL', why)
+
+
+def _guarded(fn, status='NOT_RUN'):
+    """A probe that raises is a structured `status` step (NOT_RUN by default), never a traceback."""
+    try:
+        return fn()
+    except Exception as exc:   # noqa: BLE001 - any probe failure must be reported, not crash the report
+        return _step(status, 'probe-error: %s' % exc.__class__.__name__)
+
+
 def run_check(enrol, raw, probes, floor=None, internal_path=None, manifest_out=None):
     floor = default_floor() if floor is None else floor
-    internal_path = internal_path or os.path.dirname(raw)
+    internal_path = internal_path or INTERNAL_PATH
     checks = {}
     if enrol is None:
         checks['identity'] = _step('FAIL', 'no-enrolment: no usable external enrolment')
         checks['capacity'] = _step('FAIL', 'no-enrolment')
     else:
-        ok, why = volume_identity(enrol, probes)
-        checks['identity'] = _step('PASS' if ok else 'FAIL', why)
-        checks['capacity'] = check_capacity(enrol, raw, probes, floor, internal_path)
-    checks['integrity'] = check_integrity(raw)
-    cap = capture_manifest(probes['docker'])
+        checks['identity'] = _guarded(lambda: _identity_step(enrol, probes))
+        checks['capacity'] = _guarded(lambda: check_capacity(enrol, raw, probes, floor, internal_path))
+    checks['integrity'] = _guarded(lambda: check_integrity(raw))
+    cap = _guarded(lambda: capture_manifest(probes['docker']))
     if cap['status'] == 'PASS' and manifest_out:
         _write_json(manifest_out, cap['manifest'])
     checks['manifest'] = _step(cap['status'], cap['reason'], written=manifest_out if cap['status'] == 'PASS' and manifest_out else None)
-    checks['quiet_window'] = check_quiet_window(probes['queue']())
-    checks['saving'] = check_saving(raw, probes['measurements']())
+    checks['quiet_window'] = _guarded(lambda: check_quiet_window(probes['queue']()))
+    checks['saving'] = _guarded(lambda: check_saving(raw, probes['measurements']()), 'NOT_MEASURED')
     statuses = [c['status'] for c in checks.values()]
     return {'verdict': 'FAIL' if 'FAIL' in statuses else 'INCOMPLETE' if 'NOT_RUN' in statuses else 'PASS', 'checks': checks}
 
@@ -239,7 +253,14 @@ def _data_folder(settings_path):
         return None, None
     except (OSError, ValueError, AttributeError):
         return None, 'settings-unreadable: %s could not be parsed' % settings_path
-    return (folder, None) if isinstance(folder, str) and folder else (None, None)
+    if folder is None:
+        return None, None
+    if not isinstance(folder, str) or not folder:
+        return None, 'settings-invalid: DataFolder is not a non-empty path'
+    folder = os.path.expanduser(folder)
+    if not os.path.isabs(folder):
+        return None, 'settings-invalid: DataFolder %r is relative (not resolved against the working directory)' % folder
+    return folder, None
 
 
 def docker_volume_ok(settings_path=None, enrolment=_LOAD, probes=None):
@@ -250,7 +271,13 @@ def docker_volume_ok(settings_path=None, enrolment=_LOAD, probes=None):
         return False, why
     if enrolment is _LOAD:
         enrolment, _ = load_enrolment()
-    if folder is None or enrolment is None or not _under(folder, enrolment['mount']):
+    if folder is None:
+        return True, 'docker data folder is the default internal location'
+    if enrolment is None:
+        if os.path.realpath(folder).casefold().startswith('/volumes/'):
+            return False, 'no usable enrolment: the docker data folder is under /Volumes but the enrolled volume cannot be identified'
+        return True, 'docker data folder is not on the enrolled external volume'
+    if not _under(folder, enrolment['mount']):
         return True, 'docker data folder is not on the enrolled external volume'
     ok, why = volume_identity(enrolment, probes or default_probes())
     return (True, 'docker data folder is on the external volume and it verifies') if ok else (False, why)
