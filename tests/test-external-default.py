@@ -129,11 +129,11 @@ class DeclaredScripts(unittest.TestCase):
                      'timeout 5 cargo build\n', 'sudo -E cargo build\n', 'nice cargo build\n', 'B=bash\n$B o.sh\n', '$SHELL o.sh\n', 'e=ev\n${e}al x\n',
                      'unset ${!CARGO*}\ncargo build\n', 'for v in a b; do unset $v; done\n', 'cargo myalias\n', 'cargo install foo\n', 'cargo -Zunstable-options build\n',
                      'cargo build --artifact-dir /x\n', 'cargo build --out-dir /x\n', 'gcc -o /x a.c\n', 'npm run build\n', 'go build ./...\n', 'rustc a.rs\n',
-                     'x=`bash o.sh`\n', 'cargo build | tee out.txt\n', "cargo build 'x\n", 'cargo build > /x\n', 'cargo build && bash o.sh\n', 'cargo build; bash o.sh\n',
+                     'x=`bash o.sh`\n', 'cargo build | tee out.txt\n', 'find . -name a -delete -exec touch {} +\n', 'find . -exec rm {} -exec touch {} +\n', 'find . -ok touch {} -exec touch {} +\n', 'find . -fprint /x -exec touch {} +\n', 'C=/x/cargo\nC=/bin/sh\n$C build\n', 'C=/x/cargo\ncargo build -p "$X"\n', 'C=/x/cargo\n$C build --features "${F}"\n', 'cargo build | grep "$P"\n', "cargo build 'x\n", 'cargo build > /x\n', 'cargo build && bash o.sh\n', 'cargo build; bash o.sh\n',
                      'C=/x/cargo\n$C build | sh\n', 'cargo build | bash\n', 'FOO=1 env -i cargo build\n', 'cargo test --workspace --target-dir /x\n'):
             self.assertFalse(E.declared_script_is_ours(['bash', self.script(text)])[0], text)
         for text in ('set -eu\ncd /w/proj\n  cargo nextest run -p a --no-fail-fast 2>&1 | tail -25\n  echo "EXIT=${PIPESTATUS[0]}"\n', 'C=/x/.cargo/bin/cargo\n$C clippy -p a -- -D warnings 2>&1 | tail -10\n',
-                     'C=/x/cargo\n${C} test -p a --lib\n', "cargo nextest run -E 'test(a) | test(b)' 2>&1 | tail -3\n"):
+                     'C=/x/cargo\n${C} test -p a --lib\n', "cargo nextest run -E 'test(a) | test(b)' 2>&1 | tail -3\n", "find a b -name '*.rs' -type f -exec touch {} +\n", 'C=/bin/sh\nC=/x/cargo\n$C build\n'):
             self.assertTrue(E.declared_script_is_ours(['bash', self.script(text)])[0], text)
     def test_absolute_cargo_path_is_fine_another_absolute_command_is_not(self):
         self.assertTrue(E.declared_script_is_ours(['bash', self.script('cd /w\n/Users/x/.cargo/bin/cargo nextest run -p a 2>&1 | tail -30\n')])[0])
