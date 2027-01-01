@@ -1,0 +1,91 @@
+{
+  "schema": 1,
+  "decision": "FOUNDER-20270101-M3-AUTONOMY-01 / CORE-RESUME-01 (enrol ONLY Chisanan232/engineering-supervisor in local-first-ci.json so the recorder and gate reach it without a --config path); founder 2026-12-27 00:32 governance-limited enrolment; SPE-609",
+  "ops": [
+    {
+      "op": "add_repo",
+      "file": "local_first",
+      "repo": "Chisanan232/engineering-supervisor",
+      "entry": {
+        "checks": [
+          {
+            "name": "Full pytest suite",
+            "argv": [
+              "/usr/bin/python3",
+              "-c",
+              "import os,sys; os.umask(0o022); os.environ[\"PYTHONPATH\"]=os.pathsep.join((os.path.abspath(\"src\"),os.getcwd())); os.execv(sys.argv[1],sys.argv[1:])",
+              "/Users/bryant/.local/bin/uvx",
+              "--python",
+              "/opt/homebrew/bin/python3.14",
+              "--from",
+              "pytest==9.2.0",
+              "--with",
+              "mcp==2.3.0",
+              "--with",
+              "jsonschema==4.26.0",
+              "--with",
+              "keyring==25.7.0",
+              "pytest",
+              "-q",
+              "-o",
+              "pythonpath=src ."
+            ]
+          },
+          {
+            "name": "Ruff lint",
+            "argv": [
+              "/Users/bryant/.local/bin/uvx",
+              "--from",
+              "ruff==0.17.6",
+              "ruff",
+              "check",
+              "src",
+              "scripts",
+              "tests"
+            ]
+          },
+          {
+            "name": "Package mypy",
+            "argv": [
+              "/Users/bryant/.local/bin/uvx",
+              "--python",
+              "3.13",
+              "--from",
+              "mypy==2.3.1",
+              "mypy",
+              "--ignore-missing-imports",
+              "--cache-dir",
+              "/dev/null",
+              "src"
+            ]
+          },
+          {
+            "name": "Secret scan",
+            "argv": [
+              "/usr/bin/python3",
+              "-c",
+              "import os,re,subprocess; base=os.environ[\"GIT_BASE\"]; assert re.fullmatch(\"[0-9a-f]{40}\",base); raise SystemExit(subprocess.run([\"/opt/homebrew/bin/gitleaks\",\"git\",\"--redact\",\"--no-banner\",f\"--log-opts={base}..HEAD\",\".\"],check=False).returncode)"
+            ]
+          }
+        ],
+        "max_age_hours": 24,
+        "pinned_paths": [
+          ".github/workflows/*",
+          "pyproject.toml",
+          "setup.cfg",
+          "tox.ini",
+          "pytest.ini",
+          "conftest.py",
+          "*/conftest.py",
+          ".gitleaks.toml",
+          ".gitleaksignore",
+          "uv.lock",
+          "requirements*.txt"
+        ],
+        "not_covered": [
+          "Live Claude, ZeroClaw and Telegram acceptance requires separate evidence"
+        ]
+      }
+    }
+  ]
+}
