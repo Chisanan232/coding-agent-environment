@@ -661,5 +661,47 @@ class DropStandingNormal(Base):
         self.assertEqual(self.snapshot(), before)
 
 
+SUPERVISOR_SET = ROOT / "profiles/owner-config/20270101-engineering-supervisor-local-first.json"
+SUPERVISOR_REPO = "Chisanan232/engineering-supervisor"
+
+
+class SupervisorEnrolment(Base):
+    """SPE-609: exactly one new local-first entry, with no standing targets; every other repository stays unenrolled."""
+
+    def entries(self):
+        return json.loads((self.local / "local-first-ci.json").read_text())["repos"]
+
+    def test_one_entry_is_added_and_rolls_back_and_an_unlisted_repo_stays_unenrolled(self):
+        before = self.snapshot()
+        known = set(self.entries())
+        rc, out, err = self.run_cmd("plan", str(SUPERVISOR_SET))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.snapshot(), before)
+        rc, out, err = self.run_cmd("apply", str(SUPERVISOR_SET), *self.locks(out))
+        self.assertEqual(rc, 0, err)
+        after = self.entries()
+        self.assertEqual(set(after) - known, {SUPERVISOR_REPO})
+        self.assertNotIn("Chisanan232/some-unenrolled-repo", after)        # negative: an unlisted repository stays refused
+        self.assertNotIn("standing_admin_targets", after[SUPERVISOR_REPO])
+        self.assertNotIn("standing_normal_targets", after[SUPERVISOR_REPO])
+        self.assertEqual(self.run_cmd("verify", str(SUPERVISOR_SET))[0], 0)
+        receipt = next(self.backup.glob("owner-config.receipt.*.json"))
+        self.assertEqual(self.run_cmd("rollback", None, "--receipt", str(receipt))[0], 0)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_the_change_set_touches_only_local_first_and_one_repo_and_carries_no_secret(self):
+        ops = json.loads(SUPERVISOR_SET.read_text())["ops"]
+        self.assertEqual([(o["op"], o["file"], o["repo"]) for o in ops], [("add_repo", "local_first", SUPERVISOR_REPO)])
+        self.assertIsNone(ocr.SECRETISH.search(json.dumps(ops)))
+
+    def test_workflow_and_config_paths_are_pinned_but_the_monitoring_core_stack_is_coverable(self):
+        gate = ocr.load_module("owner_merge_gate_supervisor_pins", "owner-merge-gate.py")
+        pins = json.loads(SUPERVISOR_SET.read_text())["ops"][0]["entry"]["pinned_paths"]
+        for path in (".github/workflows/ci.yml", "pyproject.toml", "uv.lock", ".gitleaksignore", "tests/conftest.py", "ruff.toml", ".ruff.toml", "mypy.ini", ".mypy.ini", "sitecustomize.py", "usercustomize.py", "src/sitecustomize.py", "src/pkg/usercustomize.py", "src/sitecustomize/__init__.py", "pytest.toml", ".pytest.toml", ".pytest.ini", "sub/pyproject.toml", "sub/ruff.toml"):
+            self.assertTrue(gate._matches_any(path, pins), path)
+        for path in ("src/engineering_supervisor/pane_secretary.py", "tests/test_pane_secretary.py", "scripts/secretary_once.py"):   # PR #244 touches these
+            self.assertFalse(gate._matches_any(path, pins), path)
+
+
 if __name__ == "__main__":
     unittest.main()
