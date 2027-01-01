@@ -562,6 +562,60 @@ class InfraLocalFirst(Base):
         self.assertIsNone(ocr.SECRETISH.search(json.dumps(ops)))
 
 
+ENROL_SET = ROOT / "profiles/owner-config/20270101-fornax-infra-circinus-local-first.json"
+ENROLLED = ["horonomy/fornax-infra", "horonomy/eridanus", "horonomy/horologium"]
+
+
+class FornaxCircinusEnrolment(Base):
+    """SPE-607: exactly three new local-first entries; every other repository stays unenrolled."""
+
+    def entries(self):
+        return json.loads((self.local / "local-first-ci.json").read_text())["repos"]
+
+    def test_three_entries_are_added_and_roll_back_and_nothing_else_is_enrolled(self):
+        before = self.snapshot()
+        known = set(self.entries())
+        rc, out, err = self.run_cmd("plan", str(ENROL_SET))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.snapshot(), before)
+        rc, out, err = self.run_cmd("apply", str(ENROL_SET), *self.locks(out))
+        self.assertEqual(rc, 0, err)
+        after = self.entries()
+        self.assertEqual(set(after) - known, set(ENROLLED))
+        self.assertNotIn("horonomy/some-unenrolled-repo", after)          # negative: an unlisted repository stays refused
+        for repo in ENROLLED:
+            self.assertNotIn("standing_admin_targets", after[repo])
+            self.assertNotIn("standing_normal_targets", after[repo])
+        self.assertEqual(self.run_cmd("verify", str(ENROL_SET))[0], 0)
+        receipt = next(self.backup.glob("owner-config.receipt.*.json"))
+        self.assertEqual(self.run_cmd("rollback", None, "--receipt", str(receipt))[0], 0)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_the_change_set_touches_only_local_first_and_the_three_repos_and_carries_no_secret(self):
+        ops = json.loads(ENROL_SET.read_text())["ops"]
+        self.assertEqual([(o["op"], o["file"], o["repo"]) for o in ops], [("add_repo", "local_first", r) for r in ENROLLED])
+        self.assertIsNone(ocr.SECRETISH.search(json.dumps(ops)))
+
+    def test_the_fornax_infra_python_checks_pass_without_scripts_and_run_them_when_present(self):
+        gate = ocr.load_module("owner_merge_gate_fornax_pins", "owner-merge-gate.py")
+        entry = json.loads(ENROL_SET.read_text())["ops"][0]["entry"]
+        checks = {c["name"]: c["argv"] for c in entry["checks"]}
+        pins = entry["pinned_paths"]
+        for path in (".github/workflows/infra.yml", "docker-compose.yml", "infra/envs/beta/.terraform.lock.hcl", "unittest.py", "scripts/unittest.py"):
+            self.assertTrue(gate._matches_any(path, pins), path)
+        for path in ("justfile", "scripts/check_wif_trust.py", "scripts/test_check_wif_trust.py", "infra/envs/beta/main.tf"):   # PR #31 touches these
+            self.assertFalse(gate._matches_any(path, pins), path)
+        with tempfile.TemporaryDirectory() as repo:
+            for name in ("scripts-unittest", "wif-trust"):
+                self.assertEqual(subprocess.run(checks[name], cwd=repo, capture_output=True, text=True).returncode, 0, name)
+            scripts = pathlib.Path(repo) / "scripts"
+            scripts.mkdir()
+            (scripts / "test_x.py").write_text("import unittest\n\n\nclass T(unittest.TestCase):\n    def test_it(self):\n        self.assertEqual(1, 2)\n")
+            (scripts / "check_wif_trust.py").write_text("raise SystemExit(3)\n")
+            self.assertNotEqual(subprocess.run(checks["scripts-unittest"], cwd=repo, capture_output=True, text=True).returncode, 0)
+            self.assertEqual(subprocess.run(checks["wif-trust"], cwd=repo, capture_output=True, text=True).returncode, 3)
+
+
 DROP_SET = ROOT / "profiles/owner-config/20261231-drop-standing-normal-targets.json"
 
 
