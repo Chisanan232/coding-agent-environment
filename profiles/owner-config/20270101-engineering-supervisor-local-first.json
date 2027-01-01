@@ -80,10 +80,19 @@
           ".gitleaks.toml",
           ".gitleaksignore",
           "uv.lock",
-          "requirements*.txt"
+          "requirements*.txt",
+          "ruff.toml",
+          ".ruff.toml",
+          "**/ruff.toml",
+          "**/.ruff.toml",
+          "mypy.ini",
+          ".mypy.ini",
+          "sitecustomize.py",
+          "usercustomize.py"
         ],
         "not_covered": [
-          "Live Claude, ZeroClaw and Telegram acceptance requires separate evidence"
+          "Live Claude, ZeroClaw and Telegram acceptance requires separate evidence",
+          "Test files and the code under test are not pinned: the exact-head reviewer must read them; scripts/** is linted but never executed by these checks"
         ]
       }
     }

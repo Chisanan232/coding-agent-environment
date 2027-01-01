@@ -697,7 +697,7 @@ class SupervisorEnrolment(Base):
     def test_workflow_and_config_paths_are_pinned_but_the_monitoring_core_stack_is_coverable(self):
         gate = ocr.load_module("owner_merge_gate_supervisor_pins", "owner-merge-gate.py")
         pins = json.loads(SUPERVISOR_SET.read_text())["ops"][0]["entry"]["pinned_paths"]
-        for path in (".github/workflows/ci.yml", "pyproject.toml", "uv.lock", ".gitleaksignore", "tests/conftest.py"):
+        for path in (".github/workflows/ci.yml", "pyproject.toml", "uv.lock", ".gitleaksignore", "tests/conftest.py", "ruff.toml", ".ruff.toml", "mypy.ini", ".mypy.ini", "sitecustomize.py", "usercustomize.py"):
             self.assertTrue(gate._matches_any(path, pins), path)
         for path in ("src/engineering_supervisor/pane_secretary.py", "tests/test_pane_secretary.py", "scripts/secretary_once.py"):   # PR #244 touches these
             self.assertFalse(gate._matches_any(path, pins), path)
