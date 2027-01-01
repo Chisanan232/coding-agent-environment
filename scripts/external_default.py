@@ -174,6 +174,33 @@ def target_is_ours(command):
     return True, None
 
 
+NESTED_RE = re.compile(r'(?m)(^|[;&|(]\s*)(source|bash|sh|zsh|exec|eval|env|xargs|python3?|just|make|node|npx|uv)\b|(^|[;&|(]\s*)\.\s|(^|[;&|(]\s*)\./|(^|[;&|(]\s*)/(?!\S*/cargo(\s|$))')   # a command path other than an absolute .../cargo
+TARGETISH_RE = re.compile(r'target[^A-Za-z0-9]*dir|--\s*config|CARGO_|RUSTC|RUSTFLAGS|RUSTDOC|RUSTUP|build-dir|\\\n', re.I)
+
+
+def declared_script_is_ours(command):
+    """(True, None) when `bash|sh|zsh FILE` is a shell file the owner declared a --cargo-target-dir for (SPE-610) and nothing in it can set its own Cargo
+    target, so the wrapper's exported CARGO_TARGET_DIR reaches every cargo it runs. Unlike target_is_ours, pipes, variables, `cd`, `find` and `touch` are fine:
+    they cannot move the target. Anything that could (a target, config, home or compiler variable, an obfuscated `target`..`dir`), run another script, or name a
+    protected place is refused, as is a file over the read bound, an inline `-c` text or any other interpreter. Nothing is executed or followed."""
+    command = list(command)
+    if len(command) != 2 or os.path.basename(command[0]) not in SHELLS or command[1].startswith('-'):
+        return False, 'only a plain shell file qualifies when the target is declared'
+    text = script_text(command)
+    if text is None:
+        return False, 'the script file is unreadable or over the read bound'
+    cwd_and_path = command[1] + '\n' + os.getcwd()
+    if DENY_RE.search(text) or DENY_RE.search(cwd_and_path):
+        return False, 'the script or its location names a protected or private location'
+    if OWN_TARGET_RE.search(text) or TARGETISH_RE.search(text):
+        return False, 'the script could set its own Cargo target, build directory, home, config or compiler flags'
+    for line in text.splitlines():
+        code = line.split('#', 1)[0] if not line.lstrip().startswith('#!') else ''
+        if NESTED_RE.search(code):
+            return False, 'the script runs another script or interpreter, which the wrapper does not follow'
+    return True, None
+
+
 def external_target_for(original, build_root):
     """Mirror path for one original target. The hash keeps two different originals apart; the same original always maps to the same
     directory, so a warm incremental cache is reused across jobs exactly as the internal one was."""
@@ -196,7 +223,7 @@ def load_enrolment(path, reader):
     return doc, None
 
 
-def plan(command, workload_class, enrolment_path, original_target, label, owner_pid, charge_bytes, da, env=None, host=None, hdd_route=None):
+def plan(command, workload_class, enrolment_path, original_target, label, owner_pid, charge_bytes, da, env=None, host=None, hdd_route=None, declared=False):
     """(plan dict, None) or (None, reason). On success a reservation EXISTS and the caller must release it with release_plan().
     `da` is the loaded disk-admission module (live volume reads and the proof format), `hdd_route` the supported writer module."""
     env = os.environ if env is None else env
@@ -212,6 +239,8 @@ def plan(command, workload_class, enrolment_path, original_target, label, owner_
     if DENY_RE.search(os.path.realpath(original_target)) or DENY_RE.search(os.getcwd()):
         return None, 'target or working directory is protected or may hold private data'
     ok, why = target_is_ours(command)
+    if not ok and declared:   # the owner declared --cargo-target-dir, so the wrapper's export is the job's target: judge the shell file by what could override it
+        ok, why = declared_script_is_ours(command)
     if not ok:
         return None, why
     enrol, why = load_enrolment(enrolment_path, da.read_small_json_file)
@@ -262,14 +291,14 @@ def volume_present(plan_, da):
 
 
 def begin(command, workload_class, enrolment_path, original_target, label, owner_pid, charge_bytes, da, env=None, host=None, hdd_route=None,
-          wait_s=3600, poll_s=15, notify=None, sleep=time.sleep, clock=time.monotonic):
+          wait_s=3600, poll_s=15, notify=None, sleep=time.sleep, clock=time.monotonic, declared=False):
     """(plan, None) | (None, why) | (None, 'pending-timeout: ...'). Like plan(), except that an eligible job on an enrolled host whose volume is
     absent or is a different volume WAITS (bounded by wait_s, polling poll_s) instead of falling back: nothing is reserved while it waits, and a timeout
     returns pending-timeout so the caller reports that the command was NOT started. Every other refusal returns at once (legacy path)."""
     notify = notify or (lambda m: print('heavy-run: ' + m, file=sys.stderr))
     deadline, last = clock() + wait_s, None
     while True:
-        p, why = plan(command, workload_class, enrolment_path, original_target, label, owner_pid, charge_bytes, da, env=env, host=host, hdd_route=hdd_route)
+        p, why = plan(command, workload_class, enrolment_path, original_target, label, owner_pid, charge_bytes, da, env=env, host=host, hdd_route=hdd_route, declared=declared)
         if p is not None or not str(why).startswith(VOLUME_ABSENT):
             return p, why
         if clock() >= deadline:
