@@ -86,10 +86,10 @@ class Base(unittest.TestCase):
             sample['band_fn'] = self.band_fn
         return sample
 
-    def enqueue(self, label, cls, keys, gib=None, waiter=True, cpus=None, mem_gib=None, capable=True):
+    def enqueue(self, label, cls, keys, gib=None, waiter=True, cpus=None, mem_gib=None, capable=True, worktree=None):
         """capable: the waiter declared --requeue-capable, as heavy-run and la-cargo do since SPE-176; only such entries are backfilled."""
         proc = self.spawn() if waiter else None
-        out = da.queue_enqueue(self.path, label=label, tickets=['HORO-1'], repo='horonom/x', worktree=str(self.worktree), harness='claude',
+        out = da.queue_enqueue(self.path, label=label, tickets=['HORO-1'], repo='horonom/x', worktree=str(worktree or self.worktree), harness='claude',
                                session_id=SESSION, nbytes=(gib or da.WORKLOAD_CLASSES[cls]['disk_gib']) * GIB, argv=['cargo', 'test', label],
                                now=self.now, declared=decl(cls, keys, cpus, mem_gib), waiter_pid=proc.pid if proc else None,
                                ancestor_fn=(lambda pid: True) if proc else None, requeue_capable=capable)
@@ -331,13 +331,23 @@ class Blockers(Base):
         self.assertNotIn('backfilled', out)
         self.assertEqual(self.state(self.docker), 'QUEUED')
 
-    def test_a_reservation_made_outside_the_queue_disqualifies(self):
+    def test_a_reservation_made_outside_the_queue_is_a_backfill_blocker(self):
+        """SPE-613: a live, in-time reservation without a queue id is a blocker like a claimed queue entry (ADR 0017 revision 15)."""
         proc = self.spawn()
         reserved = da.reserve('manual', 40 * GIB, proc.pid, self.path, lambda: 400 * GIB, now=self.now, declared=decl('build-workspace', [SHARED]))
         self.assertTrue(reserved['admit'], reserved)
         self.shape()
         with backfill():
-            self.assert_no_backfill(self.advance())
+            out = self.advance()
+        self.assertEqual(out['backfilled'], [self.docker])
+        self.assertEqual(self.state(self.head), 'QUEUED')
+        (record,) = self.receipts('backfill')
+        self.assertEqual((record['blocked_id'], record['blocker_id'], record['blocker_label'], record['excl_key'], record['reason']),
+                         (self.head, 'res:manual', 'manual', SHARED, 'head-excl-only'))
+        (blocker,) = record['blockers']
+        self.assertEqual((blocker['kind'], blocker['pid'], blocker['keys']), ('outside-queue', proc.pid, [SHARED]))
+        self.assertIn('expires', blocker)
+        self.assertEqual(record['priority'], 1)
 
     def test_a_blocker_past_its_time_limit_disqualifies(self):
         qid = self.enqueue('blocker', 'build-workspace', [SHARED], 40)
@@ -368,16 +378,39 @@ class Blockers(Base):
         record = {'label': 'blocker', 'pid': 4242, 'queue_id': 'q000001'}
         head = {'id': 'q000002', 'bytes': GIB}
         args = (1, 3, True, 400 * GIB, 40 * GIB, head)
-        self.assertEqual(da._excl_only_blockers(budget, *args, [record], [entry])[0]['id'], 'q000001')
-        for flag in ('unresolved', 'past_ttl'):
-            self.assertIsNone(da._excl_only_blockers(budget, *args, [dict(record, **{flag: 'x'})], [entry]), flag)
-        for kind in ('orphan', 'granted'):
+        blockers, why = da._excl_only_blockers(budget, *args, [record], [entry])
+        self.assertEqual((blockers[0]['id'], blockers[0]['kind'], why), ('q000001', 'queue', None))
+        for flag, reason in (('unresolved', 'unresolved'), ('past_ttl', 'past-ttl')):
+            self.assertEqual(da._excl_only_blockers(budget, *args, [dict(record, **{flag: 'x'})], [entry]), (None, reason), flag)
+        for kind, reason in (('orphan', 'orphan'), ('granted', 'unclaimed-grant')):
             other = dict(budget, excl_clash=[dict(budget['excl_clash'][0], kind=kind)])
-            self.assertIsNone(da._excl_only_blockers(other, *args, [record], [entry]), kind)
-        self.assertIsNone(da._excl_only_blockers(dict(budget, resource_reasons=budget['resource_reasons'] + ['cpu: x']), *args, [record], [entry]))
-        self.assertIsNone(da._excl_only_blockers(dict(budget, band='AMBER'), *args, [record], [entry]))
-        self.assertIsNone(da._excl_only_blockers(budget, 3, 3, True, 400 * GIB, 40 * GIB, head, [record], [entry]), 'no free lane')
-        self.assertIsNone(da._excl_only_blockers(budget, 1, 3, False, 400 * GIB, 40 * GIB, head, [record], [entry]), 'floor')
+            self.assertEqual(da._excl_only_blockers(other, *args, [record], [entry]), (None, reason), kind)
+        self.assertEqual(da._excl_only_blockers(budget, *args, [dict(record, queue_id='q000099')], [entry]), (None, 'queue-id-mismatch'))
+        self.assertEqual(da._excl_only_blockers(budget, *args, [dict(record, pid=1)], [entry]), (None, 'queue-id-mismatch'))
+        empty = dict(budget, excl_clash=[dict(budget['excl_clash'][0], keys=[])])
+        self.assertEqual(da._excl_only_blockers(empty, *args, [record], [entry]), (None, 'no-keys'))
+        for structural in (dict(budget, resource_reasons=budget['resource_reasons'] + ['cpu: x']), dict(budget, band='AMBER')):
+            self.assertEqual(da._excl_only_blockers(structural, *args, [record], [entry]), (None, None))
+        self.assertEqual(da._excl_only_blockers(budget, 3, 3, True, 400 * GIB, 40 * GIB, head, [record], [entry]), (None, None), 'no free lane')
+        self.assertEqual(da._excl_only_blockers(budget, 1, 3, False, 400 * GIB, 40 * GIB, head, [record], [entry]), (None, None), 'floor')
+
+    def test_a_record_without_a_queue_id_is_an_outside_blocker_only_while_live_and_in_time(self):
+        budget = {'status': 'ok', 'band': 'GREEN', 'cap_reason': None, 'resource_reasons': ['excl_key overlap with manual'],
+                  'excl_clash': [{'label': 'manual', 'kind': 'reservation', 'keys': [SHARED]}], 'would_admit': False}
+        record = {'label': 'manual', 'pid': 4242, 'expires_at': self.now + timedelta(hours=1)}
+        args = (1, 3, True, 400 * GIB, 40 * GIB, {'id': 'q000002', 'bytes': GIB})
+        blockers, why = da._excl_only_blockers(budget, *args, [record], [])
+        self.assertIsNone(why)
+        self.assertEqual([(b['id'], b['kind'], b['label'], b['pid'], b['keys']) for b in blockers],
+                         [('res:manual', 'outside-queue', 'manual', 4242, [SHARED])])
+        self.assertIsInstance(blockers[0]['expires'], str)
+        for flag, reason in (('past_ttl', 'past-ttl'), ('unresolved', 'unresolved')):
+            self.assertEqual(da._excl_only_blockers(budget, *args, [dict(record, **{flag: 'x'})], []), (None, reason), flag)
+        self.assertEqual(da._excl_only_blockers(budget, *args, [dict(record, queue_id='q000099')], []), (None, 'queue-id-mismatch'), 'stale id')
+        self.assertEqual(da._excl_only_blockers(budget, *args, [dict(record, queue_id='')], []), (None, 'queue-id-mismatch'), 'empty id')
+        empty = dict(budget, excl_clash=[dict(budget['excl_clash'][0], keys=[])])
+        self.assertEqual(da._excl_only_blockers(empty, *args, [record], []), (None, 'no-keys'))
+        self.assertEqual(da._excl_only_blockers(budget, *args, [], []), (None, 'holder-unknown'), 'no live record at all')
 
 
 class GlobalRefusals(Base):
@@ -1239,10 +1272,17 @@ class DecisionLog(Base):
             self.running('other', 'build-workspace', [LOCAL], 25, cpus=4)
             self.enqueue('head', 'build-workspace', [SHARED], 25, cpus=8)
             return self.enqueue('cand', 'container-suite', ['docker'], 25, cpus=8), {}       # 4 + 8 + 8 = 20 > 16 cores once the blocker is gone
+        if which == 'blocker-disqualified':     # the head, not a candidate, is the subject: a past-limit outside holder
+            proc = self.spawn()
+            da.reserve('manual', 40 * GIB, proc.pid, self.path, lambda: 400 * GIB, now=self.now, ttl=1800, declared=decl('build-workspace', [SHARED]))
+            head = self.enqueue('head', 'build-workspace', [SHARED], 40)
+            self.enqueue('docker', 'container-suite', ['docker'], 32)
+            return head, {'now': self.now + timedelta(hours=1)}
         raise AssertionError(which)
 
     def test_every_reachable_reason_is_logged_exactly(self):
-        for which in ('key-overlap-skipped', 'disk-floor', 'lane-refusal', 'head-unprotected-lanes', 'head-unprotected-budget'):
+        for which in ('key-overlap-skipped', 'disk-floor', 'lane-refusal', 'head-unprotected-lanes', 'head-unprotected-budget',
+                      'blocker-disqualified'):
             with self.subTest(reason=which):
                 self.reap()
                 self.setUp()
@@ -1251,7 +1291,7 @@ class DecisionLog(Base):
                 tiers = ('wide',) if which == 'head-unprotected-lanes' else da.THIRD_LANE_TIERS
                 with backfill(), unittest.mock.patch.object(da, 'THIRD_LANE_TIERS', tiers):
                     out = self.advance(**kwargs)
-                self.assertEqual(out['backfilled'], [], out)
+                self.assertEqual(out.get('backfilled', []), [], out)
                 got = [d['reason'] for d in self.decisions() if d['id'] == cand]
                 self.assertEqual(got, [which])
 
@@ -1678,6 +1718,276 @@ class RequeueCapability(Base):
                                waiter_pid=wrapper.pid, ancestor_fn=lambda p: True)
         self.assertTrue(out['ok'], out)
         self.assertIs(self.entries()[out['id']]['requeue_capable'], True)
+
+
+class OutsideHolder(Base):
+    """SPE-613: a reservation made outside the queue (no queue id) holds the head's key; it must not freeze every independent follower.
+
+    The outside reservation exists before anything is queued, because a direct reserve is refused `queue-ahead` while an entry waits."""
+
+    def outside(self, label='manual', keys=(SHARED,), ttl=4 * 3600, gib=40):
+        proc = self.spawn()
+        out = da.reserve(label, gib * GIB, proc.pid, self.path, lambda: 400 * GIB, now=self.now, ttl=ttl, declared=decl('build-workspace', keys))
+        self.assertTrue(out['admit'], out)
+        return proc
+
+    def shape(self):
+        self.head = self.enqueue('head', 'build-workspace', [SHARED], 40)
+        self.docker = self.enqueue('docker', 'container-suite', ['docker'], 32)
+        self.crate = self.enqueue('crate', 'build-crate', [LOCAL])
+
+    def decisions(self, qid=None):
+        return [d for d in self.receipts('backfill-decision') if qid is None or d['id'] == qid]
+
+    def test_the_observed_stall_an_outside_holder_no_longer_blocks_the_followers(self):
+        self.outside()
+        self.shape()
+        with backfill():
+            out = self.advance()
+        self.assertEqual((out['granted'], out['backfilled']), ([self.docker], [self.docker]))
+        self.assertEqual([self.state(q) for q in (self.head, self.docker, self.crate)], ['QUEUED', 'GRANTED', 'QUEUED'])
+
+    def test_the_outside_holder_exiting_gives_the_head_its_lane_first(self):
+        proc = self.outside()
+        self.shape()
+        with backfill():
+            self.advance()
+            proc.kill()
+            proc.wait()
+            out = self.advance()
+        self.assertEqual(out['granted'][:1], [self.head])
+        self.assertNotIn('backfilled', out)
+        self.assertFalse((da.reservations_dir(self.path) / 'manual.json').exists())
+
+    def test_a_reused_pid_drops_the_reservation_and_the_head_is_granted(self):
+        self.outside()
+        path = da.reservations_dir(self.path) / 'manual.json'
+        record = json.loads(path.read_text())
+        record['start_token'] = 'not-the-holders-start-token'      # the pid now belongs to another process
+        record.pop('workload', None)                                # no recorded descendants: the wrapper identity alone decides
+        path.write_text(json.dumps(record))
+        self.shape()
+        with backfill():
+            out = self.advance()
+        self.assertEqual(out['granted'][:1], [self.head])
+        self.assertNotIn('backfilled', out)
+        self.assertFalse(path.exists())
+
+    def test_an_outside_holder_past_its_time_limit_grants_nothing_and_logs_why_against_the_head(self):
+        self.outside(ttl=1800)
+        self.shape()
+        later = self.now + timedelta(hours=1)
+        with backfill():
+            out = self.advance(now=later)
+            self.advance(now=later + timedelta(seconds=30))
+        self.assertEqual(out['granted'], [])
+        self.assertNotIn('backfilled', out)
+        self.assertEqual([self.state(q) for q in (self.head, self.docker, self.crate)], ['QUEUED'] * 3)
+        (line,) = self.decisions(self.head)                    # once, not once per poll
+        self.assertEqual((line['outcome'], line['reason'], line['blocker_why'], line['blocked_id']),
+                         ('refused', 'blocker-disqualified', 'past-ttl', self.head))
+        self.assertIn('blocker-disqualified', da.BACKFILL_DECISION_REASONS)
+
+    def test_an_outside_holder_that_lapses_between_grant_and_claim_revokes_the_grant(self):
+        self.outside()
+        self.shape()
+        with backfill():
+            self.assertEqual(self.advance()['backfilled'], [self.docker])
+        path = da.reservations_dir(self.path) / 'manual.json'
+        record = json.loads(path.read_text())
+        record['expires'] = da.iso_utc(self.now - timedelta(minutes=1))
+        path.write_text(json.dumps(record))
+        out = ClaimRecheck.claim_real(self, self.docker, self.host)
+        self.assertFalse(out['ok'])
+        self.assertIn('(head-not-excl-only)', out['reason'])
+        self.assertEqual(self.state(self.docker), 'EXPIRED')
+        self.assertEqual([r['kind'] for r in self.receipts('backfill-revoked')], ['head-not-excl-only'])
+
+    def test_the_claim_time_recheck_keeps_a_grant_made_beside_a_live_outside_holder(self):
+        self.outside()
+        self.shape()
+        with backfill():
+            self.assertEqual(self.advance()['backfilled'], [self.docker])
+        out = ClaimRecheck.claim_real(self, self.docker, self.host)
+        self.assertTrue(out['ok'], out)
+        self.assertFalse(self.receipts('backfill-revoked'))
+
+    def test_the_head_waits_a_bounded_time_while_one_overtaker_runs(self):
+        proc = self.outside()
+        self.shape()
+        with backfill():
+            self.assertEqual(self.advance()['backfilled'], [self.docker])
+            self.claim(self.docker)                                           # the overtaker runs: BACKFILL_MAX in flight
+            for minute in range(1, 6):
+                again = self.advance(now=self.now + timedelta(minutes=minute))
+                self.assertEqual(again['granted'], [], minute)
+            self.assertEqual(self.state(self.crate), 'QUEUED')
+            refused = da.reserve('latecomer', 40 * GIB, self.spawn().pid, self.path, lambda: 400 * GIB, now=self.now,
+                                 declared=decl('build-workspace', [SHARED]))
+            self.assertFalse(refused['admit'])
+            self.assertTrue(refused['reason'].startswith('queue-ahead'), refused['reason'])      # nothing outside takes the key ahead of the head
+            proc.kill()
+            proc.wait()
+            released = self.advance(now=self.now + timedelta(minutes=6))
+        self.assertEqual(released['granted'][:1], [self.head])
+
+    def test_a_floor_only_head_beside_an_outside_holder_gets_no_backfill(self):
+        """SPE-188 keeps its own rule: the head is refused by the floor, so the clash is another refusal and nothing overtakes it."""
+        self.outside()
+        self.shape()
+        with backfill():
+            out = self.advance(free=130 * GIB)                 # 130 - 40 - 40 < 100, and 130 - 40 < 100 on an empty queue
+        self.assertEqual(out['granted'], [])
+        self.assertNotIn('backfilled', out)
+        self.assertEqual([self.state(q) for q in (self.head, self.docker, self.crate)], ['QUEUED'] * 3)
+
+    def test_two_interleaved_pollers_grant_at_most_the_cap_with_an_outside_blocker(self):
+        self.outside()
+        self.shape()
+        inner = {}
+
+        def poller_a_gate():
+            inner['b'] = self.advance(memory_fn=lambda: (True, 'ok'))
+            return True, 'ok'
+        with backfill():
+            outer = self.advance(memory_fn=poller_a_gate)
+        self.assertEqual(inner['b']['granted'], [self.docker])
+        self.assertEqual(outer['granted'], [])
+        self.assertEqual(len(self.receipts('granted')), 1)
+        self.assertEqual([self.state(q) for q in (self.head, self.docker, self.crate)], ['QUEUED', 'GRANTED', 'QUEUED'])
+
+    def test_a_corrupt_queue_entry_grants_nothing(self):
+        self.outside()
+        self.shape()
+        (da.queue_dir(self.path) / (self.crate + '.json')).write_text('{not json')
+        with backfill():
+            out = self.advance()
+        self.assertEqual(out['granted'], [])
+        self.assertNotIn('backfilled', out)
+        self.assertTrue(out['reason'].startswith('queue-entry-unreadable') or 'unreadable' in out['reason'], out['reason'])
+
+    def test_a_corrupt_reservation_file_grants_nothing(self):
+        self.outside()
+        self.shape()
+        (da.reservations_dir(self.path) / 'garbage.json').write_text('{not json')
+        with backfill():
+            out = self.advance()
+        self.assertEqual(out['granted'], [])
+        self.assertNotIn('backfilled', out)
+        self.assertTrue(out['reason'].startswith('reservation-unreadable'), out['reason'])
+        self.assertEqual(self.state(self.docker), 'QUEUED')
+
+
+class Priority(Base):
+    """SPE-613: among ELIGIBLE backfill candidates a worktree under ~/Bryant-Developments/AI-agent-assembly goes first. FIFO order, the head
+    and every admission check are untouched."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = Path(self.temp.name).resolve() / 'home'
+        self.aasm = self.home / 'Bryant-Developments' / 'AI-agent-assembly' / 'agent-assembly-wt'
+        self.aasm.mkdir(parents=True)
+        self.lookalike = self.home / 'Bryant-Developments' / 'AI-agent-assembly-evil' / 'wt'
+        self.lookalike.mkdir(parents=True)
+        patcher = unittest.mock.patch.object(da, 'account_home', lambda: self.home)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def blocked(self):
+        self.running('blocker', 'build-workspace', [SHARED], 40)
+        self.head = self.enqueue('head', 'build-workspace', [SHARED], 40)
+
+    def decisions(self, qid):
+        return [d for d in self.receipts('backfill-decision') if d['id'] == qid]
+
+    def test_the_rank_compares_path_components_of_the_real_path(self):
+        self.assertEqual(da._priority_rank({'worktree': str(self.aasm)}), 0)
+        self.assertEqual(da._priority_rank({'worktree': str(self.aasm.parent)}), 0)
+        self.assertEqual(da._priority_rank({'worktree': str(self.lookalike)}), 1, 'a string prefix is not a path prefix')
+        self.assertEqual(da._priority_rank({'worktree': str(self.worktree)}), 1)
+        self.assertEqual(da._priority_rank({'worktree': str(self.home / 'Bryant-Developments')}), 1)
+
+    def test_an_aasm_candidate_is_picked_over_an_earlier_eligible_one(self):
+        self.blocked()
+        early = self.enqueue('early', 'build-crate', [LOCAL], 10)
+        late = self.enqueue('late', 'container-suite', ['docker'], 32, worktree=self.aasm)
+        with backfill():
+            out = self.advance()
+        self.assertEqual((out['granted'], out['backfilled']), ([late], [late]))
+        self.assertEqual(self.state(early), 'QUEUED')
+        self.assertEqual([(d['outcome'], d['reason']) for d in self.decisions(early)], [('refused', 'outranked')])
+        self.assertEqual([(d['outcome'], d['reason'], d['priority']) for d in self.decisions(late)], [('granted', 'qualified', 0)])
+        self.assertEqual(self.receipts('backfill')[0]['priority'], 0)
+        self.assertEqual(self.decisions(early)[0]['priority'], 1)
+        self.assertIn('outranked', da.BACKFILL_DECISION_REASONS)
+
+    def test_without_an_aasm_candidate_the_fifo_order_holds(self):
+        self.blocked()
+        first = self.enqueue('first', 'container-suite', ['docker'], 32, worktree=self.lookalike)
+        second = self.enqueue('second', 'build-crate', [LOCAL], 10)
+        with backfill():
+            out = self.advance()
+        self.assertEqual(out['backfilled'], [first])
+        self.assertEqual(self.state(second), 'QUEUED')
+        self.assertFalse([d for d in self.receipts('backfill-decision') if d['reason'] == 'outranked'])
+
+    def test_the_earliest_of_several_aasm_candidates_wins(self):
+        self.blocked()
+        first = self.enqueue('first', 'container-suite', ['docker'], 32, worktree=self.aasm)
+        self.enqueue('second', 'build-crate', [LOCAL], 10, worktree=self.aasm)
+        with backfill():
+            out = self.advance()
+        self.assertEqual(out['backfilled'], [first])
+
+    def test_the_pick_falls_through_when_the_aasm_candidate_fails_head_protection(self):
+        self.blocked()
+        early = self.enqueue('early', 'build-crate', [LOCAL], 10)
+        late = self.enqueue('late', 'container-suite', ['docker'], 300, worktree=self.aasm)     # 400 - 40 - 300 < the 100 GiB floor
+        with backfill():
+            out = self.advance()
+        self.assertEqual(out['backfilled'], [early])
+        self.assertEqual(self.state(late), 'QUEUED')
+        self.assertEqual([d['reason'] for d in self.decisions(late)], ['disk-floor'])
+        self.assertFalse([d for d in self.decisions(early) if d['reason'] == 'outranked'])
+
+    def test_an_aasm_entry_never_overtakes_an_earlier_entry_on_the_same_key(self):
+        self.blocked()
+        early = self.enqueue('early', 'container-suite', ['docker'], 32)
+        late = self.enqueue('late', 'container-suite', ['docker'], 32, worktree=self.aasm)
+        with backfill():
+            out = self.advance()
+        self.assertEqual(out['backfilled'], [early])
+        self.assertEqual(self.state(late), 'QUEUED')
+        self.assertEqual([d['reason'] for d in self.decisions(late)], ['key-overlap-skipped'])
+
+    def test_a_fitting_head_is_granted_before_a_later_aasm_entry(self):
+        head = self.enqueue('head', 'build-crate', [SHARED], 10)
+        late = self.enqueue('late', 'build-crate', [LOCAL], 10, worktree=self.aasm)
+        with backfill():
+            out = self.advance()
+        self.assertEqual(out['granted'], [head, late])
+        self.assertNotIn('backfilled', out)
+
+    def test_an_aasm_candidate_never_skips_the_waiter_check(self):
+        self.blocked()
+        late = self.enqueue('late', 'container-suite', ['docker'], 32, worktree=self.aasm, waiter=False)
+        early = self.enqueue('early', 'build-crate', [LOCAL], 10)
+        with backfill():
+            out = self.advance()
+        self.assertEqual(out['backfilled'], [early])
+        self.assertEqual(self.state(late), 'QUEUED')
+
+    def test_a_larger_cap_grants_in_rank_order_and_the_shipped_cap_grants_one(self):
+        for cap, expected in ((1, ['late']), (2, ['late', 'early'])):
+            with self.subTest(cap=cap):
+                self.reap()
+                self.setUp()
+                self.blocked()
+                ids = {'early': self.enqueue('early', 'build-crate', [LOCAL], 10),
+                       'late': self.enqueue('late', 'container-suite', ['docker'], 32, worktree=self.aasm)}
+                with backfill(cap=cap):
+                    out = self.advance()
+                self.assertEqual(out['backfilled'], [ids[name] for name in expected])
 
 
 if __name__ == '__main__':
