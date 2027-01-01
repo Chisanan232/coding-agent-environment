@@ -517,14 +517,21 @@ reverting that commit restores 1 (rollback procedure in the ADR) and the rules b
   lock, and stops at the first entry that does not fit (the pivot). Grants made in the same call count toward the floor. `ok` also
   covers a `budget:` reason. Bounded backfill (ADR 0017 revisions 9 and 10, enabled: `BACKFILL_ENABLED = True`, `BACKFILL_MAX = 1`, `BACKFILL_GRANT_S = 600`, `BACKFILL_REQUEUE_MAX = 3`; the kill switch is reverting the one-line enabling PR, there is no flag or environment switch; only entries whose waiter declared `requeue_capable: true` are backfilled, so wrappers enqueued before #289 never are) is
   the only overtaking: when the pivot is the oldest waiting entry and its sole refusal is `excl_key overlap with <label>` held by the
-  live reservation of a CLAIMED queue entry (not past its time limit, not unresolved; an orphan, unclaimed grant or non-queue
-  reservation disqualifies), advance scans later entries in order for the first one that shares no exclusion key with the pivot or any
+  live reservation of a CLAIMED queue entry, or by a live reservation made outside the queue (no `queue_id`; kind `outside-queue`,
+  ADR 0017 revision 21), neither past its time limit nor unresolved (an orphan, an unclaimed grant, a stale queue id or a past-limit
+  or unresolved holder disqualifies and is logged `blocker-disqualified` with `blocker_why`), advance scans later entries in order for the ones that shares no exclusion key with the pivot or any
   skipped entry, has a waiter proven alive (a waiter-less hand-off is never backfilled), passes every lane check (cap, floor, budget
   including exclusion keys) and leaves the pivot admissible once its blocker releases (disk: free minus every current reservation, the
   blocker included, minus candidate and pivot at or above 100 GiB; the pivot's budget with the blockers removed and the candidate
-  charged its full declared size: no refusal, band GREEN, within the cap). At most `BACKFILL_MAX` GRANTED or CLAIMED entries may sit
+  charged its full declared size: no refusal, band GREEN, within the cap). Of the entries that qualify the pass grants the best
+  `priority` (0 for a worktree under `~/Bryant-Developments/AI-agent-assembly`, else 1), then the oldest; a qualifier that lost is logged
+  `outranked`. Priority only chooses among entries that already passed every check, never reorders the head or an in-order grant. At most `BACKFILL_MAX` GRANTED or CLAIMED entries may sit
   ahead of the oldest waiting entry (counted from entry states under the lock). The tier, latch, floor and memory gate refuse first,
-  exactly as before. A backfilled grant writes a `backfill` receipt (blocked id, blocker id and label, exclusion key, reason
+  exactly as before. The head's wait for an outside holder is bounded without a timer: the overtaker never shares the head's key, head
+  protection keeps the head's lane, floor and memory, at most `BACKFILL_MAX` overtakers run, the claim re-check revokes a lapsed
+  grant, every pass starts at the oldest entry, and `reserve` refuses `queue-ahead` while an entry waits. A backfilled grant writes a
+  `backfill` receipt (blocked id, blocker id (`res:<label>` for an outside holder) and label, exclusion key, `priority`, blockers with
+  `kind`, `pid` and `expires`, reason
   `head-excl-only`, the disk/lane/memory/CPU figures, in-flight count and cap) before its usual `granted` receipt. While OFF, advance
   grants nothing extra and writes one `backfill-shadow` receipt per (pivot, candidate) per 10 minutes. `out` gains `head_reason`,
   `backfilled` and `backfill_shadow`.
@@ -539,7 +546,7 @@ reverting that commit restores 1 (rollback procedure in the ADR) and the rules b
     `backfill-decision` receipt: `id`/`label` (candidate), `blocked_id` (head), `blocker_id`/`blocker_ids`, `outcome` (`granted` or
     `refused`), `reason`, `in_flight`, `cap`. `reason` is one of `qualified`, `key-overlap-pivot`, `key-overlap-skipped`,
     `no-requeue-capability`, `waiter-not-alive`, `disk-floor`, `lane-refusal`, `head-unprotected-disk`, `head-unprotected-lanes`,
-    `head-unprotected-lane3-margin`, `head-unprotected-lane4-margin`, `head-unprotected-budget`, `head-unprotected-hysteresis`, `cumulative-loss-cap`, `memory-gate`, `in-flight-cap`, `other`. `head-unprotected-hysteresis` is a grant refused only because head protection had less than `BACKFILL_HYSTERESIS` (4 GiB, ADR 0017 revision 13) of disk above the floor, or less than `BACKFILL_MEM_HYSTERESIS` (1 GiB, revision 19) between the head's projected memory and its limit: a new backfill grant needs floor + 4 GiB, while the claim-time recheck keeps the plain floor so free-space jitter between grant and claim does not revoke it (a larger drop still does). It only tightens; backfill still needs about three jobs' worth of headroom. `head-unprotected-lane3-margin` is a head whose own lane 3 would stay under the 160 GiB margin while the disk floor, the lane count and the tier all pass (see "Third lane disk margin"). An unchanged (head, candidate, outcome, reason, blocker set) is
+    `head-unprotected-lane3-margin`, `head-unprotected-lane4-margin`, `head-unprotected-budget`, `head-unprotected-hysteresis`, `cumulative-loss-cap`, `memory-gate`, `in-flight-cap`, `blocker-disqualified`, `outranked`, `other`. `head-unprotected-hysteresis` is a grant refused only because head protection had less than `BACKFILL_HYSTERESIS` (4 GiB, ADR 0017 revision 13) of disk above the floor, or less than `BACKFILL_MEM_HYSTERESIS` (1 GiB, revision 19) between the head's projected memory and its limit: a new backfill grant needs floor + 4 GiB, while the claim-time recheck keeps the plain floor so free-space jitter between grant and claim does not revoke it (a larger drop still does). It only tightens; backfill still needs about three jobs' worth of headroom. `head-unprotected-lane3-margin` is a head whose own lane 3 would stay under the 160 GiB margin while the disk floor, the lane count and the tier all pass (see "Third lane disk margin"). An unchanged (head, candidate, outcome, reason, blocker set) is
     not written again for 10 minutes. Logging only: it changes no decision, and a failure of the logger itself is swallowed. `other` is
     never emitted by the shipped code paths; it is how an unknown reason would be recorded, so the vocabulary stays closed.
 - Cumulative loss cap behind a floor-blocked head (SPE-188, ADR 0017 revision 15). While the oldest waiting entry cannot start even on an

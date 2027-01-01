@@ -984,3 +984,39 @@ ignores it and charges 100 GiB.
 | 18 | `python-gate` class (2 GiB, 2 jobs, 4 GiB, no exclusion key); whole-suite pytest to it, focused pytest and plain mypy light, every other shape unchanged; optional trust-file `class` for the local-CI recorder; no existing class value, floor or lane cap changed (SPE-216) |
 | 19 | Backfill grant memory margin: a new backfill grant needs `BACKFILL_MEM_HYSTERESIS` (1 GiB) between the head's projected memory and its limit; claim-time recheck unchanged; reuses `head-unprotected-hysteresis`; only tightens (HORO-2959) |
 | 20 | Workload-specific disk floors on a reviewed host profile (SPE-109, Decision N): per-class floors for `python-gate` (25 GiB) and the new `chrome-bench-isolated` (40 GiB) on the Intel development host only, taken only when argv proves the class; effective floor is the maximum over holders; one low-tier lane; emergency tier, latch, 50 GiB release, swap growth floor, memory gate, backfill, lane 3/4 margins unchanged; any other host and any unproven job stays 100 GiB |
+| 21 | Outside-queue reservations no longer disqualify bounded backfill (reverses the revision 9 rule, SPE-613, FOUNDER-20270101-POST-R1400-01 item 2): a live, in-time reservation without a queue id is a blocker of kind `outside-queue`; every other disqualification is logged as `blocker-disqualified`; among eligible candidates a worktree under `~/Bryant-Developments/AI-agent-assembly` is granted first, the rest logged `outranked`; FIFO, the head, floor (100 GiB), SPE-188 floor-only rule, lanes, keys, waiter and memory checks, `BACKFILL_MAX` 1 and the kill switch unchanged |
+
+## Revision 21: backfill past a head held by an outside reservation; AASM pick priority (SPE-613)
+
+Revision 9 made a reservation without a queue id (a job started with `disk-admission.py run` or `reserve` rather than through the queue)
+disqualify backfill, on the reasoning that such a holder has no known release path. Observed 2026-12-31: q002966 (`container-suite`, key
+`docker`) waited about 40 minutes behind the outside reservation `rec665` on `docker`; because that holder disqualified backfill, every
+independent follower waited too. The holder is in fact no less knowable than a claimed queue entry: `live_reservations` already drops a
+holder whose wrapper is gone or whose pid was reused (start-token compare) and marks an uninspectable or still-running-workload one
+`unresolved`. **This revision reverses revision 9's rule for exactly that case.** Authority: founder record FOUNDER-20270101-POST-R1400-01,
+item 2. Only `_excl_only_blockers`, its two callers and the candidate pick change.
+
+- **Blocker rule.** A clashing reservation with a `queue_id` behaves as before (it must match a CLAIMED entry by label and pid). One with no
+  `queue_id` is a blocker (`kind: outside-queue`, id `res:<label>`) when it is not past its time limit, not `unresolved` and the clash row
+  has keys. Everything else (orphan, unclaimed grant, past time limit, unresolved, stale queue id, no keys) still disqualifies, fail closed.
+  The claim-time re-check uses the same helper, so a grant made beside an outside holder is not revoked as `head-not-excl-only`, and one
+  whose holder then passes its time limit is.
+- **Visible stalls.** `_excl_only_blockers` returns `(blockers, why)`, `why` from a closed set (`past-ttl`, `unresolved`, `orphan`,
+  `unclaimed-grant`, `queue-id-mismatch`, `no-keys`, `holder-unknown`). A head disqualified that way writes one `backfill-decision`
+  `blocker-disqualified` receipt with `blocker_why`, against the head, deduplicated per 10 minutes like the others. Receipt `blockers` carry
+  `kind`, `pid` and `expires`; `backfill` and `backfill-decision` carry `priority`.
+- **Priority among eligible candidates only.** The scan is the same FIFO scan, and a refused or qualifying entry still adds its keys to the
+  skipped set, so a later entry never overtakes an earlier one on a shared key. Of the entries that qualify, the pass grants the lowest rank,
+  then the oldest: rank 0 is an entry whose real worktree path is under `account_home()/Bryant-Developments/AI-agent-assembly` (compared on
+  path components, constant `PRIORITY_WORKTREE_ROOT`, no flag file), rank 1 everything else. A qualifier that lost is logged `outranked`.
+  Priority never reorders the head or an in-order grant and never skips the floor, lane, budget, key, waiter, head-protection or memory-gate
+  check: it only chooses between candidates that already passed them. With `BACKFILL_MAX` above 1 the scan repeats beside each grant.
+- **Bounded wait for the head, with no aging timer.** A 'stop backfilling after N seconds' rule cannot help a head that waits on a key
+  (only the holder's exit releases it) and would recreate the stall, so the bound is structural: an overtaker never shares the head's key;
+  `_protects_head` keeps the head's lane, 100 GiB floor plus 4 GiB margin and memory; at most `BACKFILL_MAX` (1) overtakers are in flight,
+  counted from entry states under the lock; the claim-time re-check revokes a grant whose protection lapsed; every pass starts from the
+  oldest entry; and `_reserve` refuses `queue-ahead` while an entry waits, so an outside job cannot take the key ahead of a waiting head.
+  When the holder exits, the head is granted first.
+- **Unchanged.** The 100 GiB floor, the SPE-188 floor-only rule (a floor-refused head beside an outside holder has a second refusal and gets
+  no backfill) and its loss cap, lanes and tiers, the memory gate, `BACKFILL_ENABLED` as the kill switch, `BACKFILL_MAX` 1, `BACKFILL_GRANT_S`.
+- **Rollback.** Revert the pull request; revision 9's rule returns and the decision vocabulary loses the two new reasons.
