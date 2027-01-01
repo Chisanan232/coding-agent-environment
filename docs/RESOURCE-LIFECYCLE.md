@@ -316,3 +316,22 @@ campaign, stays. Nothing here removes a volume by age alone.
 **Host free space lags.** Docker Desktop returns freed blocks to macOS lazily; judge a reclaim by host free space measured later,
 not by `docker system df` alone.
 
+
+### Moving Docker's disk image to the external volume: readiness only (SPE-611)
+
+`scripts/docker-external-readiness.py` is read-only and answers "is it safe to ask the founder to move `Docker.raw` to the enrolled volume".
+It never starts, stops, moves, prunes or configures Docker and never writes `Docker.raw` or `settings-store.json`.
+
+| Subcommand | Verifies |
+|---|---|
+| `check --json [--manifest-out F]` | Volume identity against the enrolment (exists, is a real mount point, UUID equals the enrolled one; unmounted, a plain directory or a changed UUID is FAIL with a named reason); target free >= 1.5 x allocated `Docker.raw`; internal free after a rollback copy still >= the admission floor (`HEAVY_FLOOR`, never lowered); `Docker.raw` present, allocated vs virtual size, sparse; quiet window (no CLAIMED/GRANTED container-suite or `docker` queue entry); the one-off saving and the measured per-job fall (NOT_MEASURED when the evidence is insufficient). `--manifest-out` records image ids/tags and volume names. A stopped Docker is NOT_RUN (verdict INCOMPLETE), never started. |
+| `compare --manifest BEFORE --manifest AFTER` | Any image, tag or volume present before and missing after (exit 1). Additions are not a loss. |
+| `plan [--measure]` | The restart and rollback steps; a copy-time estimate only with `--measure` (one temp file <= 256 MiB on the verified volume, deleted afterwards), otherwise NOT_MEASURED. |
+
+`docker_volume_ok()` (importable) is the guard a `docker`-keyed job asks: OK while Docker's `DataFolder` is not on the enrolled volume (today
+always, no behaviour change); once it is, OK only while the identity check passes, else REFUSE so the job waits and never falls back to the
+internal disk. It is not wired into `heavy-run` or the scheduler yet; the later reviewed change is one call in the `docker`-key start path:
+`ok, why = docker_volume_ok(); if not ok: stay pending with why`.
+
+Explicitly NOT done: no Docker restart, no migration, no prune or deletion, no Docker Desktop setting change. The move itself stays Docker
+Desktop's own Settings > Resources > Advanced > Disk image location, under a separate founder approval, with the guard wired first.
