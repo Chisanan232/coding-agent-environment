@@ -1,0 +1,459 @@
+{
+  "schema": 1,
+  "decision": "FOUNDER-20270101-M3-AUTONOMY-01 (enrol ONLY horonomy/fornax-infra for #31 and the Circinus runners horonomy/eridanus and horonomy/horologium); SPE-607",
+  "ops": [
+    {
+      "op": "add_repo",
+      "file": "local_first",
+      "repo": "horonomy/fornax-infra",
+      "entry": {
+        "checks": [
+          {
+            "name": "compose-config",
+            "argv": [
+              "docker",
+              "compose",
+              "config",
+              "--quiet"
+            ]
+          },
+          {
+            "name": "tf-fmt",
+            "argv": [
+              "terraform",
+              "fmt",
+              "-check",
+              "-recursive",
+              "infra/"
+            ]
+          },
+          {
+            "name": "tf-init-beta",
+            "argv": [
+              "terraform",
+              "-chdir=infra/envs/beta",
+              "init",
+              "-backend=false",
+              "-input=false"
+            ]
+          },
+          {
+            "name": "tf-validate-beta",
+            "argv": [
+              "terraform",
+              "-chdir=infra/envs/beta",
+              "validate"
+            ]
+          },
+          {
+            "name": "tf-init-prod",
+            "argv": [
+              "terraform",
+              "-chdir=infra/envs/prod",
+              "init",
+              "-backend=false",
+              "-input=false"
+            ]
+          },
+          {
+            "name": "tf-validate-prod",
+            "argv": [
+              "terraform",
+              "-chdir=infra/envs/prod",
+              "validate"
+            ]
+          },
+          {
+            "name": "tf-init-cloudflare",
+            "argv": [
+              "terraform",
+              "-chdir=infra/envs/cloudflare",
+              "init",
+              "-backend=false",
+              "-input=false"
+            ]
+          },
+          {
+            "name": "tf-validate-cloudflare",
+            "argv": [
+              "terraform",
+              "-chdir=infra/envs/cloudflare",
+              "validate"
+            ]
+          },
+          {
+            "name": "scripts-unittest",
+            "argv": [
+              "python3",
+              "-P",
+              "-B",
+              "-c",
+              "import os,sys,unittest; d='scripts'; sys.exit(0) if not os.path.isdir(d) else unittest.main(module=None, argv=['unittest','discover','-s',d,'-p','test_*.py','-q'])"
+            ]
+          },
+          {
+            "name": "wif-trust",
+            "argv": [
+              "python3",
+              "-P",
+              "-B",
+              "-c",
+              "import os,runpy; p='scripts/check_wif_trust.py'; os.path.exists(p) and runpy.run_path(p, run_name='__main__')"
+            ]
+          }
+        ],
+        "max_age_hours": 24,
+        "pinned_paths": [
+          ".github/workflows/**",
+          "docker-compose.yml",
+          ".terraform.lock.hcl",
+          "**/.terraform.lock.hcl",
+          "*.tf.json",
+          "**/*.tf.json",
+          "*.tfvars",
+          "**/*.tfvars",
+          "*.tfvars.json",
+          "**/*.tfvars.json",
+          "*.tftest.hcl",
+          "**/*.tftest.hcl",
+          "unittest.py",
+          "unittest/**",
+          "scripts/unittest.py",
+          "scripts/unittest/**"
+        ],
+        "not_covered": [
+          "hosted jobs 'lint' (just test) and 'fmt-and-validate' run on ubuntu-latest with terraform 1.16.0; locally the installed terraform runs fmt, init -backend=false and validate for beta, prod and cloudflare, which needs the provider registry reachable",
+          "the justfile is not pinned so a PR that adds a step to 'just test' (as FORNX-526 does) stays coverable; the two python checks run those added steps directly and pass vacuously when scripts/ is absent, so the exact-head review must read any justfile or scripts/ diff and may not rely on the exit code alone",
+          "terraform plan/apply and any real backend are never run; no credentials are used",
+          "SonarCloud Code Analysis is an external check and is not reproduced locally"
+        ]
+      }
+    },
+    {
+      "op": "add_repo",
+      "file": "local_first",
+      "repo": "horonomy/eridanus",
+      "entry": {
+        "checks": [
+          {
+            "name": "just-check",
+            "argv": [
+              "just",
+              "check"
+            ]
+          },
+          {
+            "name": "pg-storage",
+            "argv": [
+              "uv",
+              "run",
+              "--no-sync",
+              "--no-build",
+              "pytest",
+              "python/eridanus_storage/tests/"
+            ]
+          },
+          {
+            "name": "pg-worker",
+            "argv": [
+              "uv",
+              "run",
+              "--no-sync",
+              "--no-build",
+              "pytest",
+              "python/eridanus_worker/tests/"
+            ]
+          },
+          {
+            "name": "pg-control-plane",
+            "argv": [
+              "uv",
+              "run",
+              "--no-sync",
+              "--no-build",
+              "pytest",
+              "python/eridanus_control_plane/tests/"
+            ]
+          },
+          {
+            "name": "rust-fmt",
+            "argv": [
+              "cargo",
+              "fmt",
+              "--all",
+              "--check"
+            ]
+          },
+          {
+            "name": "rust-clippy",
+            "argv": [
+              "cargo",
+              "clippy",
+              "--workspace",
+              "--all-targets",
+              "--locked",
+              "--",
+              "-D",
+              "warnings"
+            ]
+          },
+          {
+            "name": "rust-build",
+            "argv": [
+              "cargo",
+              "build",
+              "--workspace",
+              "--locked"
+            ]
+          },
+          {
+            "name": "rust-test",
+            "argv": [
+              "cargo",
+              "test",
+              "--workspace",
+              "--locked"
+            ]
+          },
+          {
+            "name": "ts-lint",
+            "argv": [
+              "pnpm",
+              "--dir",
+              "web/eridanus-investigator",
+              "run",
+              "lint"
+            ]
+          },
+          {
+            "name": "ts-test",
+            "argv": [
+              "pnpm",
+              "--dir",
+              "web/eridanus-investigator",
+              "test"
+            ]
+          },
+          {
+            "name": "ts-build",
+            "argv": [
+              "pnpm",
+              "--dir",
+              "web/eridanus-investigator",
+              "run",
+              "build"
+            ]
+          }
+        ],
+        "max_age_hours": 24,
+        "pinned_paths": [
+          ".github/workflows/**",
+          "scripts/**",
+          "justfile",
+          "Cargo.toml",
+          "**/Cargo.toml",
+          "Cargo.lock",
+          "**/Cargo.lock",
+          "rust-toolchain.toml",
+          ".cargo/**",
+          "pyproject.toml",
+          "**/pyproject.toml",
+          "uv.lock",
+          "conftest.py",
+          "**/conftest.py",
+          "package.json",
+          "**/package.json",
+          "pnpm-lock.yaml",
+          "pnpm-workspace.yaml",
+          ".npmrc",
+          "tsconfig*.json",
+          "**/tsconfig*.json",
+          "*.config.*",
+          "**/*.config.*",
+          "node_modules",
+          "node_modules/**",
+          "**/node_modules/**",
+          "sonar-project.properties"
+        ],
+        "not_covered": [
+          "hosted workflow security-scan (gitleaks, cargo audit, pip-audit, pnpm audit) needs network advisory databases and is not reproduced locally; its jobs are separate required checks and stay NOT_VERIFIED",
+          "hosted install steps (uv sync --locked --all-packages --no-build with by-name --no-binary-package exemptions, pnpm install --frozen-lockfile) are replaced by a pre-synced worktree; the local run must be preceded by them and the record does not prove them",
+          "the three Postgres-backed pytest suites need the local Postgres the hosted job provides as a service; without it the three pg-* checks fail and the record is NOT_VERIFIED",
+          "SonarCloud Code Analysis is an external check and is not reproduced locally"
+        ]
+      }
+    },
+    {
+      "op": "add_repo",
+      "file": "local_first",
+      "repo": "horonomy/horologium",
+      "entry": {
+        "checks": [
+          {
+            "name": "rust-fmt",
+            "argv": [
+              "cargo",
+              "fmt",
+              "--all",
+              "--",
+              "--check"
+            ]
+          },
+          {
+            "name": "rust-clippy",
+            "argv": [
+              "cargo",
+              "clippy",
+              "--workspace",
+              "--all-targets",
+              "--",
+              "-D",
+              "warnings"
+            ]
+          },
+          {
+            "name": "rust-test",
+            "argv": [
+              "cargo",
+              "test",
+              "--workspace"
+            ]
+          },
+          {
+            "name": "python-ruff",
+            "argv": [
+              "uv",
+              "run",
+              "--no-sync",
+              "ruff",
+              "check",
+              "."
+            ]
+          },
+          {
+            "name": "python-ruff-format",
+            "argv": [
+              "uv",
+              "run",
+              "--no-sync",
+              "ruff",
+              "format",
+              "--check",
+              "."
+            ]
+          },
+          {
+            "name": "python-mypy",
+            "argv": [
+              "uv",
+              "run",
+              "--no-sync",
+              "mypy",
+              "python"
+            ]
+          },
+          {
+            "name": "python-pytest",
+            "argv": [
+              "uv",
+              "run",
+              "--no-sync",
+              "pytest"
+            ]
+          },
+          {
+            "name": "node-biome",
+            "argv": [
+              "pnpm",
+              "exec",
+              "biome",
+              "check",
+              "."
+            ]
+          },
+          {
+            "name": "web-typecheck",
+            "argv": [
+              "pnpm",
+              "--filter",
+              "@horologium/web",
+              "typecheck"
+            ]
+          },
+          {
+            "name": "web-test",
+            "argv": [
+              "pnpm",
+              "--filter",
+              "@horologium/web",
+              "test"
+            ]
+          },
+          {
+            "name": "edge-typecheck",
+            "argv": [
+              "pnpm",
+              "--filter",
+              "edge",
+              "typecheck"
+            ]
+          },
+          {
+            "name": "edge-test",
+            "argv": [
+              "pnpm",
+              "--filter",
+              "edge",
+              "test"
+            ]
+          }
+        ],
+        "max_age_hours": 24,
+        "pinned_paths": [
+          ".github/workflows/**",
+          "scripts/**",
+          "xtask/**",
+          "Cargo.toml",
+          "**/Cargo.toml",
+          "Cargo.lock",
+          "**/Cargo.lock",
+          "rust-toolchain.toml",
+          "clippy.toml",
+          ".cargo/**",
+          "pyproject.toml",
+          "**/pyproject.toml",
+          "uv.lock",
+          "**/uv.lock",
+          "ruff.toml",
+          "mypy.ini",
+          "pytest.ini",
+          "conftest.py",
+          "**/conftest.py",
+          "package.json",
+          "**/package.json",
+          "pnpm-lock.yaml",
+          "pnpm-workspace.yaml",
+          "biome.json",
+          "biome.jsonc",
+          ".npmrc",
+          "tsconfig*.json",
+          "**/tsconfig*.json",
+          "*.config.*",
+          "**/*.config.*",
+          "node_modules",
+          "node_modules/**",
+          "**/node_modules/**",
+          "sonar-project.properties"
+        ],
+        "not_covered": [
+          "hosted job 'Rust' step 'Free disk space', 'build' and 'Contracts drift gate' (cargo build --workspace; cargo run -p xtask -- contracts; git diff --exit-code -- contracts/): not in the minimal set; add 'cargo build --workspace' and the drift gate before first use if the PR touches contracts/ or xtask/",
+          "hosted job 'Local E2E' (golden/smoke/MCP-contract pytest suites against built server and runner binaries) needs a Postgres on port 55441; not in the minimal set",
+          "hosted 'Node' steps web build, docs-site typecheck/build, site build and scripts/check-no-stale-hostname.sh are not in the minimal set",
+          "'Python' step 'uv sync --locked' is replaced by a pre-synced environment: the local run must be preceded by uv sync --locked in the worktree (not recorded by the check)",
+          "SonarCloud Code Analysis is an external check and is not reproduced locally",
+          "Rust tests need HOROLOGIUM_TEST_DATABASE_URL pointing at a postgres:16 database; the DB-backed tests need it in the environment of the run and the check does not set it, so a record made without it is NOT_VERIFIED"
+        ]
+      }
+    }
+  ]
+}
