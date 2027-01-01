@@ -45,6 +45,15 @@ class Apply(Case):
     def test_ineligible_command_reports_reason_and_keeps_legacy(self):
         a = self.args(cmd=('cargo', 'build', '--target-dir', '/x')); route, err = self.run_default(a); self.assertIsNone(route); self.assertIn('not used', err); self.assertEqual(a.bytes, 10 * G)
         self.assertEqual([n for n in os.listdir(self.e.res) if n.endswith('.res')], [])
+    def test_declared_cargo_target_dir_routes_a_pipe_script_and_undeclared_stays_internal(self):
+        f = os.path.join(tempfile.mkdtemp(dir=BASE), 's.sh'); open(f, 'w').write('cd /w\n/x/.cargo/bin/cargo nextest run -p a 2>&1 | tail -20\n')
+        a = self.args(cmd=('bash', f)); route, err = self.run_default(a); self.assertIsNone(route); self.assertEqual(a.bytes, 10 * G)          # undeclared: legacy
+        a = self.args(extra=('--cargo-target-dir', self.e.orig), cmd=('bash', f)); route, err = self.run_default(a)
+        self.assertIsNotNone(route, err); self.assertEqual(a.bytes, 2 * G); self.assertTrue(route['plan']['target'].startswith(self.e.mount))
+    def test_declared_script_that_sets_its_own_target_stays_internal(self):
+        f = os.path.join(tempfile.mkdtemp(dir=BASE), 's.sh'); open(f, 'w').write('export CARGO_TARGET_DIR=/x\ncargo build\n')
+        a = self.args(extra=('--cargo-target-dir', self.e.orig), cmd=('bash', f)); route, err = self.run_default(a)
+        self.assertIsNone(route); self.assertEqual(a.bytes, 10 * G); self.assertEqual([n for n in os.listdir(self.e.res) if n.endswith('.res')], [])
     def test_kill_switch(self):
         env = dict(self.env, CAE_EXTERNAL_TARGET='off'); a = self.args(); route, err = self.run_default(a, env); self.assertIsNone(route); self.assertIn('disabled', err)
     def test_absent_volume_is_pending_never_an_internal_fallback(self):

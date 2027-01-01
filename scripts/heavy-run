@@ -572,7 +572,7 @@ def default_external(args, env):
             return None
         original = da._cargo_target_dir(env, da.account_home(), os.getcwd(), args.command)
         plan, why = ext.begin(args.command, args.workload_class, enrolment, original, args.label, os.getpid(), args.bytes, da, env=env, hdd_route=hdd,
-                              wait_s=args.max_wait_s, poll_s=POLL_S)
+                              wait_s=args.max_wait_s, poll_s=POLL_S, declared=bool(args.cargo_target_dir))
     except (Exception, SystemExit) as exc:  # noqa: BLE001 - routing is an optimisation: any failure (even a library that exits at import) is the legacy path, never a failed or silently skipped job
         if isinstance(exc, SystemExit) and _TERMINATING:
             raise   # SIGTERM/SIGHUP asked this wrapper to stop: unwind (cancel/release), never start the internal path

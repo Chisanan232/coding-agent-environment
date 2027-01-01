@@ -16,6 +16,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -46,12 +47,18 @@ def strip_launchers(argv):
     return argv[i:]
 
 
+def _plain_text(text):
+    """The text, or None when it holds anything but printable ASCII, tab and newline: Python's strip()/splitlines() treat \\x0b, \\x0c, NBSP and other
+    Unicode spaces as whitespace or line ends that bash does not, so `\\x0b#; cmd` would read as a comment here and run in the shell."""
+    return None if re.search(r'[^\x20-\x7e\t\n]', text) else text
+
+
 def script_text(argv):
     """Top-level text of `sh|bash|zsh -c TEXT` or `sh|bash|zsh FILE`, else None (a nested script is not followed)."""
     if len(argv) < 2 or os.path.basename(argv[0]) not in SHELLS:
         return None
     if argv[1] == '-c':
-        return argv[2] if len(argv) > 2 else None
+        return _plain_text(argv[2]) if len(argv) > 2 else None
     if argv[1].startswith('-'):
         return None
     try:
@@ -59,7 +66,7 @@ def script_text(argv):
             data = handle.read(SCRIPT_MAX + 1)
     except OSError:
         return None
-    return None if len(data) > SCRIPT_MAX else data.decode('utf-8', 'replace')   # a script longer than the bound is never judged by its first part
+    return None if len(data) > SCRIPT_MAX else _plain_text(data.decode('utf-8', 'replace'))   # a script longer than the bound is never judged by its first part
 
 
 CHDIR_FLAGS = ('--manifest-path', '-C')
@@ -174,6 +181,111 @@ def target_is_ours(command):
     return True, None
 
 
+SAFE_ASSIGN = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)=(/[A-Za-z0-9_./-]*|[A-Za-z0-9_.-]*)')
+ASSIGN_DENY = re.compile(r'(CARGO|RUST|LD_|DYLD_|PATH$|HOME$|SHELL|BASH|IFS$|ENV$|CC$|CXX$|AR$|CDPATH|TMP|TEMP|PWD|OLDPWD|PS4|PROMPT|CFLAGS|CXXFLAGS|LDFLAGS)', re.I)
+SAFE_ECHO = re.compile(r'echo(\s+("[^"`$\\]*(\$\{[A-Za-z_][A-Za-z0-9_]*(\[[0-9]+\])?\}[^"`$\\]*)*"|\'[^\'`]*\'|[A-Za-z0-9_=.,:/-]+))*')
+SAFE_FIND = re.compile(r"find(\s+([A-Za-z0-9_./-]+|'[^'`$\\]*'))+\s+-exec\s+touch\s+\{\}\s+\+")
+FIND_PREDICATES = {'-name', '-iname', '-path', '-type', '-maxdepth', '-mindepth', '-newer', '-not', '!', '-o', '-a'}
+SAFE_CD = re.compile(r'cd\s+[A-Za-z0-9_@%+=:,./-]+')
+SAFE_SET = re.compile(r'set(\s+-[euo]+|\s+pipefail)*')
+PIPE_SINKS = {'tail', 'head', 'grep', 'wc'}
+CARGO_OUTPUT_FLAGS = re.compile(r'^(-Z|--out-dir|--artifact-dir|-Zunstable)', re.I)
+
+
+def _cargo_path_ok(path):
+    """A bare `cargo`, or an absolute path to the cargo in a user's ~/.cargo/bin or a system bin directory (never an arbitrary `/x/y/cargo`)."""
+    return path == 'cargo' or (os.path.isabs(path) and os.path.basename(path) == 'cargo' and (
+        path.endswith('/.cargo/bin/cargo') or path in ('/opt/homebrew/bin/cargo', '/usr/local/bin/cargo', '/usr/bin/cargo')) and '..' not in path)
+
+
+def _find_ok(line):
+    """A SAFE_FIND line whose every dash word is a read-only predicate before the single final `-exec touch {} +` (no -delete, -ok, -fprint ...)."""
+    if not SAFE_FIND.fullmatch(line):
+        return False
+    body = line[:line.rindex('-exec')]
+    words = shlex.split(body)[1:]
+    return all(w in FIND_PREDICATES for w in words if w.startswith('-')) and not any(w.startswith('/') or '..' in w or w.startswith('~') for w in words)
+
+
+def _split_pipes(line):
+    """(segments, line with quoted text blanked) - the line split on `|` outside quotes, or (None, line) for an unbalanced quote."""
+    segments, current, bare, quote = [], [], [], None
+    for ch in line:
+        if quote:
+            current.append(ch); bare.append(' ')
+            if ch == quote:
+                quote = None
+        elif ch in '\'"':
+            quote = ch; current.append(ch); bare.append(' ')
+        elif ch == '|':
+            segments.append(''.join(current).strip()); current = []; bare.append(ch)
+        else:
+            current.append(ch); bare.append(ch)
+    if quote:
+        return None, ''.join(bare)
+    segments.append(''.join(current).strip())
+    return segments, ''.join(bare)
+
+
+def declared_script_is_ours(command):
+    """(True, None) when `bash|sh|zsh FILE` is a shell file the owner declared a --cargo-target-dir for (SPE-610) and EVERY line is one of a few known-safe
+    shapes, so the wrapper's exported CARGO_TARGET_DIR reaches every cargo it runs: a literal `cd`, a literal `NAME=value` assignment, a plain `echo`, `find ... -exec
+    touch {} +`, `set -eu`, and a built-in cargo command (`cargo`, an absolute `.../cargo`, or a variable assigned one) optionally followed by `2>&1` and a pipe into
+    tail/head/grep/wc. Anything else (compound keywords, another script or interpreter, env/time launchers, variable command names, backticks, a cargo alias, -Z or
+    an output-dir option, a protected name) refuses the whole file, which then stays internal at the full charge. An inline `-c` text, another interpreter, a file over
+    the read bound or one that cannot be read never qualifies. Nothing is executed or followed."""
+    command = list(command)
+    if len(command) != 2 or os.path.basename(command[0]) not in SHELLS or command[1].startswith('-'):
+        return False, 'only a plain shell file qualifies when the target is declared'
+    text = script_text(command)
+    if text is None:
+        return False, 'the script file is unreadable or over the read bound'
+    if DENY_RE.search(text) or DENY_RE.search(command[1] + '\n' + os.getcwd()):
+        return False, 'the script or its location names a protected or private location'
+    if OWN_TARGET_RE.search(text) or '\\' in text or '`' in text or '$(' in text:
+        return False, 'the script could set its own Cargo target, build directory, home or config, or uses a construct the check cannot read'
+    cargos = set()
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        where = 'line %d' % number
+        if SAFE_CD.fullmatch(line) or _find_ok(line) or SAFE_SET.fullmatch(line) or SAFE_ECHO.fullmatch(line):
+            continue
+        match = SAFE_ASSIGN.fullmatch(line)
+        if match:
+            if ASSIGN_DENY.match(match.group(1)):
+                return False, '%s assigns a variable that could change the build environment' % where
+            cargos.discard(match.group(1))   # the latest assignment decides
+            if _cargo_path_ok(match.group(2)):
+                cargos.add(match.group(1))
+            continue
+        line = re.sub(r'^\$\{([A-Za-z_][A-Za-z0-9_]*)\}', r'$\1', line)   # ${C} as the command word is the same variable as $C
+        if '$' in re.sub(r'^\$[A-Za-z_][A-Za-z0-9_]*', '', line):
+            return False, '%s expands a variable anywhere but the command word' % where
+        segments, bare = _split_pipes(line)
+        if segments is None or '||' in bare or any(c in bare.replace('2>&1', '') for c in ';&<>{}()!*?[]~'):
+            return False, '%s uses a shell construct the check does not allow' % where
+        try:
+            head = shlex.split(segments[0].replace('2>&1', ' '))
+        except ValueError:
+            return False, '%s cannot be parsed' % where
+        if head and re.fullmatch(r'\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?', head[0]) and re.sub(r'[${}]', '', head[0]) in cargos:
+            head[0] = 'cargo'
+        if not head or not _cargo_path_ok(head[0]):
+            return False, '%s is not a plain cargo command' % where
+        ok, why = _cargo_words_ok(head)
+        if not ok:
+            return False, '%s: %s' % (where, why)
+        if any(CARGO_OUTPUT_FLAGS.match(w) for w in head[1:]):
+            return False, '%s uses an unstable or output-directory option' % where
+        for sink in segments[1:]:
+            words = shlex.split(sink.replace('2>&1', ' ')) if sink else []
+            if not words or words[0] not in PIPE_SINKS:
+                return False, '%s pipes into something other than tail, head, grep or wc' % where
+    return True, None
+
+
 def external_target_for(original, build_root):
     """Mirror path for one original target. The hash keeps two different originals apart; the same original always maps to the same
     directory, so a warm incremental cache is reused across jobs exactly as the internal one was."""
@@ -196,7 +308,7 @@ def load_enrolment(path, reader):
     return doc, None
 
 
-def plan(command, workload_class, enrolment_path, original_target, label, owner_pid, charge_bytes, da, env=None, host=None, hdd_route=None):
+def plan(command, workload_class, enrolment_path, original_target, label, owner_pid, charge_bytes, da, env=None, host=None, hdd_route=None, declared=False):
     """(plan dict, None) or (None, reason). On success a reservation EXISTS and the caller must release it with release_plan().
     `da` is the loaded disk-admission module (live volume reads and the proof format), `hdd_route` the supported writer module."""
     env = os.environ if env is None else env
@@ -212,6 +324,8 @@ def plan(command, workload_class, enrolment_path, original_target, label, owner_
     if DENY_RE.search(os.path.realpath(original_target)) or DENY_RE.search(os.getcwd()):
         return None, 'target or working directory is protected or may hold private data'
     ok, why = target_is_ours(command)
+    if not ok and declared:   # the owner declared --cargo-target-dir, so the wrapper's export is the job's target: judge the shell file by what could override it
+        ok, why = declared_script_is_ours(command)
     if not ok:
         return None, why
     enrol, why = load_enrolment(enrolment_path, da.read_small_json_file)
@@ -262,14 +376,14 @@ def volume_present(plan_, da):
 
 
 def begin(command, workload_class, enrolment_path, original_target, label, owner_pid, charge_bytes, da, env=None, host=None, hdd_route=None,
-          wait_s=3600, poll_s=15, notify=None, sleep=time.sleep, clock=time.monotonic):
+          wait_s=3600, poll_s=15, notify=None, sleep=time.sleep, clock=time.monotonic, declared=False):
     """(plan, None) | (None, why) | (None, 'pending-timeout: ...'). Like plan(), except that an eligible job on an enrolled host whose volume is
     absent or is a different volume WAITS (bounded by wait_s, polling poll_s) instead of falling back: nothing is reserved while it waits, and a timeout
     returns pending-timeout so the caller reports that the command was NOT started. Every other refusal returns at once (legacy path)."""
     notify = notify or (lambda m: print('heavy-run: ' + m, file=sys.stderr))
     deadline, last = clock() + wait_s, None
     while True:
-        p, why = plan(command, workload_class, enrolment_path, original_target, label, owner_pid, charge_bytes, da, env=env, host=host, hdd_route=hdd_route)
+        p, why = plan(command, workload_class, enrolment_path, original_target, label, owner_pid, charge_bytes, da, env=env, host=host, hdd_route=hdd_route, declared=declared)
         if p is not None or not str(why).startswith(VOLUME_ABSENT):
             return p, why
         if clock() >= deadline:
