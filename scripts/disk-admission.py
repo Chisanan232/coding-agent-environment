@@ -2164,6 +2164,23 @@ def _read_queue_entry(path):
     return entry
 
 
+# SPE-613: among ELIGIBLE backfill candidates, a worktree under this directory of the account home is picked first (rank 0, else 1).
+# A code constant, not a flag: the rank never skips a floor, lane, budget, key, waiter or memory check, never reorders the head or an
+# in-order grant, and only chooses between candidates that already qualified.
+PRIORITY_WORKTREE_ROOT = ('Bryant-Developments', 'AI-agent-assembly')
+
+
+def _priority_rank(entry):
+    """0 when the entry's worktree is under account_home()/PRIORITY_WORKTREE_ROOT (real path, compared on path components so
+    'AI-agent-assembly-x' does not match), else 1. Any failure reading either path ranks 1: no priority is ever assumed."""
+    try:
+        root = Path(os.path.realpath(account_home().joinpath(*PRIORITY_WORKTREE_ROOT))).parts
+        tree = Path(os.path.realpath(entry['worktree'])).parts
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError):
+        return 1
+    return 0 if tree[:len(root)] == root else 1
+
+
 def _queue_order(entry):
     """FIFO position: the inherited `order` of a backfill re-queue (SPE-176), else seq; seq breaks ties. Every ordering decision uses
     this key, so a replacement keeps its original place without ever reusing an id."""
@@ -2713,13 +2730,63 @@ def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, h
                 out['reason'] = 'no heavy lane at tier %s' % result['tier']
                 return out
             drained_keys = set()
+            pick = [None, []]   # SPE-613: [(qualifier, verdict, rank) to grant, the qualifiers it outranked]
+
+            def scan(candidates):
+                """Evaluate later entries in FIFO order as backfill candidates (the keys of each join the skipped set) and hold the best one:
+                the lowest _priority_rank, the oldest among equals. True when the pass must return now (shadow mode reached its cap)."""
+                nonlocal in_use, reserved
+                drained = set()
+                for cand in candidates:
+                    if (drain_keys | drained_keys | drained) & _excl_id_set(cand):
+                        drained |= _excl_id_set(cand)
+                        backfill['keys'] |= _excl_id_set(cand)
+                        continue
+                    if pick[0] is not None:
+                        # One qualifier is held: a later entry can only beat it by a better rank, so everything else is left unevaluated
+                        # (its keys still hold every later same-key entry behind it) and an AASM pick ends the scan.
+                        if pick[0][2] == 0:
+                            break
+                        if _priority_rank(cand) != 0:
+                            backfill['keys'] |= _excl_id_set(cand)
+                            continue
+                    verdict = _backfill_candidate(state_path, cand, backfill, host, result, live, orphans, granted, entries, now, in_use,
+                                                  reserved, lanes, waiter_fn)
+                    if verdict == 'stop':
+                        break
+                    if verdict is None:
+                        continue
+                    if not BACKFILL_ENABLED:
+                        # The shadow never runs the SPE-117 memory-admission check: that check writes the shared latch state, so asking it
+                        # would let a disabled feature change live admission. The band and memory projection of _protects_head apply.
+                        if not _recent_backfill_shadow(queue_dir(state_path) / 'receipts.jsonl', backfill['pivot'], cand['id'], now):
+                            _queue_receipt(state_path, 'backfill-shadow', cand, now, memory_gate='not-asked', **verdict)
+                        out['backfill_shadow'].append(cand['id'])
+                        # Judge a later shadow candidate beside this one, exactly as the enabled pass would after granting it.
+                        shadow = dict(cand, state='GRANTED', grant={'at': iso_utc(now), 'expires': iso_utc(now + timedelta(seconds=BACKFILL_GRANT_S))})
+                        granted.append(shadow)
+                        in_use += 1
+                        reserved += cand['bytes']
+                        backfill['keys'] |= _excl_id_set(cand)
+                        backfill['taken'] += 1
+                        if backfill['in_flight'] + backfill['taken'] >= BACKFILL_MAX:
+                            return True
+                        continue
+                    backfill['keys'] |= _excl_id_set(cand)
+                    rank = _priority_rank(cand)
+                    if pick[0] is None or rank < pick[0][2]:
+                        if pick[0] is not None:
+                            pick[1].append(pick[0][0])
+                        pick[0] = (cand, verdict, rank)
+                return False
+
             ordinary_granted = lambda: [qid for qid in out['granted'] if qid not in maintenance_granted]
 
             # First in, first out: grant the head, then try the next with the budget recomputed beside the new grant, and stop at the
             # first entry that does not fit (the pivot). A later entry overtakes it only through bounded backfill: the pivot is blocked
             # solely by an exclusion key a claimed running job holds, the candidate shares no key with the pivot or any skipped entry,
             # passes every lane check and leaves room for the pivot once its blocker releases (_backfill_candidate).
-            for nxt in waiting:
+            for i, nxt in enumerate(waiting):
                 if (drain_keys | drained_keys) & _excl_id_set(nxt):
                     # Held back, but only this key: the entry is skipped (it is never a pivot) and later entries on the same key cannot
                     # overtake it; entries on other keys keep being granted in order.
@@ -2730,40 +2797,33 @@ def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, h
                         out['reason'] = 'maintenance-drain: %s waits for the maintenance job on its exclusion key' % nxt['id']
                     continue
                 if backfill is not None:
-                    verdict = _backfill_candidate(state_path, nxt, backfill, host, result, live, orphans, granted, entries, now, in_use,
-                                                  reserved, lanes, waiter_fn)
-                    if verdict == 'stop':
+                    if scan(waiting[i:]):
                         return out
-                    if verdict is None:
-                        continue
-                    if not BACKFILL_ENABLED:
-                        # The shadow never runs the SPE-117 memory-admission check: that check writes the shared latch state, so asking it
-                        # would let a disabled feature change live admission. The band and memory projection of _protects_head apply.
-                        if not _recent_backfill_shadow(queue_dir(state_path) / 'receipts.jsonl', backfill['pivot'], nxt['id'], now):
-                            _queue_receipt(state_path, 'backfill-shadow', nxt, now, memory_gate='not-asked', **verdict)
-                        out['backfill_shadow'].append(nxt['id'])
-                        # Judge a later shadow candidate beside this one, exactly as the enabled pass would after granting it.
-                        shadow = dict(nxt, state='GRANTED', grant={'at': iso_utc(now), 'expires': iso_utc(now + timedelta(seconds=BACKFILL_GRANT_S))})
-                        granted.append(shadow)
-                        in_use += 1
-                        reserved += nxt['bytes']
-                    else:
+                    # Grant the held qualifier, then (BACKFILL_MAX > 1) scan what is left beside it, as each earlier grant was followed by
+                    # the next entry. At the shipped cap of 1 this is exactly one pick per pass.
+                    while pick[0] is not None:
+                        chosen, verdict, _ = pick[0]
                         if memory == 'probe':
                             out['grant_pending'] = True   # the final pass re-derives the whole decision from scratch
                             return out
                         if type(memory) is tuple and not memory[0]:
                             out['reason'] = 'memory-gate: %s' % memory[1]
-                            _log_backfill_decision(state_path, backfill, nxt, now, 'refused', 'memory-gate')
+                            _log_backfill_decision(state_path, backfill, chosen, now, 'refused', 'memory-gate')
                             return out
-                        _queue_receipt(state_path, 'backfill', nxt, now, **verdict)
-                        _log_backfill_decision(state_path, backfill, nxt, now, 'granted', 'qualified')
-                        grant(nxt, backfilled=True)
-                        out['backfilled'].append(nxt['id'])
-                    backfill['keys'] |= _excl_id_set(nxt)
-                    backfill['taken'] += 1
-                    if backfill['in_flight'] + backfill['taken'] >= BACKFILL_MAX:
-                        return out
-                    continue
+                        for loser in pick[1]:
+                            _log_backfill_decision(state_path, backfill, loser, now, 'refused', 'outranked')
+                        _queue_receipt(state_path, 'backfill', chosen, now, **verdict)
+                        _log_backfill_decision(state_path, backfill, chosen, now, 'granted', 'qualified')
+                        grant(chosen, backfilled=True)
+                        out['backfilled'].append(chosen['id'])
+                        backfill['keys'] = _excl_id_set(backfill['head']) | _excl_id_set(chosen)
+                        backfill['taken'] += 1
+                        pick[0], pick[1] = None, []
+                        if backfill['in_flight'] + backfill['taken'] >= BACKFILL_MAX:
+                            return out
+                        if scan([e for e in waiting[i:] if e['state'] in ('QUEUED', 'ELIGIBLE')]):
+                            return out
+                    return out
                 floor = effective_floor(nxt, [r for r in live + granted + orphans if not _is_maintenance(r)])
                 floor_ok = result['free_bytes'] - reserved - nxt['bytes'] >= floor
                 budget = None
@@ -2785,12 +2845,15 @@ def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, h
                                          result['free_bytes'] / GIB, reserved / GIB, nxt['bytes'] / GIB, nxt['id'], floor_text(floor))
                                      if not floor_ok else budget_why)
                     loss_baseline = _loss_baseline_sync(state_path, nxt, result['free_bytes'], reserved, now)
-                    blockers = _excl_only_blockers(budget, in_use, lanes, floor_ok, result['free_bytes'], reserved, nxt, live, entries)
+                    blockers, why = _excl_only_blockers(budget, in_use, lanes, floor_ok, result['free_bytes'], reserved, nxt, live, entries)
                     floor_only = False
                     if blockers is None:
                         blockers = _floor_only_blockers(budget, in_use, lanes, floor_ok, result['free_bytes'], nxt)
                         floor_only = blockers is not None
                     if blockers is None:
+                        if why:   # the head waits on a key whose holder cannot be trusted to release it: say so instead of stalling silently
+                            _log_backfill_decision(state_path, {'pivot': nxt['id'], 'blockers': [], 'in_flight': 0, 'taken': 0}, nxt, now,
+                                                   'refused', 'blocker-disqualified', {'blocker_why': why})
                         return out
                     # Overtakers already in flight, from durable states alone: a GRANTED or CLAIMED entry queued after the oldest waiting
                     # one got its lane by backfill. Read under the lock, so concurrent pollers can never exceed BACKFILL_MAX together.
@@ -4237,30 +4300,51 @@ def _lane_refusal(budget, in_use, free, reserved, nbytes, entry=None):
             or _budget_refusal(budget, in_use))
 
 
+# The closed set of `blocker_why` values: why _excl_only_blockers refused a head whose only refusal is an exclusion key.
+BLOCKER_DISQUALIFIED_WHY = ('past-ttl', 'unresolved', 'orphan', 'unclaimed-grant', 'queue-id-mismatch', 'no-keys', 'holder-unknown')
+
+
 def _excl_only_blockers(budget, in_use, lanes, floor_ok, free, reserved, entry, live, entries):
-    """The jobs whose exclusion keys alone refuse `entry`, or None. Pure. The pivot must have a free lane, the disk floor, an ok budget
-    in band GREEN within the cap, and no refusal but the excl_key overlap (the same budget without it must pass _lane_refusal). Every
-    clashing holder must be a live reservation, not past its time limit nor unresolved, of a CLAIMED queue entry: an orphan, an
-    unclaimed grant or a reservation made outside the queue has no known release path, so it disqualifies backfill (fail closed)."""
+    """(blockers, why): the jobs whose exclusion keys alone refuse `entry`, or (None, why). Pure. The pivot must have a free lane, the
+    disk floor, an ok budget in band GREEN within the cap, and no refusal but the excl_key overlap (the same budget without it must pass
+    _lane_refusal); otherwise (None, None). Every clashing holder must be a live reservation, not past its time limit nor unresolved,
+    with keys: one with a queue id must match a CLAIMED queue entry (label and pid); one without a queue id was made outside the queue
+    and is a blocker of kind 'outside-queue' (SPE-613: live_reservations already dropped a dead or reused holder). An orphan, an unclaimed
+    grant or anything else has no known release path and disqualifies backfill (fail closed); `why` is a BLOCKER_DISQUALIFIED_WHY value."""
     if in_use >= lanes or not floor_ok or not budget or budget.get('status') != 'ok' or budget.get('band') != 'GREEN':
-        return None
+        return None, None
     clash, reasons = budget.get('excl_clash') or [], list(budget.get('resource_reasons') or [])
     if budget.get('cap_reason') or not clash or len(reasons) != 1 or not reasons[0].startswith('excl_key overlap with '):
-        return None
+        return None, None
     if _lane_refusal(dict(budget, resource_reasons=[], would_admit=True), in_use, free, reserved, entry['bytes'], entry):
-        return None
+        return None, None
     claimed = {e['id']: e for e in entries if e['state'] == 'CLAIMED'}
     by_label = {r['label']: r for r in live}
     blockers = []
     for row in clash:
-        record = by_label.get(row.get('label'))
-        if row.get('kind') != 'reservation' or record is None or record.get('past_ttl') or record.get('unresolved'):
-            return None
-        holder = claimed.get(record.get('queue_id'))
-        if holder is None or holder['label'] != record['label'] or holder['holder']['pid'] != record['pid'] or not row.get('keys'):
-            return None
-        blockers.append({'id': holder['id'], 'label': record['label'], 'pid': record['pid'], 'keys': list(row['keys'])})
-    return blockers
+        kind, record = row.get('kind'), by_label.get(row.get('label'))
+        if kind != 'reservation':
+            return None, 'orphan' if kind == 'orphan' else 'unclaimed-grant' if kind == 'granted' else 'holder-unknown'
+        if record is None:
+            return None, 'holder-unknown'
+        if record.get('past_ttl'):
+            return None, 'past-ttl'
+        if record.get('unresolved'):
+            return None, 'unresolved'
+        if not row.get('keys'):
+            return None, 'no-keys'
+        expires = iso_utc(record['expires_at']) if isinstance(record.get('expires_at'), datetime) else record.get('expires')
+        queue_id = record.get('queue_id')
+        if queue_id is None:
+            blockers.append({'id': 'res:%s' % record['label'], 'kind': 'outside-queue', 'label': record['label'], 'pid': record['pid'],
+                             'keys': list(row['keys']), 'expires': expires})
+            continue
+        holder = claimed.get(queue_id)
+        if holder is None or holder['label'] != record['label'] or holder['holder']['pid'] != record['pid']:
+            return None, 'queue-id-mismatch'
+        blockers.append({'id': holder['id'], 'kind': 'queue', 'label': record['label'], 'pid': record['pid'], 'keys': list(row['keys']),
+                         'expires': expires})
+    return blockers, None
 
 
 def _floor_only_blockers(budget, in_use, lanes, floor_ok, free, entry):
@@ -4459,7 +4543,7 @@ def _backfill_protection_lost(host, entry, entries, live, orphans, now, result, 
     if held < lanes and floor_ok and not _lane_refusal(budget, held, free, reserved_all, head['bytes'], head):
         blockers = []
     else:
-        blockers = _excl_only_blockers(budget, held, lanes, floor_ok, free, reserved_all, head, live, entries)
+        blockers, _ = _excl_only_blockers(budget, held, lanes, floor_ok, free, reserved_all, head, live, entries)
         if blockers is None and _floor_only_blockers(budget, held, lanes, floor_ok, free, head) is not None:
             # SPE-188: the head waits for free space alone and would be refused without this grant too; the grant's own disk fit was
             # judged at grant time and is rechecked by the claim path's plain floor, so it cannot delay the head. The cumulative-loss cap
@@ -4536,12 +4620,14 @@ def _backfill_candidate(state_path, cand, backfill, host, result, live, orphans,
         return None
     if backfill.get('floor_only'):
         verdict = {'blocked_id': backfill['pivot'], 'blockers': [], 'reason': 'head-floor-only', 'math': math,
-                   'in_flight': backfill['in_flight'] + backfill['taken'], 'cap': BACKFILL_MAX}
+                   'in_flight': backfill['in_flight'] + backfill['taken'], 'cap': BACKFILL_MAX, 'priority': _priority_rank(cand)}
     else:
         blocker = backfill['blockers'][0]   # the first stays in blocker_id / blocker_label / excl_key for older readers
         verdict = {'blocked_id': backfill['pivot'], 'blocker_id': blocker['id'], 'blocker_label': blocker['label'], 'excl_key': blocker['keys'][0],
-                   'blockers': [{'id': b['id'], 'label': b['label'], 'keys': list(b['keys'])} for b in backfill['blockers']],
-                   'reason': 'head-excl-only', 'math': math, 'in_flight': backfill['in_flight'] + backfill['taken'], 'cap': BACKFILL_MAX}
+                   'blockers': [{'id': b['id'], 'kind': b.get('kind'), 'label': b['label'], 'pid': b.get('pid'), 'keys': list(b['keys']),
+                                 'expires': b.get('expires')} for b in backfill['blockers']],
+                   'reason': 'head-excl-only', 'math': math, 'in_flight': backfill['in_flight'] + backfill['taken'], 'cap': BACKFILL_MAX,
+                   'priority': _priority_rank(cand)}
     if cand.get('requeue_capable') is not True:
         # SPE-176: a waiter started before the re-queue logic (or a wrapper that cannot reach a runner with it) would exit 77 on a revoke
         # and lose the job's place. Such an entry is never backfilled, ON or OFF; it is skipped like any refused candidate, so its keys
@@ -4555,10 +4641,12 @@ def _backfill_candidate(state_path, cand, backfill, host, result, live, orphans,
 
 
 # The closed vocabulary of `backfill-decision` reasons, one per refusal site of a backfill candidate (SPE-176 decision log). `qualified`
-# is the grant; `memory-gate` and `in-flight-cap` are the refusals made by advance itself rather than by _backfill_candidate.
+# is the grant; `memory-gate`, `in-flight-cap`, `blocker-disqualified` (logged against the head) and `outranked` (a qualifier that lost
+# the SPE-613 priority pick) are the refusals made by advance itself rather than by _backfill_candidate.
 BACKFILL_DECISION_REASONS = ('qualified', 'key-overlap-pivot', 'key-overlap-skipped', 'no-requeue-capability', 'waiter-not-alive', 'disk-floor',
                              'lane-refusal', 'head-unprotected-disk', 'head-unprotected-lanes', 'head-unprotected-lane3-margin', 'head-unprotected-lane4-margin', 'head-unprotected-budget',
-                             'head-unprotected-hysteresis', 'cumulative-loss-cap', 'memory-gate', 'in-flight-cap', 'other')
+                             'head-unprotected-hysteresis', 'cumulative-loss-cap', 'memory-gate', 'in-flight-cap', 'blocker-disqualified', 'outranked',
+                             'other')
 
 
 def _head_unprotected_part(math, blockers):
@@ -4618,11 +4706,13 @@ def _log_backfill_decision(state_path, backfill, cand, now, outcome, reason, ext
         if 'loaded' not in seen:   # one tail read per pass, and the lines this pass writes are added below
             seen['loaded'] = _backfill_decisions(queue_dir(state_path) / 'receipts.jsonl', backfill['pivot'], now)
         last = seen['loaded'].get(cand['id'])
-        if last and (last.get('outcome'), last.get('reason'), last.get('blocker_ids')) == (outcome, reason, blockers):
+        if last and ((last.get('outcome'), last.get('reason'), last.get('blocker_ids'), last.get('blocker_why'))
+                     == (outcome, reason, blockers, (extra or {}).get('blocker_why'))):
             return
         fields = {'blocked_id': backfill['pivot'], 'blocker_id': backfill['blockers'][0]['id'] if backfill['blockers'] else None,
                   'blocker_ids': blockers, 'outcome': outcome,
-                  'reason': reason, 'in_flight': backfill['in_flight'] + backfill['taken'], 'cap': BACKFILL_MAX}
+                  'reason': reason, 'in_flight': backfill['in_flight'] + backfill['taken'], 'cap': BACKFILL_MAX,
+                  'priority': _priority_rank(cand)}
         if extra:
             fields.update(extra)   # SPE-188: loss_baseline / loss_after / loss_cap, byte counts only
         if _queue_receipt(state_path, 'backfill-decision', cand, now, **fields):
