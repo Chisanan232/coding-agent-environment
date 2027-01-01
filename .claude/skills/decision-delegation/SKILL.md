@@ -117,6 +117,48 @@ production, destructive, publication, IAM, payment, credential or CI-definition 
   engineering completion, readiness, evidence, remaining blockers, owner and exact
   resume conditions separately.
 
+## Escalation triage (FOUNDER-20270101-ASK-AUDIT-01)
+
+Audit result: no permission rule, hook or instruction asks the founder to approve a download, install,
+trust enrolment or release-candidate content choice. The real ask rules are host prompts (`gh pr merge`,
+force push, `git worktree remove|prune|move`, publish, `terraform apply`, IAM and secrets, edits to
+settings, hooks and `.mcp.json`); the auto-mode classifier separately refuses a session writing owner
+trust config. Every other "needs the founder" was session judgment or a stale handoff. These rules add
+no permission and narrow none.
+
+- **R1 Triage.** An escalation is founder-level only when it names (a) a real host permission prompt,
+  (b) a Level 2+ item (product guarantee, trust boundary or auth, data or privacy, public compatibility,
+  spend, credentials, production, destructive or irreversible, release, tag or publish) or (c) a
+  recorded hold. A session label ("FOUNDER_CALL", "needs owner") is evidence to trace to its rule or
+  key, not proof. If none of (a)-(c) applies and no located hold record exists, it is discretionary:
+  decide, record the basis, proceed. Absence of a host rule never makes a Level 2+ item or a recorded
+  hold discretionary. Reconcile
+  `fleet/built/founder-*.md` and the handoff before re-asking; never re-ask a resolved item.
+- **R2 Downloads.** Free test dependencies and browsers from an official vendor or established registry,
+  version pinned, in an isolated environment (venv, container or scratch directory), cached or
+  compatible installs reused first, no global overwrite, no personal browser profile or credential:
+  proceed. Still held: paid services, credentials, production, installs that change global system config,
+  and remote content piped to a shell (`curl | bash`).
+- **R3 Enrolment.** Trust enrolment of an already-approved repository is requested from the
+  shared-configuration session and lands through the owner-config PR path (review, gate, merge). The
+  final `owner-config-rollout.py apply` on the owner's trust file is an owner-run command that the host
+  classifier refuses to a session; it is an operator step, not a founder decision, and is reported as
+  BLOCKED with the exact command and rollback.
+- **R4 Release scope.** Choosing which fixes enter a release candidate is engineering (review,
+  revalidate) while product guarantees and public compatibility are unchanged. Release GO, tag, publish and deploy stay founder-only.
+- **R5 Staleness.** A waiting or ASK item unchanged for two patrols is re-traced against R1(a)-(c);
+  if none applies and no located hold record exists it is reclassified discretionary and resolved;
+  otherwise it stays held with its named basis.
+
+Proceed examples: pinned Playwright and Chromium into a scratch venv after cache reuse fails; asking
+the shared-configuration session to enrol an approved repository; choosing which security fix enters
+an RC with review; a loopback default with compatibility tests; picking an in-scope reversible option
+with a recorded basis. Stay-held examples: Release GO, tag or publish; emptying Trash or deleting
+backups; live infrastructure apply or a production change; a paid runner or service, or credentials;
+an agent approving a host permission prompt; `--admin`, squash, rebase or force push; editing trust
+config outside the owner-config PR path; a public Cloud Run invoker or unowned resources; waking a
+paused project.
+
 ## Autonomous release owner
 
 The full release acceptance DAG is the task, not one slice. After every completed
