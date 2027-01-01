@@ -130,21 +130,25 @@ no permission and narrow none.
   (b) a Level 2+ item (product guarantee, trust boundary or auth, data or privacy, public compatibility,
   spend, credentials, production, destructive or irreversible, release, tag or publish) or (c) a
   recorded hold. A session label ("FOUNDER_CALL", "needs owner") is evidence to trace to its rule or
-  key, not proof; with no rule or key it is discretionary: decide, record the basis, proceed. Reconcile
+  key, not proof. If none of (a)-(c) applies and no located hold record exists, it is discretionary:
+  decide, record the basis, proceed. Absence of a host rule never makes a Level 2+ item or a recorded
+  hold discretionary. Reconcile
   `fleet/built/founder-*.md` and the handoff before re-asking; never re-ask a resolved item.
 - **R2 Downloads.** Free test dependencies and browsers from an official vendor or established registry,
   version pinned, in an isolated environment (venv, container or scratch directory), cached or
   compatible installs reused first, no global overwrite, no personal browser profile or credential:
-  proceed. Still held: paid services, credentials, production, installs that change global system config.
+  proceed. Still held: paid services, credentials, production, installs that change global system config,
+  and remote content piped to a shell (`curl | bash`).
 - **R3 Enrolment.** Trust enrolment of an already-approved repository is requested from the
   shared-configuration session and lands through the owner-config PR path (review, gate, merge). The
   final `owner-config-rollout.py apply` on the owner's trust file is an owner-run command that the host
   classifier refuses to a session; it is an operator step, not a founder decision, and is reported as
   BLOCKED with the exact command and rollback.
 - **R4 Release scope.** Choosing which fixes enter a release candidate is engineering (review,
-  revalidate). Release GO, tag, publish and deploy stay founder-only.
-- **R5 Staleness.** A waiting or ASK item unchanged for two patrols is re-traced to its rule or key;
-  if none exists it is reclassified discretionary and resolved.
+  revalidate) while product guarantees and public compatibility are unchanged. Release GO, tag, publish and deploy stay founder-only.
+- **R5 Staleness.** A waiting or ASK item unchanged for two patrols is re-traced against R1(a)-(c);
+  if none applies and no located hold record exists it is reclassified discretionary and resolved;
+  otherwise it stays held with its named basis.
 
 Proceed examples: pinned Playwright and Chromium into a scratch venv after cache reuse fails; asking
 the shared-configuration session to enrol an approved repository; choosing which security fix enters
