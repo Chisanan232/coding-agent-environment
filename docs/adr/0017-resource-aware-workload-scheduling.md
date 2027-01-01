@@ -1011,8 +1011,10 @@ item 2. Only `_excl_only_blockers`, its two callers and the candidate pick chang
   path components, constant `PRIORITY_WORKTREE_ROOT`, no flag file), rank 1 everything else. A qualifier that lost is logged `outranked`.
   Priority never reorders the head or an in-order grant and never skips the floor, lane, budget, key, waiter, head-protection or memory-gate
   check: it only chooses between candidates that already passed them. With `BACKFILL_MAX` above 1 the scan repeats beside each grant.
-- **Bounded wait for the head, with no aging timer.** A 'stop backfilling after N seconds' rule cannot help a head that waits on a key
-  (only the holder's exit releases it) and would recreate the stall, so the bound is structural: an overtaker never shares the head's key;
+- **Backfill never extends the head's wait, with no aging timer.** The head still waits for the outside holder's whole life (a holder that
+  keeps refreshing its TTL keeps the head waiting, exactly as before this revision); what is bounded is the delay backfill adds. A 'stop
+  backfilling after N seconds' rule cannot help a head that waits on a key (only the holder's exit releases it) and would recreate the stall,
+  so the bound is structural: an overtaker never shares the head's key;
   `_protects_head` keeps the head's lane, 100 GiB floor plus 4 GiB margin and memory; at most `BACKFILL_MAX` (1) overtakers are in flight,
   counted from entry states under the lock; the claim-time re-check revokes a grant whose protection lapsed; every pass starts from the
   oldest entry; and `_reserve` refuses `queue-ahead` while an entry waits, so an outside job cannot take the key ahead of a waiting head.

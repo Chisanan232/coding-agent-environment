@@ -519,7 +519,7 @@ reverting that commit restores 1 (rollback procedure in the ADR) and the rules b
   the only overtaking: when the pivot is the oldest waiting entry and its sole refusal is `excl_key overlap with <label>` held by the
   live reservation of a CLAIMED queue entry, or by a live reservation made outside the queue (no `queue_id`; kind `outside-queue`,
   ADR 0017 revision 21), neither past its time limit nor unresolved (an orphan, an unclaimed grant, a stale queue id or a past-limit
-  or unresolved holder disqualifies and is logged `blocker-disqualified` with `blocker_why`), advance scans later entries in order for the ones that shares no exclusion key with the pivot or any
+  or unresolved holder disqualifies and is logged `blocker-disqualified` with `blocker_why`), advance scans later entries in order for the ones that share no exclusion key with the pivot or any
   skipped entry, has a waiter proven alive (a waiter-less hand-off is never backfilled), passes every lane check (cap, floor, budget
   including exclusion keys) and leaves the pivot admissible once its blocker releases (disk: free minus every current reservation, the
   blocker included, minus candidate and pivot at or above 100 GiB; the pivot's budget with the blockers removed and the candidate
