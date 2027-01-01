@@ -1977,13 +1977,17 @@ class Priority(Base):
         self.assertEqual(out['backfilled'], [early])
         self.assertEqual(self.state(late), 'QUEUED')
 
-    def test_one_pick_per_pass_with_a_larger_cap(self):
-        self.blocked()
-        self.enqueue('early', 'build-crate', [LOCAL], 10)
-        late = self.enqueue('late', 'container-suite', ['docker'], 32, worktree=self.aasm)
-        with backfill(cap=2):
-            out = self.advance()
-        self.assertEqual(out['backfilled'], [late])
+    def test_a_larger_cap_grants_in_rank_order_and_the_shipped_cap_grants_one(self):
+        for cap, expected in ((1, ['late']), (2, ['late', 'early'])):
+            with self.subTest(cap=cap):
+                self.reap()
+                self.setUp()
+                self.blocked()
+                ids = {'early': self.enqueue('early', 'build-crate', [LOCAL], 10),
+                       'late': self.enqueue('late', 'container-suite', ['docker'], 32, worktree=self.aasm)}
+                with backfill(cap=cap):
+                    out = self.advance()
+                self.assertEqual(out['backfilled'], [ids[name] for name in expected])
 
 
 if __name__ == '__main__':
