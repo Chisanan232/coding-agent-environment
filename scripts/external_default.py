@@ -16,6 +16,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -174,30 +175,89 @@ def target_is_ours(command):
     return True, None
 
 
-NESTED_RE = re.compile(r'(?m)(^|[;&|(]\s*)(source|bash|sh|zsh|exec|eval|env|xargs|python3?|just|make|node|npx|uv)\b|(^|[;&|(]\s*)\.\s|(^|[;&|(]\s*)\./|(^|[;&|(]\s*)/(?!\S*/cargo(\s|$))')   # a command path other than an absolute .../cargo
-TARGETISH_RE = re.compile(r'target[^A-Za-z0-9]*dir|--\s*config|CARGO_|RUSTC|RUSTFLAGS|RUSTDOC|RUSTUP|build-dir|\\\n', re.I)
+SAFE_ASSIGN = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)=(/[A-Za-z0-9_./-]*|[A-Za-z0-9_.-]*)')
+ASSIGN_DENY = re.compile(r'(CARGO|RUST|LD_|DYLD_|PATH$|HOME$|SHELL$|BASH_|IFS$|ENV$)', re.I)
+SAFE_ECHO = re.compile(r'echo(\s+("[^"`$\\]*(\$\{[A-Za-z_][A-Za-z0-9_]*(\[[0-9]+\])?\}[^"`$\\]*)*"|\'[^\'`]*\'|[A-Za-z0-9_=.,:/-]+))*')
+SAFE_FIND = re.compile(r"find(\s+([A-Za-z0-9_./-]+|'[^'`$\\]*'))+\s+-exec\s+touch\s+\{\}\s+\+")
+SAFE_CD = re.compile(r'cd\s+[A-Za-z0-9_@%+=:,./-]+')
+SAFE_SET = re.compile(r'set(\s+-[euo]+|\s+pipefail)*')
+PIPE_SINKS = {'tail', 'head', 'grep', 'wc'}
+CARGO_OUTPUT_FLAGS = re.compile(r'^(-Z|--out-dir|--artifact-dir|-Zunstable)', re.I)
+
+
+def _split_pipes(line):
+    """(segments, line with quoted text blanked) - the line split on `|` outside quotes, or (None, line) for an unbalanced quote."""
+    segments, current, bare, quote = [], [], [], None
+    for ch in line:
+        if quote:
+            current.append(ch); bare.append(' ')
+            if ch == quote:
+                quote = None
+        elif ch in '\'"':
+            quote = ch; current.append(ch); bare.append(' ')
+        elif ch == '|':
+            segments.append(''.join(current).strip()); current = []; bare.append(ch)
+        else:
+            current.append(ch); bare.append(ch)
+    if quote:
+        return None, ''.join(bare)
+    segments.append(''.join(current).strip())
+    return segments, ''.join(bare)
 
 
 def declared_script_is_ours(command):
-    """(True, None) when `bash|sh|zsh FILE` is a shell file the owner declared a --cargo-target-dir for (SPE-610) and nothing in it can set its own Cargo
-    target, so the wrapper's exported CARGO_TARGET_DIR reaches every cargo it runs. Unlike target_is_ours, pipes, variables, `cd`, `find` and `touch` are fine:
-    they cannot move the target. Anything that could (a target, config, home or compiler variable, an obfuscated `target`..`dir`), run another script, or name a
-    protected place is refused, as is a file over the read bound, an inline `-c` text or any other interpreter. Nothing is executed or followed."""
+    """(True, None) when `bash|sh|zsh FILE` is a shell file the owner declared a --cargo-target-dir for (SPE-610) and EVERY line is one of a few known-safe
+    shapes, so the wrapper's exported CARGO_TARGET_DIR reaches every cargo it runs: a literal `cd`, a literal `NAME=value` assignment, a plain `echo`, `find ... -exec
+    touch {} +`, `set -eu`, and a built-in cargo command (`cargo`, an absolute `.../cargo`, or a variable assigned one) optionally followed by `2>&1` and a pipe into
+    tail/head/grep/wc. Anything else (compound keywords, another script or interpreter, env/time launchers, variable command names, backticks, a cargo alias, -Z or
+    an output-dir option, a protected name) refuses the whole file, which then stays internal at the full charge. An inline `-c` text, another interpreter, a file over
+    the read bound or one that cannot be read never qualifies. Nothing is executed or followed."""
     command = list(command)
     if len(command) != 2 or os.path.basename(command[0]) not in SHELLS or command[1].startswith('-'):
         return False, 'only a plain shell file qualifies when the target is declared'
     text = script_text(command)
     if text is None:
         return False, 'the script file is unreadable or over the read bound'
-    cwd_and_path = command[1] + '\n' + os.getcwd()
-    if DENY_RE.search(text) or DENY_RE.search(cwd_and_path):
+    if DENY_RE.search(text) or DENY_RE.search(command[1] + '\n' + os.getcwd()):
         return False, 'the script or its location names a protected or private location'
-    if OWN_TARGET_RE.search(text) or TARGETISH_RE.search(text):
-        return False, 'the script could set its own Cargo target, build directory, home, config or compiler flags'
-    for line in text.splitlines():
-        code = line.split('#', 1)[0] if not line.lstrip().startswith('#!') else ''
-        if NESTED_RE.search(code):
-            return False, 'the script runs another script or interpreter, which the wrapper does not follow'
+    if OWN_TARGET_RE.search(text) or '\\' in text or '`' in text or '$(' in text:
+        return False, 'the script could set its own Cargo target, build directory, home or config, or uses a construct the check cannot read'
+    cargos = set()
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        where = 'line %d' % number
+        if SAFE_CD.fullmatch(line) or SAFE_FIND.fullmatch(line) or SAFE_SET.fullmatch(line) or SAFE_ECHO.fullmatch(line):
+            continue
+        match = SAFE_ASSIGN.fullmatch(line)
+        if match:
+            if ASSIGN_DENY.match(match.group(1)):
+                return False, '%s assigns a variable that could change the build environment' % where
+            if match.group(2).endswith('/cargo'):
+                cargos.add(match.group(1))
+            continue
+        line = re.sub(r'^\$\{([A-Za-z_][A-Za-z0-9_]*)\}', r'$\1', line)   # ${C} as the command word is the same variable as $C
+        segments, bare = _split_pipes(line)
+        if segments is None or '||' in bare or any(c in bare.replace('2>&1', '') for c in ';&<>{}()!*?[]~'):
+            return False, '%s uses a shell construct the check does not allow' % where
+        try:
+            head = shlex.split(segments[0].replace('2>&1', ' '))
+        except ValueError:
+            return False, '%s cannot be parsed' % where
+        if head and re.fullmatch(r'\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?', head[0]) and re.sub(r'[${}]', '', head[0]) in cargos:
+            head[0] = 'cargo'
+        if not head or os.path.basename(head[0]) != 'cargo' or (head[0] != 'cargo' and not os.path.isabs(head[0])):
+            return False, '%s is not a plain cargo command' % where
+        ok, why = _cargo_words_ok(head)
+        if not ok:
+            return False, '%s: %s' % (where, why)
+        if any(CARGO_OUTPUT_FLAGS.match(w) for w in head[1:]):
+            return False, '%s uses an unstable or output-directory option' % where
+        for sink in segments[1:]:
+            words = shlex.split(sink.replace('2>&1', ' ')) if sink else []
+            if not words or words[0] not in PIPE_SINKS:
+                return False, '%s pipes into something other than tail, head, grep or wc' % where
     return True, None
 
 
