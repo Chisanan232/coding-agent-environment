@@ -31,8 +31,8 @@ class Env:
         self.orig = os.path.join(self.root, 'work', 'proj', 'target'); os.makedirs(os.path.dirname(self.orig))
     def write(self, doc):
         with open(self.enrol, 'w') as handle: json.dump(doc, handle)
-    def plan(self, command=('cargo', 'build', '-p', 'x'), cls='build-crate', label='job1', pid=None, env=None, host=('darwin', 'arm64'), orig=None):
-        return E.plan(list(command), cls, self.enrol, self.orig if orig is None else orig, label, pid or os.getpid(), 10 * G, self.da, env=env if env is not None else {}, host=host, hdd_route=R)
+    def plan(self, command=('cargo', 'build', '-p', 'x'), cls='build-crate', label='job1', pid=None, env=None, host=('darwin', 'arm64'), orig=None, declared=False):
+        return E.plan(list(command), cls, self.enrol, self.orig if orig is None else orig, label, pid or os.getpid(), 10 * G, self.da, env=env if env is not None else {}, host=host, hdd_route=R, declared=declared)
 
 class Eligibility(unittest.TestCase):
     def test_direct_cargo_and_launchers(self):
@@ -99,6 +99,58 @@ class Eligibility(unittest.TestCase):
         self.assertEqual(os.listdir(e.res), [])
     def test_no_target_and_relative(self):
         e = Env('nt'); self.assertIsNone(e.plan(orig='')[0]); self.assertIsNone(e.plan(orig='rel/target')[0])
+
+AASM_SCRIPT = ('#!/bin/bash\nC=/Users/bryant/.cargo/bin/cargo\ncd /work/proj\nfind aa-security -name \'*.rs\' -exec touch {} +\n'
+               '$C nextest run -p aa-security --no-fail-fast 2>&1 | tail -25\necho "EXIT=${PIPESTATUS[0]}"\n$C clippy -p aa-security -- -D warnings 2>&1 | tail -10\n')
+
+class DeclaredScripts(unittest.TestCase):
+    """SPE-610: a job whose owner declared --cargo-target-dir may be a plain shell FILE with pipes, variables and find/touch (the AASM proof
+    scripts). Nothing is widened without the declaration, and a script that could set its own target or run another script stays internal."""
+    def script(self, text, sub=None):
+        d = tempfile.mkdtemp(dir=BASE); d = os.path.join(d, sub) if sub else d; os.makedirs(d, exist_ok=True)
+        f = os.path.join(d, 's.sh'); open(f, 'w').write(text); return f
+    def test_declared_script_with_pipes_and_variables_is_ours_undeclared_is_not(self):
+        f = self.script(AASM_SCRIPT)
+        self.assertFalse(E.target_is_ours(['bash', f])[0])                         # undeclared: unchanged, internal
+        self.assertTrue(E.declared_script_is_ours(['bash', f])[0])
+    def test_declared_script_that_sets_or_hides_its_own_target_is_refused(self):
+        for text in ('export CARGO_TARGET_DIR=/x\ncargo build\n', 'cargo build --target-dir /x\n', 'cargo build --config build.target-dir=\\"/x\\"\n',
+                     'cargo build --target-\\\ndir /x\n', 'CARGO_HOME=/x cargo build\n', 'RUSTFLAGS=-Cx cargo build\n', 'cargo b --config=foo\n',
+                     'source ./env.sh\ncargo build\n', '. ./env.sh\ncargo build\n', 'bash other.sh\n', 'sh other.sh\n', './other.sh\n', 'exec ./other\n',
+                     'eval "$X"\n', 'cargo build --target-"dir" /x\n', 'cargo "--target"-dir /x\n'):
+            self.assertFalse(E.declared_script_is_ours(['bash', self.script(text)])[0], text)
+    def test_declared_script_naming_a_protected_place_is_refused(self):
+        self.assertFalse(E.declared_script_is_ours(['bash', self.script('cargo build --manifest-path private-target-x/Cargo.toml\n')])[0])
+        self.assertFalse(E.declared_script_is_ours(['bash', self.script('cargo build\n', sub='evidence-dir')])[0])
+        self.assertFalse(E.declared_script_is_ours(['bash', self.script('cat ~/.ssh/x; cargo build\n')])[0])
+    def test_absolute_cargo_path_is_fine_another_absolute_command_is_not(self):
+        self.assertTrue(E.declared_script_is_ours(['bash', self.script('cd /w\n/Users/x/.cargo/bin/cargo nextest run -p a 2>&1 | tail -30\n')])[0])
+        self.assertFalse(E.declared_script_is_ours(['bash', self.script('cd /w\n/opt/tools/build-all --release\n')])[0])
+    def test_only_a_shell_file_qualifies(self):
+        self.assertFalse(E.declared_script_is_ours(['python3', self.script(AASM_SCRIPT)])[0])
+        self.assertFalse(E.declared_script_is_ours(['bash', '-c', 'cargo build | tail'])[0])
+        self.assertFalse(E.declared_script_is_ours(['bash', '/nonexistent/s.sh'])[0])
+        self.assertFalse(E.declared_script_is_ours(['env', 'RUSTFLAGS=-Cx', 'bash', self.script('cargo build\n')])[0])
+        big = self.script('cargo build\n' + '# pad\n' * 60000); self.assertFalse(E.declared_script_is_ours(['bash', big])[0])
+    def test_plan_routes_declared_script_external_and_keeps_undeclared_internal(self):
+        e = Env('declscript'); f = self.script(AASM_SCRIPT)
+        t, why = e.plan(command=('bash', f)); self.assertIsNone(t); self.assertIn('script', why)
+        p, why = e.plan(command=('bash', f), declared=True); self.assertIsNone(why, why); self.assertTrue(p['target'].startswith(e.mount + '/'))
+        self.assertEqual(p['residual_bytes'], 2 * G)
+    def test_declared_script_with_unmounted_or_changed_volume_pauses_never_internal(self):
+        e = Env('declpause'); f = self.script(AASM_SCRIPT)
+        e.da.state['present'] = False
+        t, why = e.plan(command=('bash', f), declared=True); self.assertIsNone(t); self.assertTrue(why.startswith(E.VOLUME_ABSENT))
+        e.da.state['present'] = True; e.da.external_uuid_of = lambda m: '00000000-0000-0000-0000-000000000000'
+        t, why = e.plan(command=('bash', f), declared=True); self.assertIsNone(t); self.assertTrue(why.startswith(E.VOLUME_ABSENT))
+        p, why = E.begin(['bash', f], 'build-crate', e.enrol, e.orig, 'pj', os.getpid(), 10 * G, e.da, env={}, host=('darwin', 'arm64'), hdd_route=R,
+                         wait_s=0, poll_s=0, notify=lambda m: None, sleep=lambda s: None, declared=True)
+        self.assertIsNone(p); self.assertTrue(why.startswith('pending-timeout'))
+        self.assertEqual([n for n in os.listdir(e.res) if n.endswith('.res')], [])
+    def test_protected_declared_target_is_still_refused(self):
+        e = Env('decldeny'); f = self.script(AASM_SCRIPT)
+        path = os.path.join(e.root, 'private-target-x', 'target'); os.makedirs(os.path.dirname(path))
+        t, why = e.plan(command=('bash', f), orig=path, declared=True); self.assertIsNone(t); self.assertIn('protected', why)
 
 class Lifecycle(unittest.TestCase):
     def test_plan_reserves_and_release_removes_only_own(self):
