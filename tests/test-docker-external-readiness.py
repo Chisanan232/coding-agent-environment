@@ -211,7 +211,7 @@ class Check(unittest.TestCase):
         for key in ('uuid_of', 'free', 'docker', 'queue', 'measurements'):
             q = dict(p); q[key] = boom
             r = R.run_check(w.enrol, w.raw, q, floor=100 * G, internal_path=w.data)
-            self.assertIn(r['verdict'], ('INCOMPLETE', 'FAIL'), key)
+            self.assertIn(r['verdict'], ('PASS',) if key == 'measurements' else ('INCOMPLETE', 'FAIL'), key)   # a lost measurement is NOT_MEASURED, informational
             self.assertTrue(any('probe-error' in c['reason'] for c in r['checks'].values()), key)
             self.assertNotIn('Traceback', json.dumps(r))
         q = dict(p); q['uuid_of'] = boom
