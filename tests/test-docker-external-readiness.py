@@ -191,6 +191,32 @@ class Check(unittest.TestCase):
         w.check(manifest_out=out)
         self.assertEqual(json.load(open(out))['volumes'], ['vol1', 'vol2'])
 
+    def test_internal_floor_is_read_from_the_internal_volume_not_from_raws_directory(self):
+        w = World(internal_free=300 * G, target_free=500 * G)
+        ext_raw = sparse(os.path.join(w.mount, 'Docker.raw'), 64 * 1024 * 1024)
+        seen = []; p = w.probes(); real = p['free']; p['free'] = lambda path: (seen.append(os.path.realpath(path)), real(path))[1]
+        r = R.run_check(w.enrol, ext_raw, p, floor=100 * G)   # no internal_path
+        c = r['checks']['capacity']
+        self.assertEqual(c['internal_free_bytes'], 300 * G); self.assertEqual(c['target_free_bytes'], 500 * G)
+        self.assertEqual(c['status'], 'PASS')
+        self.assertTrue(any(not x.startswith(os.path.realpath(w.mount)) for x in seen), seen)
+        w.state['internal_free'] = 100 * G   # internal really too small; the big external disk must not mask it
+        r = R.run_check(w.enrol, ext_raw, w.probes(), floor=100 * G)
+        self.assertEqual(r['checks']['capacity']['status'], 'FAIL')
+
+    def test_probe_exceptions_become_not_run_not_a_traceback(self):
+        w = World(); p = w.probes()
+        def boom(*a):
+            raise RuntimeError('probe exploded')
+        for key in ('uuid_of', 'free', 'docker', 'queue', 'measurements'):
+            q = dict(p); q[key] = boom
+            r = R.run_check(w.enrol, w.raw, q, floor=100 * G, internal_path=w.data)
+            self.assertIn(r['verdict'], ('INCOMPLETE', 'FAIL'), key)
+            self.assertTrue(any('probe-error' in c['reason'] for c in r['checks'].values()), key)
+            self.assertNotIn('Traceback', json.dumps(r))
+        q = dict(p); q['uuid_of'] = boom
+        self.assertEqual(R.run_check(w.enrol, w.raw, q, floor=100 * G, internal_path=w.data)['checks']['identity']['status'], 'NOT_RUN')
+
     def test_failed_check_is_fail_closed_even_with_everything_else_passing(self):
         w = World(uuid=OTHER_UUID); r = w.check()
         self.assertEqual([k for k, v in r['checks'].items() if v['status'] == 'FAIL'], ['identity'])
@@ -283,9 +309,35 @@ class Guard(unittest.TestCase):
         ok, why = self.ok(w)
         self.assertFalse(ok); self.assertIn('settings', why)
 
-    def test_no_enrolment_means_no_external_volume_so_ok(self):
+    def test_no_enrolment_and_an_internal_data_folder_is_ok(self):
         w = World()
         self.assertTrue(R.docker_volume_ok(settings_path=w.settings, enrolment=None, probes=w.probes())[0])
+
+    def test_no_usable_enrolment_and_a_volumes_data_folder_is_refused(self):
+        for folder in ('/Volumes/Anything/docker', '/volumes/anything/docker', '/Volumes/../Volumes/x'):
+            w = World(); w.set_data_folder(folder)
+            ok, why = R.docker_volume_ok(settings_path=w.settings, enrolment=None, probes=w.probes())
+            self.assertFalse(ok, folder); self.assertIn('enrolment', why)
+
+    def test_mount_comparison_survives_case_symlink_dotdot_slash_and_sibling(self):
+        w = World(mounted=False); m = w.mount
+        for folder in (m.upper() + '/d', m.swapcase() + '/d', m + '/x/../d', m + '/d/', m + '//d'):
+            w.set_data_folder(folder)
+            ok, why = self.ok(w); self.assertFalse(ok, folder); self.assertTrue(why.startswith('unmounted'), (folder, why))
+        for folder in (m + '-x/d', m + 'x/d', os.path.dirname(m) + '/Vol-x/d'):
+            w.set_data_folder(folder); self.assertTrue(self.ok(w)[0], folder)
+
+    def test_symlink_into_the_mount_is_under_the_mount(self):
+        w = World(); link = os.path.join(w.root, 'link'); os.symlink(w.mount, link)
+        w.set_data_folder(link + '/d'); w.state['uuid'] = OTHER_UUID
+        ok, why = self.ok(w); self.assertFalse(ok); self.assertTrue(why.startswith('uuid-changed'), why)
+
+    def test_relative_and_tilde_data_folders(self):
+        w = World()
+        w.set_data_folder('relative/docker'); ok, why = self.ok(w)
+        self.assertFalse(ok); self.assertIn('relative', why)
+        w.set_data_folder('~/docker-data'); self.assertTrue(self.ok(w)[0])   # expanded to the home directory, which is internal
+        w.set_data_folder(''); self.assertFalse(self.ok(w)[0])
 
     def test_guard_only_reads_the_settings_file(self):
         w = World(); before = open(w.settings, 'rb').read(); mtime = os.stat(w.settings).st_mtime_ns
