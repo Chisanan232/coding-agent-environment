@@ -989,7 +989,7 @@ ignores it and charges 100 GiB.
 ## Revision 21: backfill past a head held by an outside reservation; AASM pick priority (SPE-613)
 
 Revision 9 made a reservation without a queue id (a job started with `disk-admission.py run` or `reserve` rather than through the queue)
-disqualify backfill, on the reasoning that such a holder has no known release path. Observed 2026-12-31: q002966 (`container-suite`, key
+disqualify backfill, on the reasoning that such a holder has no known release path. Observed: q002966 (`container-suite`, key
 `docker`) waited about 40 minutes behind the outside reservation `rec665` on `docker`; because that holder disqualified backfill, every
 independent follower waited too. The holder is in fact no less knowable than a claimed queue entry: `live_reservations` already drops a
 holder whose wrapper is gone or whose pid was reused (start-token compare) and marks an uninspectable or still-running-workload one
