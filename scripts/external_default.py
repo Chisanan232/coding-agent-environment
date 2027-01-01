@@ -179,10 +179,19 @@ SAFE_ASSIGN = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)=(/[A-Za-z0-9_./-]*|[A-Za-z0-
 ASSIGN_DENY = re.compile(r'(CARGO|RUST|LD_|DYLD_|PATH$|HOME$|SHELL$|BASH_|IFS$|ENV$)', re.I)
 SAFE_ECHO = re.compile(r'echo(\s+("[^"`$\\]*(\$\{[A-Za-z_][A-Za-z0-9_]*(\[[0-9]+\])?\}[^"`$\\]*)*"|\'[^\'`]*\'|[A-Za-z0-9_=.,:/-]+))*')
 SAFE_FIND = re.compile(r"find(\s+([A-Za-z0-9_./-]+|'[^'`$\\]*'))+\s+-exec\s+touch\s+\{\}\s+\+")
+FIND_PREDICATES = {'-name', '-iname', '-path', '-type', '-maxdepth', '-mindepth', '-newer', '-not', '!', '-o', '-a'}
 SAFE_CD = re.compile(r'cd\s+[A-Za-z0-9_@%+=:,./-]+')
 SAFE_SET = re.compile(r'set(\s+-[euo]+|\s+pipefail)*')
 PIPE_SINKS = {'tail', 'head', 'grep', 'wc'}
 CARGO_OUTPUT_FLAGS = re.compile(r'^(-Z|--out-dir|--artifact-dir|-Zunstable)', re.I)
+
+
+def _find_ok(line):
+    """A SAFE_FIND line whose every dash word is a read-only predicate before the single final `-exec touch {} +` (no -delete, -ok, -fprint ...)."""
+    if not SAFE_FIND.fullmatch(line):
+        return False
+    body = line[:line.rindex('-exec')]
+    return all(w in FIND_PREDICATES for w in shlex.split(body) if w.startswith('-'))
 
 
 def _split_pipes(line):
@@ -228,16 +237,19 @@ def declared_script_is_ours(command):
         if not line or line.startswith('#'):
             continue
         where = 'line %d' % number
-        if SAFE_CD.fullmatch(line) or SAFE_FIND.fullmatch(line) or SAFE_SET.fullmatch(line) or SAFE_ECHO.fullmatch(line):
+        if SAFE_CD.fullmatch(line) or _find_ok(line) or SAFE_SET.fullmatch(line) or SAFE_ECHO.fullmatch(line):
             continue
         match = SAFE_ASSIGN.fullmatch(line)
         if match:
             if ASSIGN_DENY.match(match.group(1)):
                 return False, '%s assigns a variable that could change the build environment' % where
+            cargos.discard(match.group(1))   # the latest assignment decides
             if match.group(2).endswith('/cargo'):
                 cargos.add(match.group(1))
             continue
         line = re.sub(r'^\$\{([A-Za-z_][A-Za-z0-9_]*)\}', r'$\1', line)   # ${C} as the command word is the same variable as $C
+        if '$' in re.sub(r'^\$[A-Za-z_][A-Za-z0-9_]*', '', line):
+            return False, '%s expands a variable anywhere but the command word' % where
         segments, bare = _split_pipes(line)
         if segments is None or '||' in bare or any(c in bare.replace('2>&1', '') for c in ';&<>{}()!*?[]~'):
             return False, '%s uses a shell construct the check does not allow' % where
