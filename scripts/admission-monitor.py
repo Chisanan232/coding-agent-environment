@@ -577,7 +577,9 @@ def classify(snap, limits):
             found['outdated-caller'] = '%s was granted by a runner without protocol %d' % (entry['id'], snap['protocol'])
     # Nothing blocks the head, nothing is claimed, nothing granted is waiting to be claimed: nobody is advancing the queue.
     held_elsewhere = waiting and waiting[0]['state'] == 'ELIGIBLE' and snap.get('reservations', 0) > 0    # a lane held by a non-queue reservation
-    if waiting and not found and not granted and not held_elsewhere and not any(e['state'] == 'CLAIMED' for e in entries):
+    refusal = snap.get('refusal')     # the last advance's stated reason for granting nothing: the scheduler is refusing on purpose, the queue is not frozen
+    refused = isinstance(refusal, dict) and 0 <= snap['wall'] - refusal.get('wall', -1e18) <= REFUSAL_FRESH_S
+    if waiting and not found and not granted and not held_elsewhere and not refused and not any(e['state'] == 'CLAIMED' for e in entries):
         found['frozen-queue'] = 'waiting work, free lanes and no blocker, but nothing is being granted'
     # What the verdict-level alert sees: an abandoned claim has its own per-entry incident, so it neither becomes the alert's primary nor hides a coexisting cause.
     alert_found = {c: v for c, v in found.items() if not (c == 'stale-claim' and abandoned and not exited)}
@@ -925,6 +927,9 @@ def sanitize_state(state):
     states = {k: v for k, v in states.items() if isinstance(v, str)} if isinstance(states, dict) else {}
     window = [[float(w), float(r)] for w, r in (x for x in (state.get('window') or []) if isinstance(x, list) and len(x) == 2
                                                  and all(finite(y) for y in x))][-WINDOW_MAX:] if isinstance(state.get('window'), list) else []
+    refusal = state.get('refusal')
+    refusal = {'wall': float(refusal['wall']), 'reason': refusal['reason'][:160]} if (
+        isinstance(refusal, dict) and finite(refusal.get('wall')) and isinstance(refusal.get('reason'), str)) else None
     progress = state.get('progress_at')
     incidents = state.get('incidents')
     incidents = {k: c for k, c in ((k, clean_incident(v)) for k, v in incidents.items() if isinstance(k, str) and len(k) <= 64)
@@ -947,7 +952,7 @@ def sanitize_state(state):
                 last_alert=state.get('last_alert') if isinstance(state.get('last_alert'), dict) and finite(state['last_alert'].get('clear_next', 0))
                 and type(state['last_alert'].get('clear_tries', 0)) is int else None,
                 gap_streak=state.get('gap_streak') if type(state.get('gap_streak')) is int and 0 <= state['gap_streak'] < 10 ** 6 else 0,
-                clean_ticks=state.get('clean_ticks') if type(state.get('clean_ticks')) is int and 0 <= state['clean_ticks'] < 10 ** 6 else 0)
+                refusal=refusal, clean_ticks=state.get('clean_ticks') if type(state.get('clean_ticks')) is int and 0 <= state['clean_ticks'] < 10 ** 6 else 0)
 
 
 # ---- tick --------------------------------------------------------------------------------------------------------------
@@ -1104,7 +1109,27 @@ class Env:
             out, _ = proc.communicate(timeout=180)
         except subprocess.TimeoutExpired:
             return {'exit': None, 'out': 'still running after 180 s; left to finish'}
-        return {'exit': proc.returncode, 'out': (out or '')[-400:]}
+        return {'exit': proc.returncode, 'out': (out or '')[-400:], 'refusal': advance_refusal(out)}
+
+
+REFUSAL_FRESH_S = 300
+
+
+def advance_refusal(out):
+    """Why a `queue advance` that granted nothing says it granted nothing (the scheduler's own `reason` or the Normal tier's `normal_reason`), or None.
+
+    A stated refusal (host budget, memory gate, byte floor, a cap) is the scheduler working as designed, not a frozen queue; "ok" with no grant is not one."""
+    try:
+        data = json.loads(out or '')
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get('granted'):
+        return None
+    for key in ('normal_reason', 'reason'):
+        why = data.get(key)
+        if isinstance(why, str) and why and why != 'ok':
+            return why[:160]
+    return None
 
 
 _RECOVERY = None
@@ -1345,7 +1370,7 @@ def _tick_locked(env, directory, act, if_due, advance_only=False):
         window = (window + [[wall, ratio]])[-WINDOW_MAX:]
     abandoned = track_dead_claims(state, entries, claims, now, wall)
     snap = {'now': now, 'wall': wall, 'gaps': state['gaps'], 'abandoned': abandoned, 'entries': entries, 'problems': problems, 'free_bytes': env.free(), 'mem': mem,
-            'window': window, 'claims': claims, 'protocol': env.da.RUNNER_PROTOCOL, 'reservations': env.reservations(),
+            'window': window, 'claims': claims, 'protocol': env.da.RUNNER_PROTOCOL, 'reservations': env.reservations(), 'refusal': state.get('refusal'),
             'stamps': env.stamps([e for e in entries if e['state'] == 'GRANTED'])}
     verdict = classify(snap, env.limits)
     waiting = verdict['waiting']
@@ -1400,6 +1425,8 @@ def _tick_locked(env, directory, act, if_due, advance_only=False):
             # A non-zero exit, or no exit and no sign that it is still running, is a failed advance: say so (the bound above already counted it).
             still = outcome.get('exit') is None and str(outcome.get('out') or '').startswith('still running')
             result['actions'].append({'advance': 'ran' if still or outcome.get('exit') == 0 else 'failed', 'exit': outcome.get('exit')})
+            why = outcome.get('refusal') if outcome.get('exit') == 0 else None
+            state['refusal'] = {'wall': wall, 'reason': why} if isinstance(why, str) else None
             if memory_only:      # a recovering latch needs its own sample (see _sample_memory)
                 try:
                     sampled = env.sample_memory()
