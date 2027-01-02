@@ -769,7 +769,9 @@ def main(argv=None, env=None):
         # An omitted class is classified like `--class auto`; only a command the classifier cannot name stays classless (below).
         omitted = args.workload_class is None
         verdict = classify_auto(args.command)
-        print(f"heavy-run: --class {'(omitted) ' if omitted else ''}auto: {verdict['weight']} ({verdict['class']}): {verdict['reason']}", file=sys.stderr)
+        # "heavy" only means "goes through the admission queue"; the scheduler, not this word, picks the tier from the class (SPE-615).
+        shown = "queued, Normal tier" if verdict["class"] == "python-gate" else verdict["weight"]
+        print(f"heavy-run: --class {'(omitted) ' if omitted else ''}auto: {shown} ({verdict['class']}): {verdict['reason']}", file=sys.stderr)
         if verdict["weight"] == "unknown":
             if not omitted:
                 print("heavy-run: refusing to guess; declare --class (docs/RESOURCE-ADMISSION.md, step classification) or run a light step directly.",

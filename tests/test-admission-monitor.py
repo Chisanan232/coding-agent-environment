@@ -63,6 +63,7 @@ class MonitorBase(unittest.TestCase):
         self.boot = 111
         self.table = {}
         self.advances = []
+        self.advance_result = {'exit': 0}
         self.samples = []
         self.alerts = []
         self.cleared = []
@@ -101,7 +102,7 @@ class MonitorBase(unittest.TestCase):
         limits = mon.default_limits(da, ma)
         return mon.Env(self.shim, self.state_path, self.memory_state, limits, clock=self.clock, mono=lambda: self.clock.mono,
                        boot=lambda: self.boot, table=lambda: self.table, memory=lambda: dict(self.mem), free=lambda: self.free,
-                       advance=lambda: self.advances.append(self.clock.now) or {'exit': 0}, sample_memory=lambda: self.samples.append(self.clock.now) or {'exit': 0}, notify=lambda a: self.alerts.append(a) or True,
+                       advance=lambda: self.advances.append(self.clock.now) or dict(self.advance_result), sample_memory=lambda: self.samples.append(self.clock.now) or {'exit': 0}, notify=lambda a: self.alerts.append(a) or True,
                        clear=lambda: self.cleared.append(self.clock.now) or True,
                        emit_incident=self.emit, emit_recovered=self.emit_recovered,
                        owner_process=lambda pid, token: self.process_answers.get(pid),      # never the real process table: unknown unless a test says otherwise
@@ -2823,6 +2824,58 @@ class GuardHealthReport(MonitorBase):
             raise OSError('x')
         self.assertEqual(self.probe_with(missing)['state'], 'unknown')
         self.assertEqual(self.spawned, [])
+
+
+class StatedRefusal(MonitorBase):
+    """SPE-615: an advance that grants nothing and says why (host budget, memory gate, byte floor, a cap) is the scheduler refusing on purpose, not a
+    frozen queue; an advance that grants nothing and says nothing still is one."""
+
+    def setUp(self):
+        super().setUp()
+        self.mem['latched'] = False
+        self.enqueue('HORO-3001')
+
+    def test_advance_refusal_reads_the_reason_the_scheduler_states(self):
+        self.assertEqual(mon.advance_refusal(json.dumps({'granted': [], 'reason': 'ok', 'normal_reason': 'budget: memory: projected 108.8 GiB > 89.6 GiB'})),
+                         'budget: memory: projected 108.8 GiB > 89.6 GiB')
+        self.assertEqual(mon.advance_refusal(json.dumps({'granted': [], 'reason': 'budget: lane 3 needs 160 GiB'})), 'budget: lane 3 needs 160 GiB')
+
+    def test_advance_refusal_is_none_without_a_stated_reason_or_after_a_grant(self):
+        self.assertIsNone(mon.advance_refusal(json.dumps({'granted': [], 'reason': 'ok'})))
+        self.assertIsNone(mon.advance_refusal(json.dumps({'granted': ['q1'], 'reason': 'x', 'normal_reason': 'y'})))
+        self.assertIsNone(mon.advance_refusal('not json'))
+        self.assertIsNone(mon.advance_refusal(''))
+        self.assertIsNone(mon.advance_refusal(json.dumps(['granted'])))
+
+    def test_a_stated_refusal_is_not_a_frozen_queue(self):
+        self.assertEqual(self.tick()['primary'], 'frozen-queue')
+        self.advance_result = {'exit': 0, 'refusal': 'budget: memory: projected 108.8 GiB > 89.6 GiB'}
+        for _ in range(4):
+            out = self.tick(act=True)
+        self.assertNotEqual(out['primary'], 'frozen-queue')
+        self.assertNotIn('frozen-queue', out['causes'])
+
+    def test_an_advance_that_grants_nothing_and_says_nothing_stays_frozen(self):
+        self.advance_result = {'exit': 0, 'refusal': None}
+        for _ in range(4):
+            out = self.tick(act=True)
+        self.assertEqual(out['primary'], 'frozen-queue')
+
+    def test_a_failed_advance_never_excuses_a_frozen_queue(self):
+        self.advance_result = {'exit': 1, 'refusal': 'budget: x'}
+        for _ in range(4):
+            out = self.tick(act=True)
+        self.assertEqual(out['primary'], 'frozen-queue')
+
+    def test_a_stale_refusal_no_longer_excuses_it(self):
+        self.advance_result = {'exit': 0, 'refusal': 'budget: x'}
+        for _ in range(4):
+            out = self.tick(act=True)
+        self.assertNotEqual(out['primary'], 'frozen-queue')
+        self.advance_result = {'exit': 0}
+        out = self.tick(seconds=mon.REFUSAL_FRESH_S + 60)
+        self.assertEqual(out['primary'], 'frozen-queue')
+
 
 if __name__ == '__main__':
     unittest.main()

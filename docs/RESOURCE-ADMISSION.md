@@ -983,6 +983,10 @@ Normal tier. The Medium tier (cap 6) and measured adaptive ceilings are later sl
 - **What it is.** `python-gate` (whole-suite pure-Python pytest) holds no heavy lane. It has its own cap, `NORMAL_CAP = 12`, counted
   over its own holders (claimed, unclaimed grants and orphans), and it is still charged to the one host resource budget (memory, cpu,
   band), the byte floor, the tier latch (a heavy-admitting tier only) and the memory gate.
+- **What "heavy" means in the tools.** `classify-step.py` prints `weight: heavy` for every step that goes through the admission queue, and
+  `heavy-run` echoes it as "queued, Normal tier" for `python-gate`. The scheduler picks the tier from the class, never from that word.
+  The monitor does not call a queue `frozen-queue` when the last advance granted nothing and stated why (host budget, memory gate,
+  byte floor, a cap) within `REFUSAL_FRESH_S` (300 s); an advance that grants nothing and says nothing is still frozen.
 - **No heavy-head blocking.** `queue_advance` runs a second pass for the tier after the heavy pass, whatever the heavy head did. A
   waiting heavy head never blocks an eligible Normal entry; a Normal grant never takes the bytes the head waits for (free - reserved -
   request - head bytes must stay at or above the floor). Inside the tier the order is first in, first out and the first entry that does
