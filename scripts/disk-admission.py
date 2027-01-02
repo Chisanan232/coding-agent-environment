@@ -3033,7 +3033,7 @@ def _normal_pass(state_path, out, result, live, entries, waiting, normal_waiting
 
 # The memory gate's own wording for "too many heavy workloads are running" (memory-admission.py). "a second heavy lane needs swap/load/..." is a
 # real pressure limit for running beside another job and is NOT excused for a Normal job.
-LANE_OCCUPANCY_REASON = re.compile(r'(\d+ heavy (build )?workload\(s\) running|another heavy build/test process is running)[^\n;]*?: heavy lanes full( .*)?$')
+LANE_OCCUPANCY_REASON = re.compile(r'(\d+ heavy (build )?workload\(s\) running|another heavy build/test process is running)[^\n]*?: heavy lanes full( .*)?$')
 
 
 def _memory_precondition_normal():

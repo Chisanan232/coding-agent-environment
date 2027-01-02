@@ -315,7 +315,10 @@ class MemoryGate(Base):
             self.assertFalse(run(1, ['REFUSE heavy', 'reason: ' + real])[0], real)
         self.assertTrue(run(1, ['REFUSE heavy', 'reason: another heavy build/test process is running (cargo): heavy lanes full (unattributed; cap 3)'])[0])
         self.assertTrue(run(1, ['REFUSE heavy', 'reason: 2 heavy build workload(s) running (a, b): heavy lanes full (cap 3)'])[0])
-        real606 = '3 heavy build workload(s) running (a pid 1, b pid 2, c pid 3): heavy lanes full (3 of 3) [lane budget: 3 of cap 3; unmanaged 0 (none)]'
+        real606 = ('3 heavy build workload(s) running (cargo: 5 procs, 3.0 GiB; pytest: 2 procs, 1.0 GiB; node: 1 procs, 0.5 GiB): heavy lanes full '
+                   '(3 of 3) [lane budget: 3 of cap 3; unmanaged 0 (none)]')        # memory-admission.py: detail is joined with "; "
+        self.assertTrue(run(1, ['REFUSE heavy', 'reason: ' + real606])[0])
+        self.assertTrue(run(1, ['REFUSE heavy', 'reason: 1 heavy build workload(s) running (cargo: 5 procs, 3.0 GiB): heavy lanes full (1 of 1) [x]'])[0])
         self.assertTrue(run(1, ['REFUSE heavy', 'reason: ' + real606])[0])       # the live reason line, with its bracketed tail (review H1)
         self.assertFalse(run(1, ['REFUSE heavy', 'reason: ' + real606, 'reason: memory pressure level 2'])[0])
         self.assertFalse(run(1, ['REFUSE heavy'])[0])                      # a refusal with no stated reason is never excused
