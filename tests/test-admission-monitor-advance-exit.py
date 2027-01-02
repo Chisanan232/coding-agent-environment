@@ -99,8 +99,10 @@ class Launcher(unittest.TestCase):
         self.assertTrue(all(a in block for a in passed), passed)
 
     def test_exit_and_output_are_returned_and_a_slow_advance_is_left_running(self):
-        self.assertEqual(self.advance_with(rc=0, out='ok')[0], {'exit': 0, 'out': 'ok'})
-        self.assertEqual(self.advance_with(rc=2, out='usage')[0], {'exit': 2, 'out': 'usage'})
+        self.assertEqual(self.advance_with(rc=0, out='ok')[0], {'exit': 0, 'out': 'ok', 'refusal': None})
+        self.assertEqual(self.advance_with(rc=2, out='usage')[0], {'exit': 2, 'out': 'usage', 'refusal': None})
+        said = '{"granted": [], "normal_reason": "budget: memory: projected 108.8 GiB > 89.6 GiB", "reason": "ok"}'
+        self.assertEqual(self.advance_with(rc=0, out=said)[0]['refusal'], 'budget: memory: projected 108.8 GiB > 89.6 GiB')
         slow = self.advance_with(timeout=True)[0]
         self.assertEqual(slow['exit'], None); self.assertTrue(slow['out'].startswith('still running'))
 
