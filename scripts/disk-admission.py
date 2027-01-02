@@ -983,6 +983,36 @@ def _is_maintenance(record):
     return isinstance(record, dict) and record.get('class') == MAINTENANCE_CLASS
 
 
+# SPE-615 / ADR 0017 revision 22, the Normal tier (founder decision FOUNDER-20270102-NCC-FOUR-TIER-01). A whole-suite pure-Python gate
+# (python-gate) is small, has no exclusion key and is not a scarce heavy resource, so it no longer occupies a heavy lane: it has its own
+# cap of NORMAL_CAP, and it still needs the byte floor, the tier latch and the one host resource budget. A waiting heavy head never
+# blocks it and it never takes the bytes the head needs. Reverting NORMAL_TIER_ENABLED (one line, its own PR) restores the old rules:
+# there is deliberately no flag file or environment switch, because a file an agent can write is a forgeable cap.
+NORMAL_TIER_ENABLED = True
+NORMAL_CLASSES = ('python-gate',)
+NORMAL_CAP = 12
+
+
+def _is_normal(record):
+    return bool(NORMAL_TIER_ENABLED and isinstance(record, dict) and record.get('class') in NORMAL_CLASSES)
+
+
+def _normal_refusal(budget, in_use):
+    """Why the host resource budget refuses one more Normal-tier job beside `in_use` running jobs of any tier, or None. Like heavy lane 1,
+    the first job on an idle host needs only the disk rules; every later one needs a host sample that is ok and whose memory, cpu and
+    band checks pass. The heavy lane cap does not apply, so `cap_reason` is ignored. Pure: no I/O."""
+    if in_use == 0:
+        return None
+    if not budget:
+        return 'budget: no host sample, so a normal job beside a running job is not admitted'
+    if budget.get('status') != 'ok':
+        return 'budget: unavailable (%s), so a normal job beside a running job is not admitted' % budget.get('reason')
+    why = list(budget.get('resource_reasons') or [])
+    if budget.get('band') not in ('GREEN', 'AMBER') and not any(r.startswith('band RED') for r in why):
+        why.append('band %s: a normal job beside a running job needs GREEN or AMBER' % budget.get('band'))
+    return 'budget: ' + '; '.join(why) if why else None
+
+
 def _maintenance_entry_ok(entry, now):
     """True when a queue entry of class maintenance still names an allowlisted key before that entry's deadline. The argv is not
     stored (the claim re-verifies it); this keeps a forged entry from ever being granted."""
@@ -1608,8 +1638,9 @@ def _reserve(label, nbytes, pid, state_path, free_fn, now, token_fn, ttl, owner_
                                                           and e['holder']['start_token'] == token)]
             if not same and any(e['label'] == label for e in orphans):
                 return dict(result, admit=False, reason='label-in-use: %s belongs to a running claimed job' % label)
+            normal = _is_normal(declared or own)   # a Normal-tier job has its own queue position and cap (SPE-615)
             if not same:
-                ahead = [e for e in queued if e['state'] in WAITING_STATES and not _entry_lapsed(e, now)]
+                ahead = [e for e in queued if e['state'] in WAITING_STATES and not _entry_lapsed(e, now) and _is_normal(e) == normal]
                 if ahead:
                     return dict(result, admit=False, reason='queue-ahead: %d queued entries wait for the heavy lane (first %s, %s); '
                                 'enqueue instead of reserving directly' % (len(ahead), ahead[0]['id'], ahead[0]['label']))
@@ -1619,9 +1650,10 @@ def _reserve(label, nbytes, pid, state_path, free_fn, now, token_fn, ttl, owner_
                 workload = merge_workload(same[0]['workload'], workload)   # a refresh must not forget reparented members
             if not declared and not same:
                 own = {}   # no live holder with this identity: a leftover file under the label proves nothing
-            lanes = lanes_for(result['tier'], result['latch'], declared or own)
+            lanes = NORMAL_CAP if normal else lanes_for(result['tier'], result['latch'], declared or own)
             reserved = sum(r['bytes'] for r in others) + sum(e['bytes'] for e in orphans)
-            in_use = len(others) + len(orphans)
+            all_held = len(others) + len(orphans)
+            in_use = sum(1 for r in list(others) + list(orphans) if _is_normal(r) == normal)   # a tier counts only its own holders
             lane_full = in_use >= lanes
             floor = effective_floor(declared or own, others + orphans)
             floor_ok = result['free_bytes'] - reserved - nbytes >= floor
@@ -1630,13 +1662,14 @@ def _reserve(label, nbytes, pid, state_path, free_fn, now, token_fn, ttl, owner_
                 budget = _shadow_site(host, 'reserve', label, lambda: (budget_holders(others, orphans, queued, now), budget_request(
                     declared or {}, nbytes, label)), result['tier'], result['free_bytes'], reserved, True)
             # A job refreshing its own reservation already holds its lane and is running: only a new lane needs the budget.
-            budget_why = None if same else _lane_refusal(budget, in_use, result['free_bytes'], reserved, nbytes)
+            budget_why = None if same else (_normal_refusal(budget, all_held) if normal else
+                                             _lane_refusal(budget, in_use, result['free_bytes'], reserved, nbytes, running=all_held))
             _mark_enforced(budget, not lane_full and floor_ok and not budget_why)
             if budget is not None and queue_dir(state_path).exists():
                 _budget_receipt(state_path, {'id': '-', 'label': label, 'tickets': []}, now, budget)
             if lane_full:
                 return _with_budget(dict(result, admit=False, reserved_bytes=reserved,
-                                         reason='lane-cap: %d of %d heavy lanes in use (%s)' % (len(others), lanes, ', '.join(
+                                         reason='lane-cap: %d of %d %s lanes in use (%s)' % (in_use, lanes, 'normal' if normal else 'heavy', ', '.join(
                                              '%s pid %d%s%s' % (r['label'], r['pid'], ' past its time limit' if r.get('past_ttl') else '',
                                                                 ' UNRESOLVED: ' + r['unresolved'] if r.get('unresolved') else '')
                                              for r in others))), budget)
@@ -2537,8 +2570,16 @@ def _has_waiting(state_path):
         return False
 
 
+def _has_normal_waiting(state_path):
+    """Read-only, unlocked: is a Normal-tier entry waiting? Without one the second pass is skipped, so an idle tier adds no `ps` or lock."""
+    try:
+        return any(e['state'] in ('QUEUED', 'ELIGIBLE') and _is_normal(e) for e in _queue_entries(state_path)[0])
+    except (StateError, OSError):
+        return False
+
+
 def queue_advance(state_path, free_fn=measure_free_bytes, now=None, token_fn=process_token, grant_s=QUEUE_GRANT_S, table_fn=None,
-                  host_fn=None, memory_fn=None, waiter_token_fn=None):
+                  host_fn=None, memory_fn=None, waiter_token_fn=None, normal_memory_fn=None):
     """_queue_advance, then a measurement sample per reservation holder outside the lock. host_fn feeds the resource budget.
 
     memory_fn (the CLI passes the SPE-117 gate) makes a grant conditional on the memory gate admitting: a grant that queue_claim
@@ -2562,6 +2603,21 @@ def queue_advance(state_path, free_fn=measure_free_bytes, now=None, token_fn=pro
                              memory=(bool(admitted), why), waiter_token_fn=waiter_token_fn)
         for key in ('expired', 'released', 'cancelled'):
             out[key] = first[key] + out[key]
+    # SPE-615: the Normal tier is a second pass with its own memory verdict (no heavy-lane veto), run whatever the heavy head did, so a
+    # blocked heavy head never holds back an eligible Normal entry.
+    nmem = normal_memory_fn or memory_fn
+    normal_out = {'granted': [], 'reason': 'ok'} if not _has_normal_waiting(state_path) else _queue_advance(state_path, free, now, token_fn, grant_s, table_fn, host, memory='probe' if nmem else None,
+                                waiter_token_fn=waiter_token_fn, tier_pass='normal')
+    if nmem and normal_out.pop('grant_pending', False):
+        admitted, why = nmem()
+        normal_out = _queue_advance(state_path, free, datetime.now(timezone.utc) if caller_now is None else now, token_fn, grant_s, table_fn,
+                                    host, memory=(bool(admitted), why), waiter_token_fn=waiter_token_fn, tier_pass='normal')
+    for key in ('granted', 'expired', 'released', 'cancelled'):
+        out[key] = list(out[key]) + [q for q in normal_out.get(key, []) if q not in out[key]]
+    if normal_out['granted']:
+        out['normal_granted'] = list(normal_out['granted'])
+    elif normal_out['reason'] != 'ok':
+        out['normal_reason'] = normal_out['reason']
     _measure(state_path, 'advance', seen.get('free'), now)
     _end_released_runs(state_path, out.get('released') or (), seen.get('free'), now)
     return out
@@ -2585,7 +2641,8 @@ def _end_released_runs(state_path, released_ids, free_bytes, now):
         MEASUREMENT_FAILURES += 1
 
 
-def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, host=None, memory=None, waiter_token_fn=None):
+def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, host=None, memory=None, waiter_token_fn=None,
+                   tier_pass='heavy'):
     """One advance step under the lock: expire lapsed grants and waits, then grant the first in line if a lane is free.
 
     A lane is occupied by a live reservation (including one past its time limit or unverifiable) and by an unclaimed,
@@ -2657,16 +2714,21 @@ def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, h
             # SPE-217: maintenance entries never enter the ordinary FIFO: they are granted by the pre-pass below, take no lane, and only
             # their same-key ordinary entries are held back while they wait or run.
             maintenance = [e for e in entries if _is_maintenance(e)]
-            waiting = [e for e in entries if e['state'] in ('QUEUED', 'ELIGIBLE') and not _is_maintenance(e)]
+            waiting = [e for e in entries if e['state'] in ('QUEUED', 'ELIGIBLE') and not _is_maintenance(e) and not _is_normal(e)]
+            normal_waiting = sorted((e for e in entries if e['state'] in ('QUEUED', 'ELIGIBLE') and _is_normal(e)), key=_queue_order)
             granted = [e for e in entries if e['state'] == 'GRANTED']
             maintenance_waiting = [e for e in maintenance if e['state'] in ('QUEUED', 'ELIGIBLE')]
+            if tier_pass == 'normal':
+                return _normal_pass(state_path, out, result, live, entries, waiting, normal_waiting, now, host, memory, token_fn, table_fn,
+                                    grant_s)
             if not waiting and not maintenance_waiting:
                 _drop_loss_baseline(state_path)   # no waiting head: the baseline of the last one is finished
                 return out
             orphans = _claimed_orphans(entries, live, token_fn, table_fn, state_path)
             # Maintenance holders are charged to the memory budget and the reserved bytes, but occupy no heavy lane.
-            in_use = sum(1 for record in live + granted + orphans if not _is_maintenance(record))
+            in_use = sum(1 for record in live + granted + orphans if not _is_maintenance(record) and not _is_normal(record))   # Normal jobs hold no heavy lane
             reserved = sum(r['bytes'] for r in live) + sum(e['bytes'] for e in orphans) + sum(e['bytes'] for e in granted)
+            normal_held = sum(1 for record in live + granted + orphans if _is_normal(record))   # the first heavy lane beside them still needs the budget
             backfill = None   # set at the pivot when bounded backfill applies (ADR 0017 revision 9)
             maintenance_granted = set()
 
@@ -2831,7 +2893,8 @@ def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, h
                     budget = _shadow_site(host, 'advance', nxt['label'], lambda: (
                         budget_holders(live, orphans, granted, now), budget_request(nxt, nxt['bytes'], nxt['label'])), result['tier'],
                                           result['free_bytes'], reserved, True)
-                budget_why = _lane_refusal(budget, in_use, result['free_bytes'], reserved, nxt['bytes'], nxt) if in_use < lanes else None
+                budget_why = _lane_refusal(budget, in_use, result['free_bytes'], reserved, nxt['bytes'], nxt,
+                                           running=in_use + normal_held) if in_use < lanes else None
                 _mark_enforced(budget, in_use < lanes and floor_ok and not budget_why)
                 if budget is not None:
                     out['budget'] = budget
@@ -2883,6 +2946,113 @@ def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, h
     except OSError as exc:
         out['reason'] = 'state-unwritable: %s' % exc
         return out
+
+
+NORMAL_HEAD_WAIT_S = 1800
+
+
+def _head_starved(head, held, now, lanes):
+    """True when the oldest waiting heavy entry has waited longer than NORMAL_HEAD_WAIT_S and no holder shares an exclusion key with it, so
+    only capacity (bytes, memory, cpu) can be holding it: new Normal grants then pause so the running ones drain and the head can start.
+    A head held back by a key, or by every heavy lane being taken, stays untouched: Normal jobs never cause that wait and must not pay for it."""
+    try:
+        if (now - _parse_time(head['created'])).total_seconds() <= NORMAL_HEAD_WAIT_S:
+            return False
+        if sum(1 for r in held if not _is_normal(r)) >= lanes:
+            return False   # every heavy lane is taken by other heavy jobs: draining Normal frees nothing for the head
+        ids = _excl_id_set(head)
+        return not any(ids & _excl_id_set(r) for r in held if not _is_normal(r))
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
+def _normal_pass(state_path, out, result, live, entries, waiting, normal_waiting, now, host, memory, token_fn, table_fn, grant_s):
+    """Grant waiting Normal-tier entries, oldest first, up to NORMAL_CAP, under the lock _queue_advance holds. It never looks at the heavy
+    head except to leave it the bytes it needs: a waiting heavy head does not block an eligible Normal entry, and a Normal grant never
+    takes the space the head is waiting for. Each grant needs the tier latch off and a heavy-admitting tier, the byte floor, the one host
+    resource budget (_normal_refusal) and the memory gate (without its heavy-lane veto). The first entry that does not fit stops the
+    pass (first in, first out inside the tier). Nothing here signals or releases a holder."""
+    if not normal_waiting:
+        return out
+    if result['latch'] or result['tier'] not in ADMITTED_TIERS['heavy']:
+        out['reason'] = 'no normal slot at tier %s' % result['tier']
+        return out
+    orphans = _claimed_orphans(entries, live, token_fn, table_fn, state_path)
+    granted = [e for e in entries if e['state'] == 'GRANTED']
+    held = [r for r in list(live) + granted + list(orphans) if not _is_maintenance(r)]
+    in_use = sum(1 for r in held if _is_normal(r))
+    all_held = len(held)
+    reserved = sum(r['bytes'] for r in live) + sum(e['bytes'] for e in orphans) + sum(e['bytes'] for e in granted)
+    head_need = waiting[0]['bytes'] if waiting else 0
+    if waiting and _head_starved(waiting[0], held, now, heavy_lane_cap(result['tier'], result['latch'])):
+        out['reason'] = 'normal paused: heavy head %s has waited over %d min, no new Normal grant until it runs' % (waiting[0]['id'], NORMAL_HEAD_WAIT_S // 60)
+        return out
+    for nxt in normal_waiting:
+        if in_use >= NORMAL_CAP:
+            out['reason'] = 'normal cap: %d of %d normal slots in use' % (in_use, NORMAL_CAP)
+            return out
+        floor = effective_floor(nxt, held)
+        if result['free_bytes'] - reserved - nxt['bytes'] - head_need < floor:
+            out['reason'] = 'over-capacity: %s leaves no room for the heavy head, floor %s' % (nxt['id'], floor_text(floor))
+            return out
+        budget = None
+        if host is not None:
+            budget = _shadow_site(host, 'advance', nxt['label'], lambda: (
+                budget_holders(live, orphans, granted, now), budget_request(nxt, nxt['bytes'], nxt['label'])), result['tier'],
+                                  result['free_bytes'], reserved, True)
+        why = _normal_refusal(budget, all_held)
+        _mark_enforced(budget, not why)
+        if budget is not None and memory != 'probe':
+            _budget_receipt(state_path, nxt, now, budget)
+        if why:
+            out['reason'] = why
+            return out
+        if memory == 'probe':
+            out['grant_pending'] = True
+            return out
+        if type(memory) is tuple and not memory[0]:
+            out['reason'] = 'memory-gate: %s' % memory[1]
+            return out
+        window = min(grant_s, QUEUE_MAX_GRANT_S if 'waiter' in nxt else HANDOFF_GRANT_S)
+        nxt['state'] = 'GRANTED'
+        nxt['grant'] = {'at': iso_utc(now), 'expires': iso_utc(now + timedelta(seconds=window))}
+        _write_queue_entry(state_path, nxt)
+        write_json_atomic(queue_dir(state_path) / 'granted' / nxt['id'], {'id': nxt['id'], 'label': nxt['label'], 'tickets': nxt['tickets'],
+                                                                           'expires': nxt['grant']['expires']})
+        _queue_receipt(state_path, 'granted', nxt, now, expires=nxt['grant']['expires'], tier=result['tier'], normal=True,
+                       runner={'protocol': RUNNER_PROTOCOL, 'checkout': Path(__file__).resolve().parent.parent.name},
+                       memory_gate='admitted' if type(memory) is tuple else 'not-asked')
+        out['granted'].append(nxt['id'])
+        granted.append(nxt)
+        held.append(nxt)
+        in_use += 1
+        all_held += 1
+        reserved += nxt['bytes']
+    return out
+
+
+# The memory gate's own wording for "too many heavy workloads are running" (memory-admission.py). "a second heavy lane needs swap/load/..." is a
+# real pressure limit for running beside another job and is NOT excused for a Normal job.
+LANE_OCCUPANCY_REASON = re.compile(r'(\d+ heavy (build )?workload\(s\) running|another heavy build/test process is running)[^\n]*?: heavy lanes full( .*)?$')
+
+
+def _memory_precondition_normal():
+    """The same SPE-117 gate for a Normal-tier job: a refusal whose every reason is heavy-lane occupancy ("N heavy workload(s) running: heavy
+    lanes full ...") does not apply to a job that holds no heavy lane; any memory reason (pressure, swap, compressor, load, "a second heavy lane
+    needs ...", critical mode, an unreadable gate, no stated reason) still refuses it. SPE-615."""
+    script = Path(__file__).resolve().with_name('memory-admission.py')
+    try:
+        done = subprocess.run([sys.executable, str(script), 'check', '--weight', 'heavy', '--memory-only'], capture_output=True,
+                              text=True, timeout=120, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, 'memory-gate-unavailable: %s' % exc
+    lines = [line.strip() for line in done.stdout.splitlines() if line.strip()]
+    if done.returncode == 0:
+        return True, (lines[0] if lines else 'memory gate exit 0')[:400]
+    reasons = [line[len('reason:'):].strip() for line in lines[1:] if line.startswith('reason:')]
+    if reasons and all(LANE_OCCUPANCY_REASON.match(r) for r in reasons):
+        return True, 'normal tier: only heavy-lane occupancy refused'
+    return False, ('; '.join(reasons) if reasons else (lines[0] if lines else 'memory gate exit %d' % done.returncode))[:400]
 
 
 def _memory_precondition():
@@ -2951,18 +3121,19 @@ def _record_claim_refusal(state_path, qid, reason, now):
 
 def queue_claim(state_path, qid, label, nbytes, argv, cwd, free_fn=measure_free_bytes, pid=None, now=None, token_fn=process_token,
                 owner_fn=process_owner, ttl=DEFAULT_TTL, memory_fn=_memory_precondition, exec_fn=None, allow_long=False,
-                table_fn=None, declared=None, host_fn=None, grant_environ=None):
+                table_fn=None, declared=None, host_fn=None, grant_environ=None, normal_memory_fn=None):
     """_queue_claim; a refusal (exit 77) on a valid queue id also leaves a rate-limited `claim-refused` receipt (SPE-176), so a
     stall shows in history. The receipt is written after the claim's own critical sections, never inside them."""
     out = _queue_claim(state_path, qid, label, nbytes, argv, cwd, free_fn, pid, now, token_fn, owner_fn, ttl, memory_fn, exec_fn,
-                       allow_long, table_fn, declared, host_fn, grant_environ)
+                       allow_long, table_fn, declared, host_fn, grant_environ,
+                       normal_memory_fn or (_memory_precondition_normal if memory_fn is _memory_precondition else None))
     if not out.get('ok') and out.get('exit') == REFUSED_EXIT and isinstance(qid, str) and QUEUE_ID_RE.fullmatch(qid):
         _record_claim_refusal(state_path, qid, out.get('reason', ''), now or datetime.now(timezone.utc))
     return out
 
 
 def _queue_claim(state_path, qid, label, nbytes, argv, cwd, free_fn, pid, now, token_fn, owner_fn, ttl, memory_fn, exec_fn,
-                 allow_long, table_fn, declared, host_fn, grant_environ):
+                 allow_long, table_fn, declared, host_fn, grant_environ, normal_memory_fn=None):
     """Claim a granted lane for this very process, then exec the job; every precondition is revalidated first.
     host_fn feeds the resource budget (sampled after the memory gate, before the lock); only a lane beside a running job depends
     on it.
@@ -3039,7 +3210,7 @@ def _queue_claim(state_path, qid, label, nbytes, argv, cwd, free_fn, pid, now, t
             why = check_entry(find(entries))
         if why:
             return refuse(why)
-        admitted, memory_reason = memory_fn()
+        admitted, memory_reason = (normal_memory_fn or memory_fn)() if _is_normal(declared) else memory_fn()
         if not admitted:
             return refuse('memory-gate: %s' % memory_reason)
         host = _host_or_error(host_fn)
@@ -3093,21 +3264,24 @@ def _queue_claim(state_path, qid, label, nbytes, argv, cwd, free_fn, pid, now, t
                                 and _excl_id_set(e) & key_ids), None)
                 if held_by is not None:
                     return refuse('maintenance-hold: %s runs a maintenance job on this exclusion key; the grant is kept, retry' % held_by['id'])
-            lanes = lanes_for(result['tier'], result['latch'], entry)
+            normal = _is_normal(entry)   # SPE-615: the Normal tier counts only its own holders against NORMAL_CAP
+            lanes = NORMAL_CAP if normal else lanes_for(result['tier'], result['latch'], entry)
             reserved = sum(r['bytes'] for r in live) + sum(e['bytes'] for e in orphans)
-            in_use = sum(1 for record in list(live) + list(orphans) if not _is_maintenance(record))   # maintenance occupies no lane
+            all_held = sum(1 for record in list(live) + list(orphans) if not _is_maintenance(record))
+            in_use = sum(1 for record in list(live) + list(orphans) if not _is_maintenance(record) and _is_normal(record) == normal)   # maintenance occupies no lane
             lane_full = in_use >= lanes and not is_maintenance
             floor = effective_floor(entry, [r for r in list(live) + list(orphans) if not _is_maintenance(r)])
             floor_ok = is_maintenance or result['free_bytes'] - reserved - nbytes >= floor   # a job that only frees space has no floor
             if host is not None and not is_maintenance:
                 budget = _shadow_site(host, 'claim', label, lambda: (budget_holders(live, orphans, entries, now, skip_id=qid),
                                                           budget_request(entry, nbytes, label)), result['tier'], result['free_bytes'], reserved, True)
-            budget_why = None if is_maintenance else _lane_refusal(budget, in_use, result['free_bytes'], reserved, nbytes, entry)   # re-checked now: what fitted at grant time may not fit any more
+            budget_why = None if is_maintenance else (_normal_refusal(budget, all_held) if normal else
+                                                      _lane_refusal(budget, in_use, result['free_bytes'], reserved, nbytes, entry, running=all_held))   # re-checked now: what fitted at grant time may not fit any more
             _mark_enforced(budget, not lane_full and floor_ok and not budget_why)
             if budget is not None:
                 _budget_receipt(state_path, entry, now, budget)
             if lane_full:
-                return _with_budget(refuse('lane-cap: %d of %d heavy lanes in use (%s)' % (len(live) + len(orphans), lanes, ', '.join(
+                return _with_budget(refuse('lane-cap: %d of %d %s lanes in use (%s)' % (in_use, lanes, 'normal' if normal else 'heavy', ', '.join(
                     ['%s pid %d%s%s' % (r['label'], r['pid'], ' past its time limit' if r.get('past_ttl') else '',
                                     ' UNRESOLVED: ' + r['unresolved'] if r.get('unresolved') else '') for r in live] +
                     ['%s pid %d (reservation removed, job still running)' % (e['label'], e['holder']['pid']) for e in orphans]))), budget)
@@ -3116,7 +3290,7 @@ def _queue_claim(state_path, qid, label, nbytes, argv, cwd, free_fn, pid, now, t
                     result['free_bytes'] / GIB, reserved / GIB, nbytes / GIB, floor_text(floor))), budget)
             if budget_why:
                 return _with_budget(refuse(budget_why), budget)   # the grant is kept: a later claim may fit
-            lost = None if is_maintenance else _backfill_protection_lost(host, entry, entries, live, orphans, now, result, reserved, in_use,
+            lost = None if is_maintenance or normal else _backfill_protection_lost(host, entry, entries, live, orphans, now, result, reserved, in_use,
                                                                          lanes, state_path)
             if lost and lost[0] == 'no-host-sample':
                 # Unknown, not disproved: refuse and keep the grant (its BACKFILL_GRANT_S window bounds the hold).
@@ -3875,7 +4049,7 @@ def budget_decision(host, reservations, request, caps):
     allowance = len(unmanaged) * UNMANAGED_ALLOWANCE
     cpu_used = sum(e['cpu_slots'] for e in holders)
     cpu_limit = cores * CPU_BUDGET_PERCENT // 100
-    count = len(reservations)
+    count = sum(1 for h in reservations if not _is_normal(h))   # SPE-615: a Normal job is charged to memory and cpu, not to the heavy cap
     out.update(band=band, band_reasons=list(band_reasons), headroom_percent=headroom, ram_bytes=ram, host_used_bytes=host['used'],
                limit_bytes=limit, residual_bytes=residual, unmanaged_trees=len(unmanaged), unmanaged_allowance_bytes=allowance,
                cpu_slots_used=cpu_used, cpu_limit=cpu_limit, corrected_load_per_core=None if lpc is None else round(lpc, 2),
@@ -4290,14 +4464,14 @@ def _fourth_lane_margin_refusal(lane, free, reserved, nbytes):
     return 'budget: lane 4 needs %.1f GiB free after all reservations and this request, %.0f GiB required' % (left / GIB, FOURTH_LANE_MARGIN / GIB)
 
 
-def _lane_refusal(budget, in_use, free, reserved, nbytes, entry=None):
+def _lane_refusal(budget, in_use, free, reserved, nbytes, entry=None, running=None):
     """The one budget-side refusal at a lane site. With four-lane mode on, lanes 3 and 4 are given only to a stamped queue entry
     (an unstamped head blocks the queue: first in, first out beats utilisation); lane 4 also needs _fourth_lane_refusal's capacity.
     Lane 3 needs _third_lane_refusal's disk margin in every mode. Otherwise exactly _budget_refusal."""
     if _four_lane_mode() and entry is not None and in_use >= 2 and not _stamped(entry):
         return 'budget: lane %d needs a stamped runner (head %s)' % (in_use + 1, entry.get('id', '?'))
     return (_fourth_lane_refusal(budget, in_use, free, reserved, nbytes) or _third_lane_refusal(in_use + 1, free, reserved, nbytes)
-            or _budget_refusal(budget, in_use))
+            or _budget_refusal(budget, in_use if running is None else running))   # `running`: any holder, Normal ones included (SPE-615)
 
 
 # The closed set of `blocker_why` values: why _excl_only_blockers refused a head whose only refusal is an exclusion key.
@@ -5143,7 +5317,8 @@ def _queue_cli(args, state_path, free_fn, host_fn=None):
                             args.nbytes, args.job[1:], again=args.again, wait_s=args.wait_s, declared=declared,
                             waiter_pid=args.waiter_pid, requeue_of=args.requeue_of, requeue_capable=args.requeue_capable)
     elif command == 'advance':
-        out = queue_advance(state_path, free_fn, grant_s=args.grant_s, host_fn=host_fn, memory_fn=_memory_precondition)
+        out = queue_advance(state_path, free_fn, grant_s=args.grant_s, host_fn=host_fn, memory_fn=_memory_precondition,
+                            normal_memory_fn=_memory_precondition_normal)
         out['ok'] = out['reason'] in ('ok',) or bool(out['granted'] or out['expired'] or out['eligible']) or out['reason'] in (
             'lane occupied',) or out['reason'].startswith(('no heavy lane', 'budget:', 'memory-gate:', 'maintenance-drain:'))
     elif command == 'claim':
@@ -5159,7 +5334,7 @@ def _queue_cli(args, state_path, free_fn, host_fn=None):
             print(json.dumps({'ok': False, 'reason': error}))
             return REFUSED_EXIT
         out = queue_claim(state_path, args.qid, args.label, args.nbytes, args.job[1:], os.getcwd(), free_fn, pid=args.pid,
-                          ttl=args.ttl, allow_long=args.allow_long, memory_fn=lambda: _memory_precondition(),
+                          ttl=args.ttl, allow_long=args.allow_long, memory_fn=lambda: _memory_precondition(), normal_memory_fn=_memory_precondition_normal,
                           exec_fn=lambda program, argv: None, declared=declared, host_fn=host_fn)
         out.pop('exit', None)
         jobs = _entry_granted_jobs(state_path, args.qid) if out.get('ok') else None

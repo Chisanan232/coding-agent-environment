@@ -19,6 +19,8 @@ Limits: it sees argv only. A tool's own config (a repo's `diff.external`, a `.ca
 a hostile checkout is out of scope; and a symlink inside a trusted tool directory is not followed.
 """
 import argparse
+import configparser
+import glob
 import json
 import os
 import re
@@ -39,6 +41,7 @@ PASS_THROUGH = {"env", "time", "command", "exec", "nohup"}                 # bar
 UV_BOOL_FLAGS = {"--locked", "--frozen", "--no-sync", "--isolated", "--no-project", "--all-extras", "--no-build", "--no-dev", "--no-editable",
                  "--offline", "--quiet", "-q", "--verbose", "-v", "--exact", "--no-cache", "--active", "--all-packages", "--no-env-file",
                  "--reinstall", "--refresh", "--upgrade", "-U", "--native-tls", "--no-config", "--all-groups", "--no-default-groups", "--no-binary"}
+UV_KEEP_ENV_FLAGS = {"--locked", "--frozen", "--no-sync"}   # SPE-615: the only uv run flags that leave the project environment as it is
 UV_VALUE_FLAGS = {"--with", "--with-editable", "--with-requirements", "--extra", "--group", "--only-group", "--no-group", "--python", "-p",
                   "--project", "--directory", "--env-file", "--no-binary-package", "--no-build-package", "--index", "--index-url",
                   "--default-index", "--resolution", "--prerelease", "--package", "--reinstall-package", "--upgrade-package",
@@ -133,6 +136,10 @@ def peel(argv):
             rest, i = tokens[2:], 0
             while i < len(rest) and rest[i].startswith("-"):
                 flag = rest[i].split("=", 1)[0]
+                if flag == "--no-sync":
+                    notes.add("uv-nosync")
+                if flag not in UV_KEEP_ENV_FLAGS:
+                    notes.add("uv-env")               # --with, --extra, --python, --no-project ...: the environment is not the project's own
                 if flag in UV_VALUE_FLAGS:
                     i += 1 if "=" in rest[i] else 2
                 elif flag in UV_BOOL_FLAGS:
@@ -261,6 +268,10 @@ PYTEST_BOOL = {"-q", "-qq", "-v", "-vv", "-vvv", "-x", "--exitfirst", "-s", "-l"
                "-rp", "-rP", "--no-header", "--no-summary", "--disable-warnings", "--strict-markers", "--strict-config", "--lf", "--last-failed",
                "--ff", "--failed-first", "--nf", "--new-first", "--co", "--collect-only"}
 PYTEST_EQ = re.compile(r"--(tb=(auto|long|short|line|native|no)|maxfail=[0-9]{1,4}|durations=[0-9]{1,4}|color=(yes|no|auto))")
+PYTEST_COV = re.compile(r"--cov(=[A-Za-z0-9_./-]{1,80})?|--no-cov|--cov-branch|--cov-append|--cov-fail-under=[0-9]{1,3}"
+                        r"|--cov-report=(term|term-missing|xml|html|json)(:skip-covered)?")
+# xdist is bounded: a literal worker count of 1-4 (the python-gate class declares 2 cpu slots; `-n auto` is the CPU count and stays conservative).
+PYTEST_XDIST = re.compile(r"-n[1-2]|--numprocesses=[1-2]|--dist=(load|loadscope|loadfile|loadgroup)")
 PYTEST_VALUE = {"-k", "-m"}                         # one expression value each; pytest evaluates it with its own parser, no import
 MYPY_BOOL = {"--strict", "--ignore-missing-imports", "--no-error-summary", "--pretty", "--show-error-codes", "--show-column-numbers",
              "--check-untyped-defs", "--disallow-untyped-defs", "--warn-unused-ignores", "--explicit-package-bases", "--namespace-packages"}
@@ -284,6 +295,10 @@ def _scan(args, kind):
             positionals.append(tok)
         elif kind == "pytest" and (tok in PYTEST_BOOL or PYTEST_EQ.fullmatch(tok) or re.fullmatch(r"-[qvxsl]+", tok)):
             pass
+        elif kind == "pytest" and (PYTEST_COV.fullmatch(tok) or PYTEST_XDIST.fullmatch(tok)):
+            pass
+        elif kind == "pytest" and tok in ("-n", "--numprocesses") and i + 1 < len(args) and re.fullmatch(r"[1-2]", args[i + 1]):
+            i += 1
         elif kind == "pytest" and tok in PYTEST_VALUE and i + 1 < len(args) and not args[i + 1].startswith("-") and len(args[i + 1]) <= 500:
             i += 1
         elif kind == "mypy" and (tok in MYPY_BOOL or MYPY_EQ.fullmatch(tok)):
@@ -316,6 +331,85 @@ def _pytest(args):
     if kinds and all(k == "file" for k in kinds):
         return _result(LIGHT, "pytest on explicit test files or node ids is a short focused run")
     return _result(PYTHON_GATE, "whole-suite pytest (no explicit test file, or a directory): pure-Python gate")
+
+
+# SPE-615: what a project must show, cheaply and read-only, before `uv run pytest` is treated as the pure-Python Normal-tier gate. Anything
+# the project declares that this cannot rule out (a container or browser dependency, a plugin named by config or conftest, an unsynced
+# environment that `uv run` would build first) keeps the conservative class.
+HEAVY_TEST_DEPS = re.compile(r"testcontainers|docker|playwright|selenium|pytest-docker|pyspark|torch|tensorflow|maturin|setuptools-rust", re.I)
+HIDDEN_PYTEST_ENV = ("PYTEST_ADDOPTS", "PYTEST_PLUGINS")
+
+
+def _slurp(path):
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        return handle.read()
+
+
+def _config_addopts(root):
+    """The `addopts` strings pytest would read from the project's own config files (pytest.ini, pyproject.toml, tox.ini, setup.cfg)."""
+    found = []
+    for name in ("pytest.ini", "tox.ini", "setup.cfg"):
+        path = os.path.join(root, name)
+        if os.path.isfile(path):
+            parser = configparser.ConfigParser(interpolation=None)
+            parser.read(path, encoding="utf-8")
+            for section in ("pytest", "tool:pytest"):
+                if parser.has_option(section, "addopts"):
+                    found.append(parser.get(section, "addopts"))
+    path = os.path.join(root, "pyproject.toml")
+    if os.path.isfile(path):
+        import tomllib
+        with open(path, "rb") as handle:
+            doc = tomllib.load(handle)
+        opts = (doc.get("tool", {}).get("pytest", {}) or {}).get("ini_options", {}) or {}
+        addopts = opts.get("addopts")
+        if isinstance(addopts, list):
+            found.append(" ".join(str(a) for a in addopts))
+        elif isinstance(addopts, str):
+            found.append(addopts)
+        if any(key in opts for key in ("plugins", "pythonpath_plugins")):
+            found.append("-p hidden")
+        native = (doc.get("tool", {}).get("pytest", {}) or {})   # pytest 9 native [tool.pytest] table
+        native = {k: v for k, v in native.items() if k != "ini_options"}
+        nat_addopts = native.get("addopts")
+        if isinstance(nat_addopts, list):
+            found.append(" ".join(str(a) for a in nat_addopts))
+        elif isinstance(nat_addopts, str):
+            found.append(nat_addopts)
+        if any(key in native for key in ("plugins", "pythonpath_plugins", "required_plugins")):
+            found.append("-p hidden")
+    return found
+
+
+def _project_ready(root, check_sync=True):
+    """(ok, why): the project at `root` has a synced uv environment and nothing in its own pytest setup that the argv allow-list would refuse."""
+    try:
+        if not (os.path.isfile(os.path.join(root, "uv.lock")) and os.path.isfile(os.path.join(root, ".venv", "pyvenv.cfg"))):
+            return False, "no synced .venv next to uv.lock: uv run may sync or build the environment first"
+        if check_sync:
+            # uv run (also with --locked/--frozen) installs what the lock says first; only a lock and pyproject no newer than the installed
+            # packages prove that is a no-op. `--no-sync` never installs.
+            site = [p for p in glob.glob(os.path.join(root, ".venv", "lib", "python*", "site-packages"))]
+            newest = max((os.path.getmtime(p) for p in site), default=0.0)
+            if not newest or any(os.path.getmtime(os.path.join(root, n)) > newest for n in ("uv.lock", "pyproject.toml") if os.path.isfile(os.path.join(root, n))):
+                return False, "uv.lock or pyproject.toml is newer than the installed packages: uv run would sync (and may build) first"
+        if any(os.environ.get(name) for name in HIDDEN_PYTEST_ENV):
+            return False, "PYTEST_ADDOPTS or PYTEST_PLUGINS is set in the environment"
+        for name in ("pyproject.toml", "uv.lock"):
+            path = os.path.join(root, name)
+            if os.path.isfile(path) and HEAVY_TEST_DEPS.search(_slurp(path)):
+                return False, "the project depends on a container, browser, ML or native-build package"
+        for conftest in (os.path.join(root, "conftest.py"), os.path.join(root, "tests", "conftest.py")):
+            if os.path.isfile(conftest) and "pytest_plugins" in _slurp(conftest):
+                return False, "a conftest names pytest_plugins"
+        import shlex
+        for addopts in _config_addopts(root):
+            positionals, ok = _scan(shlex.split(addopts), "pytest")
+            if not ok or positionals:
+                return False, "the project's pytest addopts use a flag outside the known-safe shapes"
+    except (OSError, ValueError, ImportError, UnicodeError, KeyError, TypeError, configparser.Error) as exc:
+        return False, "the project's test setup could not be read (%s)" % type(exc).__name__
+    return True, "synced uv environment, no hidden plugin or heavy dependency"
 
 
 def _mypy(args):
@@ -526,10 +620,14 @@ def classify(argv, trust_file=DEFAULT_TRUST, depth=0):
     out = _classify_core(tokens, notes, trust_file, depth)
     gate_tool = any(os.path.basename(t) in ("pytest", "py.test", "mypy") for t in tokens)
     if gate_tool and out["class"] in (LIGHT, PYTHON_GATE) and notes & {"env", "uv"}:
-        return _result(BUILD_CRATE, "an env assignment or `uv run` precedes pytest/mypy: it can name a plugin or sync/build the project first")
+        if "env" in notes or "uv-env" in notes or os.path.basename(tokens[0]) != "pytest":
+            return _result(BUILD_CRATE, "an env assignment or `uv run` with an environment flag precedes pytest/mypy: it can name a plugin or sync/build the project first")
+        ready, why = _project_ready(os.getcwd(), check_sync="uv-nosync" not in notes)
+        if not ready:
+            return _result(BUILD_CRATE, "`uv run pytest` is charged conservatively: " + why)
     if out["weight"] == "light" and "env" in notes:
         return _unknown("an environment assignment precedes the command: it can name a program to run")
-    if out["weight"] == "light" and "uv" in notes:
+    if out["weight"] == "light" and "uv" in notes and not gate_tool:   # a pytest gate already passed _project_ready above
         return _result(BUILD_CRATE, "uv run may sync or build the project environment first")
     return out
 

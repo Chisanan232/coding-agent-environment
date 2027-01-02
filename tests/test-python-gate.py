@@ -91,8 +91,8 @@ class Shapes(unittest.TestCase):
             self.assertEqual(self.kind(*argv), ('light', 'light'), argv)
 
     def test_hostile_or_odd_pytest_never_becomes_light_or_python_gate(self):
-        for argv in (['pytest', '-p', 'cargo', 'tests/a.py'], ['pytest', '-pcargo', 'tests/a.py'], ['pytest', '-p=x'], ['pytest', '-n', '4', 'tests/a.py'],
-                     ['pytest', '--cov=x', 'tests/a.py'], ['pytest', '--', 'tests/a.py'], ['pytest', '--', '-pcargo'], ['pytest', '-c', 'x.ini', 'a.py'],
+        for argv in (['pytest', '-p', 'cargo', 'tests/a.py'], ['pytest', '-pcargo', 'tests/a.py'], ['pytest', '-p=x'], ['pytest', '-n', 'auto', 'tests/a.py'], ['pytest', '-n', '8'],
+                     ['pytest', '--cov=x;y', 'tests/a.py'], ['pytest', '--cov-report=foo'], ['pytest', '--numprocesses=auto'], ['pytest', '--', 'tests/a.py'], ['pytest', '--', '-pcargo'], ['pytest', '-c', 'x.ini', 'a.py'],
                      ['pytest', '--rootdir', '/', 'a.py'], ['pytest', '--maxf=1', 'a.py'], ['pytest', '--pyargs', 'pkg'], ['pytest', '-o', 'addopts=-pcargo'],
                      ['pytest', '../outside/a.py'], ['pytest', 'tests/a.py', '&&', 'cargo', 'build'], ['pytest', '&&', 'cargo', 'build'],
                      ['pytest', 'a.py;cargo build'], ['pytest', '$(cargo build)'], ['pytest', 'tests/a.py::t', '-k', '-pcargo'],
@@ -119,6 +119,10 @@ class Shapes(unittest.TestCase):
             self.assertEqual(self.kind(*argv), ('heavy', 'build-crate'), argv)
 
     def test_wrappers_cannot_lower_a_gate(self):
+        here = os.getcwd()
+        empty = tempfile.mkdtemp()
+        self.addCleanup(lambda: (os.chdir(here), os.rmdir(empty)))
+        os.chdir(empty)                                                                              # no synced .venv here: uv run stays conservative
         self.assertEqual(self.kind('uv', 'run', 'pytest'), ('heavy', 'build-crate'))                 # uv run may sync/build first
         self.assertEqual(self.kind('uv', 'run', 'pytest', 'tests/a.py'), ('heavy', 'build-crate'))
         self.assertEqual(self.kind('uv', 'run', 'mypy', 'src'), ('heavy', 'build-crate'))
