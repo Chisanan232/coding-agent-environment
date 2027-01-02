@@ -2951,13 +2951,15 @@ def _queue_advance(state_path, free_fn, now, token_fn, grant_s, table_fn=None, h
 NORMAL_HEAD_WAIT_S = 1800
 
 
-def _head_starved(head, held, now):
+def _head_starved(head, held, now, lanes):
     """True when the oldest waiting heavy entry has waited longer than NORMAL_HEAD_WAIT_S and no holder shares an exclusion key with it, so
     only capacity (bytes, memory, cpu) can be holding it: new Normal grants then pause so the running ones drain and the head can start.
-    A head held back by a key stays untouched: Normal jobs never cause that wait and must not pay for it."""
+    A head held back by a key, or by every heavy lane being taken, stays untouched: Normal jobs never cause that wait and must not pay for it."""
     try:
         if (now - _parse_time(head['created'])).total_seconds() <= NORMAL_HEAD_WAIT_S:
             return False
+        if sum(1 for r in held if not _is_normal(r)) >= lanes:
+            return False   # every heavy lane is taken by other heavy jobs: draining Normal frees nothing for the head
         ids = _excl_id_set(head)
         return not any(ids & _excl_id_set(r) for r in held if not _is_normal(r))
     except (KeyError, ValueError, TypeError):
@@ -2982,7 +2984,7 @@ def _normal_pass(state_path, out, result, live, entries, waiting, normal_waiting
     all_held = len(held)
     reserved = sum(r['bytes'] for r in live) + sum(e['bytes'] for e in orphans) + sum(e['bytes'] for e in granted)
     head_need = waiting[0]['bytes'] if waiting else 0
-    if waiting and _head_starved(waiting[0], held, now):
+    if waiting and _head_starved(waiting[0], held, now, heavy_lane_cap(result['tier'], result['latch'])):
         out['reason'] = 'normal paused: heavy head %s has waited over %d min, no new Normal grant until it runs' % (waiting[0]['id'], NORMAL_HEAD_WAIT_S // 60)
         return out
     for nxt in normal_waiting:
@@ -3031,22 +3033,29 @@ def _normal_pass(state_path, out, result, live, entries, waiting, normal_waiting
 
 # The memory gate's own wording for "too many heavy workloads are running" (memory-admission.py). "a second heavy lane needs swap/load/..." is a
 # real pressure limit for running beside another job and is NOT excused for a Normal job.
-LANE_OCCUPANCY_REASON = re.compile(r'(\d+ heavy (build )?workload\(s\) running|another heavy build/test process is running)[^\n]*: heavy lanes full( \([^\n]*\))?')
+LANE_OCCUPANCY_REASON = re.compile(r'(\d+ heavy (build )?workload\(s\) running|another heavy build/test process is running)[^\n;]*?: heavy lanes full( .*)?$')
 
 
 def _memory_precondition_normal():
-    """The same SPE-117 memory gate for a Normal-tier job: a refusal that is only about heavy-lane occupancy ("heavy lanes full", "a second
-    heavy lane needs ...") does not apply to a job that holds no heavy lane; any memory reason (pressure, swap, compressor, load, critical
-    mode, an unreadable gate) still refuses. SPE-615."""
-    admitted, why = _memory_precondition(all_reasons=True)
-    if admitted:
-        return True, why
-    reasons = why if isinstance(why, list) else []
-    lane_only = bool(reasons) and all(LANE_OCCUPANCY_REASON.fullmatch(r) for r in reasons)
-    return (True, 'normal tier: only heavy-lane occupancy refused') if lane_only else (False, ('; '.join(reasons) if reasons else str(why))[:400])
+    """The same SPE-117 gate for a Normal-tier job: a refusal whose every reason is heavy-lane occupancy ("N heavy workload(s) running: heavy
+    lanes full ...") does not apply to a job that holds no heavy lane; any memory reason (pressure, swap, compressor, load, "a second heavy lane
+    needs ...", critical mode, an unreadable gate, no stated reason) still refuses it. SPE-615."""
+    script = Path(__file__).resolve().with_name('memory-admission.py')
+    try:
+        done = subprocess.run([sys.executable, str(script), 'check', '--weight', 'heavy', '--memory-only'], capture_output=True,
+                              text=True, timeout=120, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, 'memory-gate-unavailable: %s' % exc
+    lines = [line.strip() for line in done.stdout.splitlines() if line.strip()]
+    if done.returncode == 0:
+        return True, (lines[0] if lines else 'memory gate exit 0')[:400]
+    reasons = [line[len('reason:'):].strip() for line in lines[1:] if line.startswith('reason:')]
+    if reasons and all(LANE_OCCUPANCY_REASON.match(r) for r in reasons):
+        return True, 'normal tier: only heavy-lane occupancy refused'
+    return False, ('; '.join(reasons) if reasons else (lines[0] if lines else 'memory gate exit %d' % done.returncode))[:400]
 
 
-def _memory_precondition(all_reasons=False):
+def _memory_precondition():
     """Fresh memory, CPU and heavy-process check via the existing SPE-117 gate (memory only: disk is judged under our lock)."""
     script = Path(__file__).resolve().with_name('memory-admission.py')
     try:
@@ -3056,11 +3065,9 @@ def _memory_precondition(all_reasons=False):
         return False, 'memory-gate-unavailable: %s' % exc
     lines = [line.strip() for line in done.stdout.splitlines() if line.strip()]
     if not lines:
-        return done.returncode == 0, ([] if all_reasons and done.returncode != 0 else 'memory gate exit %d' % done.returncode)
+        return done.returncode == 0, 'memory gate exit %d' % done.returncode
     # The first line is the verdict and metrics; the first `reason:` line says why (for example which exit limit a recovering latch fails).
     reasons = [line[len('reason:'):].strip() for line in lines[1:] if line.startswith('reason:')]
-    if all_reasons:
-        return done.returncode == 0, reasons if done.returncode != 0 else lines[0][:400]
     return done.returncode == 0, (lines[0] + (' ; ' + reasons[0] if reasons else ''))[:400]
 
 
