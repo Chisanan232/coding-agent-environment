@@ -191,10 +191,29 @@ class ReviewFindings(Base):
         for text in ('value-one', 'value-two', 'value-three'):
             self.assertNotIn(text, out)
 
-    def test_timestamps_from_the_transcript_are_reduced_to_a_short_string(self):
-        self.session('p', 'aaaaaaaa-1', [record('bypassPermissions', 'x' * 200), record('default', 'y' * 200)])
+    def test_only_utc_iso_timestamps_reach_the_output(self):
+        self.session('p', 'aaaaaaaa-1', [record('bypassPermissions', 'not a time'), record('default', '2027-01-02T04:34:34.081Z')])
         row = self.rows()['aaaaaaaa-1']
-        self.assertEqual(len(row['last_observed_at']), 32)
+        self.assertEqual(row['last_observed_at'], '2027-01-02T04:34:34.081Z')
+        self.assertIsNone(smd.stamp('x' * 20))
+
+    def test_a_recorded_mode_never_hides_a_higher_mode_seen_later(self):
+        self.session('p', 'aaaaaaaa-1', [record('default')])
+        self.run_cli('record')
+        self.session('p', 'aaaaaaaa-1', [record('default'), record('bypassPermissions'), record('default')])
+        self.assertTrue(self.rows()['aaaaaaaa-1']['drift'])
+
+    def test_unreadable_inputs_exit_two_not_one(self):
+        f = self.session('p', 'aaaaaaaa-1', [record('auto')])
+        f.chmod(0)
+        self.addCleanup(f.chmod, 0o600)
+        if os.access(f, os.R_OK):
+            self.skipTest('running as a user that can read mode 000 files')
+        self.assertEqual(self.run_cli('scan')[0], 2)
+        f.chmod(0o600)
+        self.state.parent.mkdir(parents=True)
+        self.state.write_bytes(b'\xff\xfe')
+        self.assertEqual(self.run_cli('scan')[0], 2)
 
     def test_ack_refuses_an_empty_prefix(self):
         self.session('p', 'aaaaaaaa-1', [record('auto')])
