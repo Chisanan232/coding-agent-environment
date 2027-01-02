@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
 """Read-only detector for Claude Code sessions whose permission mode dropped below their known-good mode (SPE-614).
 
-  session-mode-drift.py scan   [--json] [--since ISO] [--active-hours H]   compare each live session's last mode with its known-good mode
-  session-mode-drift.py record                                             raise known-good to the current mode where it is higher
-  session-mode-drift.py ack SESSION_PREFIX                                 accept the current mode as known-good (a deliberate downgrade)
+  session-mode-drift.py scan   [--json] [--active-hours H]   compare each live session's last mode with its known-good mode
+  session-mode-drift.py record                               raise known-good to the current mode where it is higher
+  session-mode-drift.py ack SESSION_PREFIX                   accept the current mode as known-good (a deliberate downgrade)
 
 Why: on 2027-01-02 a host managed-settings file (permissionMode/defaultMode plan, permissions.disableBypassPermissionsMode disable)
 was installed for about six seconds. Seven sessions that had been in bypassPermissions then sat in default mode, with Bash approval
 prompts, until the owner switched them back by hand. Nothing noticed.
 
 The only inputs are the session transcripts under ~/.claude/projects (the `permission-mode` records and the `permissionMode` field of
-user records) and the presence of the host managed-settings file. Transcript text, tool output and settings VALUES other than the
-three mode keys are never read or printed. Nothing is written except the known-good state file, and nothing is sent to a session:
-recovery is an alert and a guided instruction, because the owner switches modes in the UI and managed policy wins over user and
-project settings (managed > user > project), so no tool may override it.
+user records) and the host managed-settings file. Transcript text and tool output are never printed; of the managed file only its
+sha256 and the three mode keys, each reduced to a known mode name, are printed. Nothing is written except the known-good state file, and
+nothing is sent to a session: recovery is an alert and a guided instruction, because the owner switches modes in the UI and managed
+policy wins over user and project settings (managed > user > project), so no tool may override it.
 
-Exit status of `scan`: 0 no drift, 1 drift or a managed policy that disables bypass mode, 2 usage or unreadable input."""
+Known-good defaults to the highest mode anywhere in the session's transcript, so a long stay in a lower mode does not hide a drop.
+`plan` is a deliberate read-only mode and is never reported as drift (a managed file that forces it is reported separately). Only the
+managed file at the one host path is read, so `absent` is not proof that no other managed source (MDM, a drop-in directory) applies.
+
+Exit status of `scan`: 0 no drift, 1 drift or a managed file that disables bypass mode, 2 unreadable or invalid input (missing
+transcript directory, corrupt state or managed file)."""
 import argparse
 import hashlib
 import json
@@ -28,7 +33,10 @@ from pathlib import Path
 # Low to high. A drop in rank against the known-good mode is drift; a rise is not.
 RANK = {'plan': 0, 'default': 1, 'acceptEdits': 2, 'auto': 3, 'bypassPermissions': 4}
 MANAGED_PATH = '/Library/Application Support/ClaudeCode/managed-settings.json'
-HISTORY = 20  # modes looked at to infer a known-good mode the first time a session is seen
+
+
+class InputError(Exception):
+    """Unreadable or invalid input; reported on stderr with exit status 2."""
 
 
 def projects_dir():
@@ -37,6 +45,15 @@ def projects_dir():
 
 def default_state():
     return Path(os.environ.get('SESSION_MODE_STATE') or Path.home() / '.claude' / 'fleet' / 'session-mode-known-good.json')
+
+
+def known_mode(value):
+    return value if isinstance(value, str) and value in RANK else None
+
+
+def stamp(value):
+    """A transcript timestamp, reduced to a short string so that no other transcript value can reach the output."""
+    return value[:32] if isinstance(value, str) else None
 
 
 def session_modes(path):
@@ -51,17 +68,22 @@ def session_modes(path):
                 rec = json.loads(line)
             except ValueError:
                 continue
-            mode = rec.get('permissionMode')
-            if rec.get('type') not in ('permission-mode', 'user') or mode not in RANK:
+            if not isinstance(rec, dict) or rec.get('type') not in ('permission-mode', 'user'):
                 continue
-            last_ts = rec.get('timestamp') or last_ts
+            mode = known_mode(rec.get('permissionMode'))
+            if mode is None:
+                continue
+            last_ts = stamp(rec.get('timestamp')) or last_ts
             out.append((last_ts, mode))
     return out
 
 
 def live_sessions(root, active_hours, now):
+    root = Path(root)
+    if not root.is_dir():
+        raise InputError(f'transcript directory not found: {root}')
     cutoff = now - active_hours * 3600
-    for f in sorted(Path(root).glob('*/*.jsonl')):
+    for f in sorted(root.glob('*/*.jsonl')):
         try:
             if f.stat().st_mtime >= cutoff:
                 yield f
@@ -78,43 +100,59 @@ def managed_policy(path):
     p = Path(path)
     if not p.is_file():
         return {'present': False}
-    raw = p.read_bytes()
-    info = {'present': True, 'sha256': hashlib.sha256(raw).hexdigest()}
     try:
+        raw = p.read_bytes()
         doc = json.loads(raw)
-    except ValueError:
-        info['unparseable'] = True
-        return info
+    except (OSError, ValueError) as exc:
+        raise InputError(f'managed settings file unreadable: {type(exc).__name__}') from exc
+    info = {'present': True, 'sha256': hashlib.sha256(raw).hexdigest()}
+    if not isinstance(doc, dict):
+        raise InputError('managed settings file is not a JSON object')
     perms = doc.get('permissions') if isinstance(doc.get('permissions'), dict) else {}
-    info['permissionMode'] = doc.get('permissionMode')
-    info['defaultMode'] = perms.get('defaultMode')
-    info['disableBypassPermissionsMode'] = perms.get('disableBypassPermissionsMode')
+    info['permissionMode'] = known_mode(doc.get('permissionMode'))
+    info['defaultMode'] = known_mode(perms.get('defaultMode'))
+    info['disableBypassPermissionsMode'] = 'disable' if perms.get('disableBypassPermissionsMode') == 'disable' else None
     return info
 
 
 def load_state(path):
+    """Missing state is empty; corrupt state is an error, so a later `record` never overwrites it with an empty document."""
     try:
-        data = json.loads(Path(path).read_text())
-    except (OSError, ValueError):
+        text = Path(path).read_text()
+    except FileNotFoundError:
         return {}
-    return data if isinstance(data, dict) else {}
+    except OSError as exc:
+        raise InputError(f'state file unreadable: {type(exc).__name__}') from exc
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise InputError(f'state file is corrupt; fix or remove {path}') from exc
+    if not isinstance(data, dict) or not all(isinstance(v, dict) and known_mode(v.get('known_good')) for v in data.values()):
+        raise InputError(f'state file has an invalid shape; fix or remove {path}')
+    return data
 
 
 def save_state(path, state):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.mode-known-good.')
-    with os.fdopen(fd, 'w') as fh:
-        json.dump(state, fh, indent=1, sort_keys=True)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, 'w') as fh:
+            json.dump(state, fh, indent=1, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def best_mode(modes):
-    return max((m for _, m in modes[-HISTORY:]), key=RANK.__getitem__)
+    return max((m for _, m in modes), key=RANK.__getitem__)
 
 
-def evaluate(root, state, active_hours, now, since=None):
+def evaluate(root, state, active_hours, now):
     rows = []
     for f in live_sessions(root, active_hours, now):
         modes = session_modes(f)
@@ -123,7 +161,7 @@ def evaluate(root, state, active_hours, now, since=None):
         sid = f.stem
         current_ts, current = modes[-1]
         good = state.get(sid, {}).get('known_good') or best_mode(modes)
-        drift = RANK[current] < RANK[good]
+        drift = current != 'plan' and RANK[current] < RANK[good]
         changed_at = None
         if drift:
             for ts, mode in reversed(modes):
@@ -132,8 +170,6 @@ def evaluate(root, state, active_hours, now, since=None):
                 changed_at = ts
         rows.append({'session': sid, 'label': label(f), 'current': current, 'known_good': good, 'drift': drift,
                      'first_seen_low_at': changed_at, 'last_observed_at': current_ts})
-    if since:
-        rows = [r for r in rows if not r['drift'] or (r['first_seen_low_at'] or '') >= since]
     return rows
 
 
@@ -144,8 +180,7 @@ def guidance(row):
 
 
 def cmd_scan(args):
-    now = time.time()
-    rows = evaluate(projects_dir(), load_state(args.state), args.active_hours, now, args.since)
+    rows = evaluate(projects_dir(), load_state(args.state), args.active_hours, time.time())
     managed = managed_policy(args.managed_path)
     managed_blocks_bypass = managed.get('disableBypassPermissionsMode') == 'disable'
     drifted = [r for r in rows if r['drift']]
@@ -154,8 +189,8 @@ def cmd_scan(args):
     else:
         print(f"sessions {len(rows)}  drifted {len(drifted)}  managed-settings {'PRESENT' if managed['present'] else 'absent'}")
         if managed['present']:
-            print(f"  managed file sha256 {managed.get('sha256', '')[:16]}  permissionMode={managed.get('permissionMode')}  "
-                  f"defaultMode={managed.get('defaultMode')}  disableBypass={managed.get('disableBypassPermissionsMode')}")
+            print(f"  managed file sha256 {managed['sha256'][:16]}  permissionMode={managed['permissionMode']}  "
+                  f"defaultMode={managed['defaultMode']}  disableBypass={managed['disableBypassPermissionsMode']}")
         for r in drifted:
             print('  DRIFT ' + guidance(r))
     return 1 if drifted or managed_blocks_bypass else 0
@@ -173,11 +208,12 @@ def cmd_record(args):
 
 
 def cmd_ack(args):
+    if not args.session:
+        raise InputError('ack needs a non-empty session prefix')
     rows = [r for r in evaluate(projects_dir(), load_state(args.state), args.active_hours, time.time())
             if r['session'].startswith(args.session)]
     if len(rows) != 1:
-        print(f'ack needs exactly one session, matched {len(rows)}', file=sys.stderr)
-        return 2
+        raise InputError(f'ack needs exactly one live session, matched {len(rows)}')
     state = load_state(args.state)
     state[rows[0]['session']] = {'known_good': rows[0]['current'], 'label': rows[0]['label']}
     save_state(args.state, state)
@@ -193,14 +229,17 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='cmd', required=True)
     s = sub.add_parser('scan')
     s.add_argument('--json', action='store_true')
-    s.add_argument('--since')
     s.set_defaults(fn=cmd_scan)
     sub.add_parser('record').set_defaults(fn=cmd_record)
     a = sub.add_parser('ack')
     a.add_argument('session')
     a.set_defaults(fn=cmd_ack)
     args = ap.parse_args(argv)
-    return args.fn(args)
+    try:
+        return args.fn(args)
+    except InputError as exc:
+        print(f'session-mode-drift: {exc}', file=sys.stderr)
+        return 2
 
 
 if __name__ == '__main__':
