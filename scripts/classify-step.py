@@ -330,7 +330,7 @@ def _pytest(args):
         return _result(BUILD_CRATE, "pytest node id on a non-.py path: charged conservatively")
     if kinds and all(k == "file" for k in kinds):
         return _result(LIGHT, "pytest on explicit test files or node ids is a short focused run")
-    return _result(PYTHON_GATE, "whole-suite pytest (no explicit test file, or a directory): pure-Python gate")
+    return _result(PYTHON_GATE, "whole-suite pytest (no explicit test file, or a directory): pure-Python gate, Normal tier (queued, takes no Heavy lane)")
 
 
 # SPE-615: what a project must show, cheaply and read-only, before `uv run pytest` is treated as the pure-Python Normal-tier gate. Anything

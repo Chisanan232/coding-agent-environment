@@ -72,6 +72,13 @@ class Shapes(unittest.TestCase):
         out = cs.classify(list(argv), trust)
         return out['weight'], out['class']
 
+    def test_the_python_gate_reason_says_it_takes_no_heavy_lane(self):
+        """SPE-615: weight "heavy" means "goes through the admission queue"; the reason must not read as a Heavy-lane charge."""
+        reason = cs.classify(['pytest'], NO_TRUST)['reason']
+        self.assertIn('Normal tier', reason)
+        self.assertIn('no Heavy lane', reason)
+        self.assertNotIn('Normal tier', cs.classify(['cargo', 'build', '--workspace'], NO_TRUST)['reason'])
+
     def test_whole_suite_pytest_is_python_gate(self):
         for argv in (['pytest'], ['pytest', '-q'], ['pytest', 'tests'], ['pytest', 'tests/', '-x', '--tb=short'], ['python3', '-m', 'pytest'],
                      ['uvx', '--from', 'pytest==8.0.0', 'pytest'], ['uvx', '--python', '3.12', '--from', 'pytest==8.0.0', 'pytest', 'tests'],
