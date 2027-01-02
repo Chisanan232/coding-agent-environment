@@ -30,6 +30,10 @@ class Project(unittest.TestCase):
         if venv:
             (root / '.venv').mkdir()
             (root / '.venv' / 'pyvenv.cfg').write_text('home = /usr/bin\n')
+            site = root / '.venv' / 'lib' / 'python3.12' / 'site-packages'
+            site.mkdir(parents=True)
+            future = __import__('time').time() + 60          # the installed packages are newer than the lock and pyproject
+            os.utime(site, (future, future))
         for name, text in files.items():
             path = root / name.replace('__', '/')
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -49,8 +53,8 @@ class FastPath(Project):
         self.project()
         for argv in (['uv', 'run', 'pytest'], ['uv', 'run', '--frozen', 'pytest', '-q'], ['uv', 'run', '--locked', 'pytest', 'tests'],
                      ['uv', 'run', '--no-sync', 'pytest', '--cov', '--cov-report=term-missing'],
-                     ['uv', 'run', 'pytest', '--cov=pkg', '--cov-report=xml', '--cov-fail-under=80', '-n', '4'],
-                     ['uv', 'run', 'pytest', '-n4', '--dist=loadscope', '-x'], ['uv', 'run', 'pytest', '--numprocesses=2', '--cov-branch']):
+                     ['uv', 'run', 'pytest', '--cov=pkg', '--cov-report=xml', '--cov-fail-under=80', '-n', '2'],
+                     ['uv', 'run', 'pytest', '-n2', '--dist=loadscope', '-x'], ['uv', 'run', 'pytest', '--numprocesses=2', '--cov-branch']):
             self.assertEqual(self.kind(*argv), FAST, argv)
 
     def test_plain_pytest_also_takes_coverage_and_bounded_workers(self):
@@ -66,7 +70,7 @@ class FastPath(Project):
 class Conservative(Project):
     def test_unbounded_or_odd_workers_and_coverage_shapes(self):
         self.project()
-        for argv in (['uv', 'run', 'pytest', '-n', 'auto'], ['uv', 'run', 'pytest', '-n', '5'], ['uv', 'run', 'pytest', '-n', '0'],
+        for argv in (['uv', 'run', 'pytest', '-n', 'auto'], ['uv', 'run', 'pytest', '-n', '5'], ['uv', 'run', 'pytest', '-n', '3'], ['uv', 'run', 'pytest', '-n4'], ['uv', 'run', 'pytest', '-n', '0'],
                      ['uv', 'run', 'pytest', '--numprocesses=logical'], ['uv', 'run', 'pytest', '-nauto'],
                      ['uv', 'run', 'pytest', '--cov=a;b'], ['uv', 'run', 'pytest', '--cov-report=lcov:/etc/x'],
                      ['uv', 'run', 'pytest', '--dist=each'], ['uv', 'run', 'pytest', '-p', 'xdist.plugin'],
@@ -118,6 +122,29 @@ class Conservative(Project):
 
     def test_unreadable_or_broken_config_fails_conservative(self):
         self.project('this is = not [valid toml')
+        self.assertEqual(self.kind('uv', 'run', 'pytest'), SLOW)
+
+    def test_native_pytest_table_is_read_like_ini_options(self):       # review M3
+        for pyproject in ('[tool.pytest]\naddopts = "-p evilplug -n auto"\n', '[tool.pytest]\naddopts = ["-q", "-c", "x.ini"]\n',
+                          '[tool.pytest]\nplugins = ["x"]\n'):
+            self.project(pyproject)
+            self.assertEqual(self.kind('uv', 'run', 'pytest'), SLOW, pyproject)
+        self.project('[tool.pytest]\naddopts = "-q -n 2"\n')
+        self.assertEqual(self.kind('uv', 'run', 'pytest'), FAST)
+
+    def test_malformed_ini_fails_conservative_not_with_a_crash(self):   # review L1
+        for name in ('tox.ini', 'setup.cfg', 'pytest.ini'):
+            self.project('[project]\nname="x"\n', **{name: 'no section header\naddopts = -q\n'})
+            self.assertEqual(self.kind('uv', 'run', 'pytest'), SLOW, name)
+
+    def test_a_lock_newer_than_the_installed_packages_means_uv_would_sync(self):   # review L2
+        root = self.project()
+        past = __import__('time').time() - 3600
+        os.utime(root / '.venv' / 'lib' / 'python3.12' / 'site-packages', (past, past))
+        for argv in (['uv', 'run', 'pytest'], ['uv', 'run', '--frozen', 'pytest'], ['uv', 'run', '--locked', 'pytest']):
+            self.assertEqual(self.kind(*argv), SLOW, argv)
+        self.assertEqual(self.kind('uv', 'run', '--no-sync', 'pytest'), FAST)   # --no-sync never installs
+        (root / '.venv' / 'lib' / 'python3.12' / 'site-packages').rmdir()
         self.assertEqual(self.kind('uv', 'run', 'pytest'), SLOW)
 
     def test_the_reason_names_what_made_it_conservative(self):

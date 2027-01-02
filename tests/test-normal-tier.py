@@ -221,6 +221,64 @@ class Budget(Base):
         self.assertTrue(0 < len(granted) < 8, granted)
 
 
+class HeavyBesideNormal(Base):
+    def test_the_first_heavy_job_beside_normal_holders_still_needs_the_host_budget(self):   # review M2
+        self.running('python-gate')
+        heavy = self.enqueue('build-crate', keys=['cargo-target:/t/a'], gib=10)
+        self.assertEqual(self.advance(host=False)['granted'], [])          # no host sample: a job beside a running one is not admitted
+        self.band = 'RED'
+        self.assertEqual(self.advance()['granted'], [])
+        self.band = 'GREEN'
+        self.assertEqual(self.advance()['granted'], [heavy])
+
+    def test_the_first_heavy_job_on_an_idle_host_needs_only_the_disk_rules(self):
+        heavy = self.enqueue('build-crate', keys=['cargo-target:/t/a'], gib=10)
+        self.band = 'RED'
+        self.assertEqual(self.advance(host=False)['granted'], [heavy])
+
+    def test_heavy_claim_and_direct_reserve_beside_normal_holders_need_the_budget(self):
+        self.running('python-gate')
+        heavy = self.enqueue('build-crate', keys=['cargo-target:/t/a'], gib=10)
+        entry = self.entries()[heavy]
+        self.assertEqual(self.advance()['granted'], [heavy])
+        wrapper = next(p for p in self.procs if p.pid == entry['waiter']['pid'])
+        declared = {k: entry[k] for k in ('class', 'mem_bytes', 'cpu_slots', 'test_threads', 'excl_keys')}
+        out = da.queue_claim(self.path, heavy, entry['label'], entry['bytes'], ['run', entry['label']], str(self.worktree), lambda: 400 * GIB, pid=wrapper.pid,
+                             now=self.now, memory_fn=lambda: (True, 'ok'), exec_fn=lambda p, a: None, declared=declared, host_fn=None, grant_environ={})
+        self.assertFalse(out['ok'])
+        self.assertTrue(out['reason'].startswith('budget: no host sample'), out['reason'])
+        direct = da.reserve('cargo-direct', 10 * GIB, self.spawn().pid, self.path, lambda: 400 * GIB, now=self.now,
+                            declared=decl('build-crate', ['cargo-target:/t/z']))
+        self.assertFalse(direct['admit'])
+
+
+class Starvation(Base):
+    def test_a_capacity_blocked_heavy_head_pauses_new_normal_grants_after_the_bound(self):
+        self.fill_heavy(3)
+        head = self.enqueue('build-crate', keys=['cargo-target:/t/a'], gib=10)
+        py = self.enqueue('python-gate')
+        later = self.now + timedelta(seconds=da.NORMAL_HEAD_WAIT_S + 60)
+        out = da.queue_advance(self.path, lambda: 400 * GIB, now=later, host_fn=self.host)
+        self.assertEqual(out['granted'], [])
+        self.assertIn('normal paused', out['normal_reason'])
+        self.assertEqual((self.state(head), self.state(py)), ('QUEUED', 'QUEUED'))
+
+    def test_a_head_held_by_an_exclusion_key_does_not_pause_normal(self):
+        shared = 'cargo-target:/t/shared'
+        self.running('build-crate', keys=[shared], gib=10)
+        head = self.enqueue('build-crate', keys=[shared], gib=10)
+        py = self.enqueue('python-gate')
+        later = self.now + timedelta(seconds=da.NORMAL_HEAD_WAIT_S + 60)
+        out = da.queue_advance(self.path, lambda: 400 * GIB, now=later, host_fn=self.host)
+        self.assertEqual(out['granted'], [py])
+
+    def test_a_young_head_never_pauses_normal(self):
+        self.fill_heavy(3)
+        self.enqueue('build-crate', keys=['cargo-target:/t/a'], gib=10)
+        py = self.enqueue('python-gate')
+        self.assertEqual(self.advance()['granted'], [py])
+
+
 class MemoryGate(Base):
     def test_a_lane_only_memory_refusal_does_not_apply_to_a_normal_job(self):
         py = self.enqueue('python-gate')
@@ -244,6 +302,12 @@ class MemoryGate(Base):
         self.assertTrue(run(1, ['REFUSE heavy', 'reason: 3 heavy workload(s) running: heavy lanes full (cap 3)'])[0])
         self.assertFalse(run(1, ['REFUSE heavy', 'reason: 3 heavy workload(s) running: heavy lanes full (cap 3)',
                                  'reason: swap I/O 40 MiB/s > 16'])[0])
+        # the real "second lane" wording is a pressure limit for running beside another job, never lane occupancy (review M1)
+        for real in ('a second heavy lane needs swap I/O <= 16 MiB/s (now 40)', 'a second heavy lane needs load per core <= 4',
+                     'a second heavy lane needs compressor ratio <= 0.35', 'memory pressure level 2', 'heavy lanes full is not the whole sentence;x'):
+            self.assertFalse(run(1, ['REFUSE heavy', 'reason: ' + real])[0], real)
+        self.assertTrue(run(1, ['REFUSE heavy', 'reason: another heavy build/test process is running (cargo): heavy lanes full (unattributed; cap 3)'])[0])
+        self.assertTrue(run(1, ['REFUSE heavy', 'reason: 2 heavy build workload(s) running (a, b): heavy lanes full (cap 3)'])[0])
         self.assertFalse(run(1, ['REFUSE heavy'])[0])                      # a refusal with no stated reason is never excused
         self.assertFalse(run(1, [])[0])
         done = subprocess.CompletedProcess([], 1, stdout='', stderr='')
