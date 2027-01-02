@@ -223,14 +223,14 @@ class Classification(Base):
         self.assertEqual(fields['floor_proof'], 'chrome-bench-isolated')
 
     def test_python_gate_takes_the_floor_only_for_a_whole_suite_pytest(self):
-        for argv in (['pytest'], ['pytest', 'tests'], ['python3', '-m', 'pytest']):
+        for argv in (['pytest'], ['pytest', 'tests'], ['python3', '-m', 'pytest'], ['pytest', '--cov', '-n', '2']):
             with self.subTest(argv=argv):
                 fields, error = self.declare('python-gate', argv, 4 * GIB)
                 self.assertIsNone(error)
                 self.assertEqual(da.record_floor(fields), 25 * GIB)
 
     def test_misclassified_python_gate_keeps_100_gib_and_is_not_refused_by_the_classifier(self):
-        for argv in (['cargo', 'test', '--workspace'], ['npm', 'run', 'build'], ['pytest', '--cov'], ['bash', '-c', 'pytest; rm x'],
+        for argv in (['cargo', 'test', '--workspace'], ['npm', 'run', 'build'], ['pytest', '-p', 'x'], ['pytest', '-n', 'auto'], ['bash', '-c', 'pytest; rm x'],
                      ['pytest', '--', 'x'], None):
             with self.subTest(argv=argv):
                 fields, error = self.declare('python-gate', argv, 4 * GIB)

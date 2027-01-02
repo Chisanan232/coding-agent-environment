@@ -254,14 +254,21 @@ class HeavyBesideNormal(Base):
 
 class Starvation(Base):
     def test_a_capacity_blocked_heavy_head_pauses_new_normal_grants_after_the_bound(self):
-        self.fill_heavy(3)
-        head = self.enqueue('build-crate', keys=['cargo-target:/t/a'], gib=10)
-        py = self.enqueue('python-gate')
+        self.running('build-crate', keys=['cargo-target:/t/0'], gib=10)          # one heavy lane used, two free
+        head = self.enqueue('build-crate', keys=['cargo-target:/t/a'], gib=30)
+        py = self.enqueue('python-gate', gib=4)
+        free = (100 + 10 + 30 - 1) * GIB                                           # one GiB short: the head is blocked by bytes, not by a lane
         later = self.now + timedelta(seconds=da.NORMAL_HEAD_WAIT_S + 60)
-        out = da.queue_advance(self.path, lambda: 400 * GIB, now=later, host_fn=self.host)
+        out = da.queue_advance(self.path, lambda: free, now=later, host_fn=self.host)
         self.assertEqual(out['granted'], [])
-        self.assertIn('normal paused', out['normal_reason'])
         self.assertEqual((self.state(head), self.state(py)), ('QUEUED', 'QUEUED'))
+
+    def test_a_head_behind_full_heavy_lanes_never_pauses_normal(self):     # review M4
+        self.fill_heavy(3)
+        self.enqueue('build-crate', keys=['cargo-target:/t/a'], gib=10)
+        py = self.enqueue('python-gate')
+        later = self.now + timedelta(hours=5)
+        self.assertEqual(da.queue_advance(self.path, lambda: 400 * GIB, now=later, host_fn=self.host)['granted'], [py])
 
     def test_a_head_held_by_an_exclusion_key_does_not_pause_normal(self):
         shared = 'cargo-target:/t/shared'
@@ -308,6 +315,9 @@ class MemoryGate(Base):
             self.assertFalse(run(1, ['REFUSE heavy', 'reason: ' + real])[0], real)
         self.assertTrue(run(1, ['REFUSE heavy', 'reason: another heavy build/test process is running (cargo): heavy lanes full (unattributed; cap 3)'])[0])
         self.assertTrue(run(1, ['REFUSE heavy', 'reason: 2 heavy build workload(s) running (a, b): heavy lanes full (cap 3)'])[0])
+        real606 = '3 heavy build workload(s) running (a pid 1, b pid 2, c pid 3): heavy lanes full (3 of 3) [lane budget: 3 of cap 3; unmanaged 0 (none)]'
+        self.assertTrue(run(1, ['REFUSE heavy', 'reason: ' + real606])[0])       # the live reason line, with its bracketed tail (review H1)
+        self.assertFalse(run(1, ['REFUSE heavy', 'reason: ' + real606, 'reason: memory pressure level 2'])[0])
         self.assertFalse(run(1, ['REFUSE heavy'])[0])                      # a refusal with no stated reason is never excused
         self.assertFalse(run(1, [])[0])
         done = subprocess.CompletedProcess([], 1, stdout='', stderr='')
