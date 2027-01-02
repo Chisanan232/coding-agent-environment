@@ -153,5 +153,53 @@ class ReadOnly(Base):
         self.assertIn('No keys are sent', out)
 
 
+class ReviewFindings(Base):
+    def test_a_long_stay_in_default_does_not_hide_the_earlier_drop(self):
+        self.session('p', 'aaaaaaaa-1', [record('bypassPermissions')] + [record('default')] * 60)
+        self.assertTrue(self.rows()['aaaaaaaa-1']['drift'])
+
+    def test_plan_mode_is_a_deliberate_mode_not_drift(self):
+        self.session('p', 'aaaaaaaa-1', [record('bypassPermissions'), record('plan')])
+        self.assertFalse(self.rows()['aaaaaaaa-1']['drift'])
+
+    def test_missing_transcript_directory_is_an_input_error(self):
+        os.environ['CLAUDE_PROJECTS_DIR'] = str(self.root / 'nope')
+        self.addCleanup(os.environ.pop, 'CLAUDE_PROJECTS_DIR', None)
+        self.assertEqual(smd.main(['--state', str(self.state), 'scan']), 2)
+
+    def test_corrupt_state_is_an_error_and_is_never_overwritten(self):
+        self.session('p', 'aaaaaaaa-1', [record('auto')])
+        self.state.parent.mkdir(parents=True)
+        self.state.write_text('{not json')
+        self.assertEqual(self.run_cli('scan')[0], 2)
+        self.assertEqual(self.run_cli('record')[0], 2)
+        self.assertEqual(self.state.read_text(), '{not json')
+        self.state.write_text(json.dumps({'aaaaaaaa-1': {'known_good': 'not-a-mode'}}))
+        self.assertEqual(self.run_cli('scan')[0], 2)
+
+    def test_managed_file_that_is_not_an_object_is_an_input_error(self):
+        self.session('p', 'aaaaaaaa-1', [record('auto')])
+        self.managed.write_text('[1, 2]')
+        self.assertEqual(self.run_cli('scan')[0], 2)
+
+    def test_managed_values_outside_the_known_modes_are_not_printed(self):
+        self.session('p', 'aaaaaaaa-1', [record('auto')])
+        self.managed.write_text(json.dumps({'permissionMode': {'leak': 'value-one'},
+                                            'permissions': {'defaultMode': 'value-two', 'disableBypassPermissionsMode': 'value-three'}}))
+        code, out = self.run_cli('scan', '--json')
+        self.assertEqual(code, 0)
+        for text in ('value-one', 'value-two', 'value-three'):
+            self.assertNotIn(text, out)
+
+    def test_timestamps_from_the_transcript_are_reduced_to_a_short_string(self):
+        self.session('p', 'aaaaaaaa-1', [record('bypassPermissions', 'x' * 200), record('default', 'y' * 200)])
+        row = self.rows()['aaaaaaaa-1']
+        self.assertEqual(len(row['last_observed_at']), 32)
+
+    def test_ack_refuses_an_empty_prefix(self):
+        self.session('p', 'aaaaaaaa-1', [record('auto')])
+        self.assertEqual(self.run_cli('ack', '')[0], 2)
+
+
 if __name__ == '__main__':
     unittest.main()
