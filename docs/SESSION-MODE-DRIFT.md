@@ -16,12 +16,13 @@ The file, per the G3 plan log, set `permissionMode: plan`, `permissions.defaultM
 `permissions.disableBypassPermissionsMode: disable`, plus `allowManaged{Hooks,McpServers,PermissionRules}Only`. It was present for about
 six seconds.
 
-- Every session that dropped had been in `bypassPermissions`. The NCC session was in `auto` and did not drop: `auto` is not the mode
-  `disableBypassPermissionsMode` turns off.
-- No session had a `default` record before 04:34:34.
-- Not verified: the exact mechanism (live re-read of the managed file by a running session versus a restart or reconnect), because a
-  transcript records the mode only when a prompt arrives. The ordering above is evidence of the timing, not of the mechanism. Claude Code
-  documents the precedence managed > user > project, and a removed managed file does not restore a mode that was already dropped.
+- Observed: every session that dropped had been in `bypassPermissions` (seven sessions in all: AASM first, then six more). The NCC
+  session was in `auto` and did not drop. Among the transcripts read (13 live sessions), none had a `default` record before 04:34:34.
+- NOT_VERIFIED: why `auto` was unaffected (the inference is that `disableBypassPermissionsMode` only turns off bypass mode).
+- NOT_VERIFIED: the mechanism, i.e. a live re-read of the managed file by a running session versus a restart or reconnect. A transcript
+  records the mode only when a prompt arrives, so the ordering above shows timing, not mechanism.
+- NOT_VERIFIED: that removing the managed file does not restore a dropped mode. Three sessions were still in `default` and five in
+  `auto` at the time of the first scan, which is consistent with that but does not prove it.
 
 ## The detector
 
@@ -29,9 +30,14 @@ six seconds.
 
 - `scan` compares each live session's last recorded mode with its known-good mode and lists drifted sessions with the owner action
   (Shift+Tab in that session, or `ack`). It also reports whether the host managed file is present and whether it disables bypass mode.
-  Exit 1 on drift or on a managed file that disables bypass.
+  Exit 1 on drift or on a managed file that disables bypass, 2 on unreadable or invalid input (missing transcript directory, corrupt state
+  or managed file). `--active-hours` (default 12) bounds which transcripts count as live.
 - `record` raises known-good to the current mode where it is higher; it never lowers it. `ack SESSION` accepts a deliberate downgrade.
-- Known-good defaults to the highest mode among a session's last 20 records, so it needs no set-up.
+  A corrupt state file is an error and is never overwritten.
+- Known-good defaults to the highest mode anywhere in a session's transcript, so it needs no set-up and a long stay in a lower mode does
+  not hide a drop. `plan` is treated as deliberate and is not reported as drift.
+- Only the host managed file at `/Library/Application Support/ClaudeCode/managed-settings.json` is read. `absent` does not prove that no
+  other managed source (MDM, a drop-in directory) applies.
 - Recovery is an alert and a guided instruction. The tool sends no keys, edits no settings and never overrides managed policy: the owner
   switches modes in the UI.
 
@@ -46,4 +52,4 @@ on the machine regardless of user, `HOME` or `CLAUDE_CONFIG_DIR`. A separate `HO
 1. Run AASM managed-settings install/remove tests in a VM (or a separate Mac), never on the host that runs the fleet.
 2. If no VM is available, run them only when `session-mode-drift.py scan` shows no live session above `default` that the owner cannot
    switch back, and run `scan` before and after: the after-scan must match the before-scan.
-3. Treat `scan` exit 1 (managed file present) after a test as a failed cleanup.
+3. Treat a `scan` that reports the managed file as PRESENT after a test as a failed cleanup.
