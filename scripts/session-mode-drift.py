@@ -25,6 +25,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -32,6 +33,7 @@ from pathlib import Path
 
 # Low to high. A drop in rank against the known-good mode is drift; a rise is not.
 RANK = {'plan': 0, 'default': 1, 'acceptEdits': 2, 'auto': 3, 'bypassPermissions': 4}
+ISO = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?Z')
 MANAGED_PATH = '/Library/Application Support/ClaudeCode/managed-settings.json'
 
 
@@ -52,8 +54,8 @@ def known_mode(value):
 
 
 def stamp(value):
-    """A transcript timestamp, reduced to a short string so that no other transcript value can reach the output."""
-    return value[:32] if isinstance(value, str) else None
+    """A transcript timestamp only if it has the UTC ISO shape, so no other transcript value can reach the output."""
+    return value if isinstance(value, str) and ISO.fullmatch(value) else None
 
 
 def session_modes(path):
@@ -121,7 +123,7 @@ def load_state(path):
         text = Path(path).read_text()
     except FileNotFoundError:
         return {}
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise InputError(f'state file unreadable: {type(exc).__name__}') from exc
     try:
         data = json.loads(text)
@@ -160,7 +162,10 @@ def evaluate(root, state, active_hours, now):
             continue
         sid = f.stem
         current_ts, current = modes[-1]
-        good = state.get(sid, {}).get('known_good') or best_mode(modes)
+        entry = state.get(sid, {})
+        seen = best_mode(modes)
+        # A recorded mode never hides a higher one in the transcript; only an explicit `ack` lowers the bar.
+        good = entry['known_good'] if entry.get('acked') else max(filter(None, (entry.get('known_good'), seen)), key=RANK.__getitem__)
         drift = current != 'plan' and RANK[current] < RANK[good]
         changed_at = None
         if drift:
@@ -201,7 +206,7 @@ def cmd_record(args):
     rows = evaluate(projects_dir(), state, args.active_hours, time.time())
     for r in rows:
         if RANK[r['current']] >= RANK[r['known_good']]:
-            state[r['session']] = {'known_good': r['current'], 'label': r['label']}
+            state[r['session']] = {'known_good': r['current'], 'label': r['label'], 'acked': False}
     save_state(args.state, state)
     print(f'recorded {len(rows)} sessions')
     return 0
@@ -215,7 +220,7 @@ def cmd_ack(args):
     if len(rows) != 1:
         raise InputError(f'ack needs exactly one live session, matched {len(rows)}')
     state = load_state(args.state)
-    state[rows[0]['session']] = {'known_good': rows[0]['current'], 'label': rows[0]['label']}
+    state[rows[0]['session']] = {'known_good': rows[0]['current'], 'label': rows[0]['label'], 'acked': True}
     save_state(args.state, state)
     print(f"acknowledged {rows[0]['label']} at {rows[0]['current']}")
     return 0
@@ -237,8 +242,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         return args.fn(args)
-    except InputError as exc:
-        print(f'session-mode-drift: {exc}', file=sys.stderr)
+    except (InputError, OSError, UnicodeDecodeError) as exc:
+        print(f'session-mode-drift: {exc if isinstance(exc, InputError) else type(exc).__name__}', file=sys.stderr)
         return 2
 
 
