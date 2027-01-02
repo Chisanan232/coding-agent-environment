@@ -555,11 +555,11 @@ class ShippedAuthorization(Base):
         unittest.mock.patch.stopall()
         unittest.mock.patch.object(rd, 'MIN_PRODUCTIVE_GIB', 0.0).start()
         self.addCleanup(unittest.mock.patch.stopall)
-        self.marker().write_text(json.dumps({'authorization': rd.AUTHORIZATION_ID, 'cap_gib': 40.0, 'started': '2026-12-24T08:30:00Z'}))
+        self.marker().write_text(json.dumps({'authorization': rd.AUTHORIZATION_ID, 'cap_gib': 40.0, 'started': '2027-01-02T15:30:00Z'}))
 
     def test_the_shipped_limits(self):
         self.assertEqual((rd.CAP_GIB, rd.MIN_AGE_HOURS, rd.VERDICT, rd.SEED_CHARGED_GIB), (40.0, 72.0, 'no-recorded-root', 0.0))
-        self.assertEqual(rd.AUTHORIZATION_ID, 'horo2679-owner-40gib-2026-12-24')
+        self.assertEqual(rd.AUTHORIZATION_ID, 'horo2679-founder-40gib-2027-01-02')
 
     def test_the_first_ledger_is_empty_and_the_whole_40_gib_remains(self):
         rd.reserve(str(self.out), 'r1', 2 ** 30)
@@ -574,7 +574,7 @@ class ShippedAuthorization(Base):
         self.assertEqual(len(self.ledger()['charges']), 1)
 
     def test_real_run_evidence_after_the_start_blocks_a_reseed(self):
-        (self.out / 'deps-evidence-20261224T090000Z.json').write_text(json.dumps({'result': 'DONE', 'dry_run': False}))
+        (self.out / 'deps-evidence-20270102T160000Z.json').write_text(json.dumps({'result': 'DONE', 'dry_run': False}))
         with self.assertRaises(rd.Refused):
             rd.reserve(str(self.out), 'r1', 2 ** 30)
         self.assertFalse((self.out / ('deps-budget-%s.json' % rd.AUTHORIZATION_ID)).exists())

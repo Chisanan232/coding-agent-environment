@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded, cumulative, owner-authorized (owner directive 2026-12-24 (NCC P0 resource unblocking), 40 GiB total, independent of the earlier 77 GiB, 100 GiB P0 and
+"""Bounded, cumulative, owner-authorized (founder directive FOUNDER-20270102-NIGHT-ARE-01 (2027-01-02), 40 GiB total, independent of the earlier 2026-12-24 40 GiB, 77 GiB, 100 GiB P0 and
 "Option A" of comment 32228 authorizations, which keep their own ledgers and are never read here) bounded reclaim of dependency artifacts in
 ~/.cargo/shared-target/debug/deps. Runs as the allowlisted `maintenance` class of scripts/disk-admission.py (SPE-217). It is NOT a
 recurring deletion policy: the allowlist entry expires, runs are charged against the cumulative cap, and anything beyond the cap or the deadline needs a new reviewed entry.
@@ -44,7 +44,7 @@ LSOF = '/usr/sbin/lsof'
 EXIT = {'DONE': 0, 'REFUSED': 2, 'FAILED': 5, 'INTERRUPTED': 6}
 GIB = 2 ** 30
 
-CAP_GIB = 40.0                    # owner-authorized total (2026-12-24 P0 directive, scoped to verified inactive regenerable debug/deps), independent of the 77 GiB, 100 GiB and Option A ledgers
+CAP_GIB = 40.0                    # founder-authorized total (FOUNDER-20270102-NIGHT-ARE-01, scoped to verified inactive regenerable debug/deps), independent of the 2026-12-24 40 GiB, 77 GiB, 100 GiB and Option A ledgers
 MIN_AGE_HOURS = 72.0
 BATCH_GIB = 2.0
 MIN_PRODUCTIVE_GIB = 1.0          # an execute run whose plan is smaller refuses without reserving anything
@@ -59,7 +59,7 @@ CLASSIFY_BUDGET_S = 1500          # whole job must fit the allowlist max_ttl_s o
 CLASSIFY_STEP_S = 300
 APPLY_BUDGET_S = 900
 VERDICT = 'no-recorded-root'
-AUTHORIZATION_ID = 'horo2679-owner-40gib-2026-12-24'
+AUTHORIZATION_ID = 'horo2679-founder-40gib-2027-01-02'
 PROTECTED_NAMES = ('private-target-H-bdcca94a7',)
 # The deletion machinery this script runs. Any edit to it needs this pin, and therefore the allowlist pin, to be reviewed again.
 MACHINERY = 'cargo-deps-reclaim.py'
