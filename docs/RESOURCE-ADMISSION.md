@@ -260,7 +260,7 @@ to be lowered only by a reviewed constants change backed by `disk-admission.py m
 | `build-workspace` | 2 GiB + 0.75 GiB per job | 8 / 4 | 40 GiB | Cargo target dir |
 | `build-cold-isolated` | 4 GiB + 1.5 GiB per job | 8 / 4 | 60 GiB | Cargo target dir (its own) |
 | `container-suite` | 4 GiB | 4 / 2 | 20 GiB | `docker` |
-| `python-gate` | 1 GiB + 0.5 GiB per job (2 GiB) | 2 / 1 | 4 GiB | none (never a Cargo-target or docker key) |
+| `python-gate` | 1 GiB + 0.5 GiB per job (2 GiB) | 2 / 1 | 4 GiB | none (never a Cargo-target or docker key); Normal tier, no heavy lane (see *Normal tier*) |
 | `chrome-bench-isolated` | 2 GiB + 0.5 GiB per job (3 GiB) | 2 / 1 | 2 GiB | none; reduced disk floor only on a profiled host, only for a pinned launcher |
 | none (legacy) | whole budget | all cores | as given | none |
 
@@ -277,10 +277,10 @@ A step waits only for a queued step whose result it needs (`heavy-run` returns t
 |---|---|---|
 | `cargo build/test/clippy/check --workspace`, or any cargo step with no package selector | `build-workspace` | |
 | `cargo ... -p crate`, `--lib`, `--bin`, `--test` | `build-crate` | |
-| whole-suite pytest: no positional, or a directory (`pytest`, `pytest tests`, `python -m pytest`, pinned `uvx --from pytest==X pytest`) with only the plain flags below | `python-gate` | pure-Python test gate, ADR 0017 revision 18; takes a normal heavy lane, the 100 GiB floor and the resource budget, but no exclusion key (`--no-cargo-target` under `--class auto`) |
+| whole-suite pytest: no positional, or a directory (`pytest`, `pytest tests`, `python -m pytest`, pinned `uvx --from pytest==X pytest`) with only the plain flags below | `python-gate` | pure-Python test gate, ADR 0017 revision 18; Normal tier since SPE-615: takes no heavy lane, the 100 GiB floor and the resource budget, but no exclusion key (`--no-cargo-target` under `--class auto`) |
 | pytest with every positional an explicit test file or node id (`tests/a.py`, `tests/a.py::T::t[1]`), plain flags only | light | a focused run: measured 20 s and 113 MB; runs at once, outside any lane |
 | mypy on named paths or `-p/-m` dotted names with plain flags (also `ruff`, `gitleaks`, read-only `gh`) | light | measured 2.7 s and 228 MB |
-| any other pytest or mypy shape (a plugin `-p`, `-c`, `-o`, `--rootdir`, `--pyargs`, `-n`, `--cov`, `--`, `--config-file`, `--python-executable`, `..` paths, an unmodelled word), `uv run pytest`, an env assignment before pytest/mypy | `build-crate` | unchanged conservative class; the `--` form, `-p` plugins and env wrappers can name any program |
+| any other pytest or mypy shape (a plugin `-p`, `-c`, `-o`, `--rootdir`, `--pyargs`, `-n auto` or more than 4 workers, `--`, `--config-file`, `--python-executable`, `..` paths, an unmodelled word), `uv run pytest` in a project with no synced `.venv` + `uv.lock`, a hidden plugin or a container/browser/native dependency, or a `uv run` environment flag, an env assignment before pytest/mypy | `build-crate` | unchanged conservative class; the `--` form, `-p` plugins and env wrappers can name any program |
 | pyright, tox, nox, coverage, `uv build`, npm/pnpm test or build, `go test`, `make test` | `build-crate` | native gate: no docker; keeps the cargo-target key because argv alone cannot rule out a Rust build (maturin, tauri, napi) |
 | any pinned `uvx` carrying `--with` | `build-crate` | an extra package may build from source (Rust); never light or `python-gate` |
 | pinned `uvx --from mypy/pyright==X ...` | as the tool itself | a pinned pyright stays `build-crate` with `--no-cargo-target`: the pinned environment holds no Rust build |
@@ -973,3 +973,30 @@ high-pressure; never the default `cores - 1`), `node_options` `--max-old-space-s
   value `adaptive` enables it. An agent must never set the variable or edit the constant; the variable cannot relax any hard protection, only select which memory rules decide. The
   environment cannot prove who set it, so a stricter control (for example a managed-settings entry) is an owner decision outside this change.
 - Rollback: unset the variable or revert the one commit that flips the constant. To retire the layer, revert the adaptive commits; the old code path is untouched.
+
+
+## Normal tier (SPE-615, ADR 0017 revision 22)
+
+Founder decision FOUNDER-20270102-NCC-FOUR-TIER-01 replaces the blanket "a whole-suite test is a heavy job". This is the first slice: the
+Normal tier. The Medium tier (cap 6) and measured adaptive ceilings are later slices (same ticket).
+
+- **What it is.** `python-gate` (whole-suite pure-Python pytest) holds no heavy lane. It has its own cap, `NORMAL_CAP = 12`, counted
+  over its own holders (claimed, unclaimed grants and orphans), and it is still charged to the one host resource budget (memory, cpu,
+  band), the byte floor, the tier latch (a heavy-admitting tier only) and the memory gate.
+- **No heavy-head blocking.** `queue_advance` runs a second pass for the tier after the heavy pass, whatever the heavy head did. A
+  waiting heavy head never blocks an eligible Normal entry; a Normal grant never takes the bytes the head waits for (free - reserved -
+  request - head bytes must stay at or above the floor). Inside the tier the order is first in, first out and the first entry that does
+  not fit stops the pass.
+- **Budget.** A Normal job beside no other job needs only the disk rules, like heavy lane 1. Any later one needs an `ok` host sample,
+  band GREEN or AMBER and memory and cpu within the budget. A Normal holder counts in memory and cpu but not in the heavy cap.
+- **Memory gate.** A Normal job is not refused for "heavy lanes full"; any memory reason (pressure, swap, compressor, load, critical
+  mode, an unreadable gate) still refuses it (`_memory_precondition_normal`).
+- **Rollback.** Set `NORMAL_TIER_ENABLED = False` in its own PR (no flag file or environment switch exists): `python-gate` then takes a
+  heavy lane exactly as before. Running and granted entries are not touched by the switch; an old checkout keeps the old rules.
+- **Classifier.** `uv run [--frozen|--locked|--no-sync] pytest` with `--cov*` and `-n 1..4` (literal) is `python-gate` only when the
+  project directory shows `uv.lock` and `.venv/pyvenv.cfg`, no `PYTEST_ADDOPTS`/`PYTEST_PLUGINS`, no `pytest_plugins` in a root or
+  `tests/` conftest, addopts that pass the same flag allow-list, and no container, browser, ML or native-build dependency in
+  `pyproject.toml`/`uv.lock`. Anything else, and any `uv run` flag that changes the environment (`--with`, `--extra`, `--python`,
+  `--no-project`, ...), stays `build-crate`.
+- **Not in this slice.** The local-CI recorder still charges a Python repo `build-crate` unless the owner's trust file declares
+  `"class": "python-gate"` for a check; that file is owner-controlled. Node, Go, browsers, Rust and Docker are not reassessed yet.
